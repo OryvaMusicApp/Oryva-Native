@@ -418,6 +418,53 @@ impl SoundCloud {
         Ok(result.collection)
     }
 
+    pub(crate) fn import_collection(&self, canonical: &str, cancelled: &impl Fn() -> bool)
+        -> Result<serde_json::Value, String> {
+        let profile = canonical.strip_suffix("/likes").unwrap_or(canonical);
+        let mut url = api_url("/resolve").ok_or("Invalid SoundCloud URL")?;
+        url.query_pairs_mut().append_pair("url", profile);
+        let fetch = |url| -> Result<serde_json::Value, String> {
+            if cancelled() { return Err("Cancelled".into()); }
+            self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false))
+        };
+        let data = fetch(url)?;
+        if data["kind"] != "user" { return Ok(data); }
+        let user = data["id"].as_u64().ok_or("Invalid SoundCloud user")?;
+        let name = data["username"].as_str().unwrap_or("SoundCloud");
+        let path = format!("/users/{user}/likes");
+        let mut next = api_url(&format!("{path}?limit=50")).ok_or("Invalid SoundCloud likes URL")?;
+        let mut tracks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(next.clone()) { return Err("Repeated SoundCloud page".into()); }
+            let mut page = fetch(next)?;
+            for item in page["collection"].as_array_mut().ok_or("Invalid SoundCloud likes")? {
+                if let Some(track) = item.get_mut("track").filter(|t| t.is_object()) {
+                    tracks.push(track.take());
+                } else if item["kind"] == "track" {
+                    tracks.push(item.take());
+                }
+            }
+            let Some(href) = page["next_href"].as_str().filter(|v| !v.is_empty()) else {
+                let mut collection = serde_json::json!({"title":format!("{name} — Likes")});
+                collection["tracks"] = serde_json::Value::Array(tracks);
+                return Ok(collection);
+            };
+            let raw = api_url(href).filter(|u| u.path() == path).ok_or("Invalid SoundCloud page")?;
+            next = api_url(&format!("{path}?limit=50")).ok_or("Invalid SoundCloud likes URL")?;
+            for (key,value) in raw.query_pairs().filter(|(k,_)|matches!(k.as_ref(),"offset"|"cursor"|"before"|"after")) {
+                next.query_pairs_mut().append_pair(&key,&value);
+            }
+        }
+    }
+
+    pub(crate) fn import_tracks(&self, ids: &[u64]) -> Result<Vec<serde_json::Value>, String> {
+        let mut url = api_url("/tracks").ok_or("Invalid SoundCloud tracks URL")?;
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        url.query_pairs_mut().append_pair("ids", &ids);
+        self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false))
+    }
+
     pub(crate) fn album(&self, id: u64) -> Result<serde_json::Value, String> {
         let url = api_url(&format!("/playlists/{id}?representation=full")).ok_or("Invalid album")?;
         self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false))

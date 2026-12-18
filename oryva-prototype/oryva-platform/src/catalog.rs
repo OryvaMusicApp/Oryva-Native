@@ -225,7 +225,7 @@ pub struct Catalog {
     youtube_direct: Client,
     youtube_visitor: Arc<Mutex<YoutubeVisitor>>,
     oryva: Url,
-    soundcloud: crate::soundcloud::SoundCloud,
+    pub(crate) soundcloud: crate::soundcloud::SoundCloud,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]

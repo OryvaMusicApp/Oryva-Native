@@ -1,6 +1,7 @@
 //! Account-scoped Oryva integration grants. Never log or snapshot provider sessions.
 pub mod yandex;
 pub mod yandex_import;
+pub mod playlist;
 use oryva_core::client_track::Track;
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::Deserialize;

@@ -151,6 +151,10 @@ impl RecordingIndex {
 }
 
 impl Song {
+    pub fn identity(&self) -> (&str, &[String]) {
+        (&self.title, &self.artists)
+    }
+
     pub(super) fn parse(entry: &Value) -> Option<(String, Self)> {
         let id = numeric(&entry["id"])?;
         let mut title = entry["title"].as_str()?.trim().to_owned();
@@ -269,7 +273,58 @@ pub fn match_songs(
     )
 }
 
+pub fn match_playlist(
+    catalog: &Catalog,
+    songs: &[(String, String)],
+    progress: impl Fn(usize, usize) -> bool + Sync,
+) -> Result<Vec<Track>, &'static str> {
+    // Only collapse identical catalog requests. Keep the first source position.
+    let mut keys = std::collections::HashSet::new();
+    let unique: Vec<_> = songs.iter().filter(|pair| keys.insert(*pair)).collect();
+    drop(keys);
+    let tracks = ordered(
+        unique.len(),
+        |i, cancelled| {
+            let (title, artist) = unique[i];
+            for attempt in 0..=4 {
+                if cancelled() {
+                    return Err("");
+                }
+                match catalog.chart_track(title, artist) {
+                    Ok(track) => return Ok(track),
+                    Err(e) if e.contains("429") => {
+                        if attempt == 4 {
+                            return Err(LIMITED);
+                        }
+                        wait(Duration::from_millis(1500 << attempt), &cancelled)?;
+                    }
+                    Err(_) => return Err("Could not reach the Oryva catalog"),
+                }
+            }
+            Err(LIMITED)
+        },
+        progress,
+    )?;
+    let mut ids = std::collections::HashSet::new();
+    Ok(tracks
+        .into_iter()
+        .filter(|track| ids.insert(track.id.clone()))
+        .collect())
+}
+
 fn run(
+    count: usize,
+    lookup: impl Fn(usize, &dyn Fn() -> bool) -> Result<Option<Track>, &'static str> + Sync,
+    progress: impl Fn(usize, usize) -> bool + Sync,
+) -> Result<Vec<Track>, &'static str> {
+    let mut recordings = RecordingIndex::default();
+    Ok(ordered(count, lookup, progress)?
+        .into_iter()
+        .filter(|t| recordings.insert(t))
+        .collect())
+}
+
+fn ordered(
     count: usize,
     lookup: impl Fn(usize, &dyn Fn() -> bool) -> Result<Option<Track>, &'static str> + Sync,
     progress: impl Fn(usize, usize) -> bool + Sync,
@@ -299,7 +354,7 @@ fn run(
         state.0 += 1;
     };
     std::thread::scope(|s| {
-        if count > 1 {
+        for _ in 1..count.min(4) {
             s.spawn(worker);
         }
         worker();
@@ -311,12 +366,7 @@ fn run(
     if done != count || !progress(done, count) {
         return Err("");
     }
-    let mut recordings = RecordingIndex::default();
-    let tracks: Vec<_> = tracks
-        .into_iter()
-        .flatten()
-        .filter(|t| recordings.insert(t))
-        .collect();
+    let tracks: Vec<_> = tracks.into_iter().flatten().collect();
     if tracks.is_empty()
         && let Some(error) = failure
     {
