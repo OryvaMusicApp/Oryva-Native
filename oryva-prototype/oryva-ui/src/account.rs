@@ -223,9 +223,10 @@ fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Op
     Ok(())
 }
 
-fn import_step(client: &mut AccountClient, step: crate::imports::Write)
+fn import_step(client: &mut AccountClient, owner: &str, step: crate::imports::Write)
     -> Result<crate::imports::Checkpoint, &'static str> {
     use crate::imports::{Checkpoint, Write};
+    use crate::imports::write_guard::WriteGuard;
     use oryva_platform::account::playlist_source;
     let source = |p: &UserPlaylist| p.description.as_deref().and_then(playlist_source) == Some("yandex");
     let message = |error: Error| error.message();
@@ -275,6 +276,7 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
                 }
                 let existing = ordered_ids(page);
                 if !plan.ids.starts_with(&existing) { return Err("Imported playlist changed. Check your library."); }
+                WriteGuard::for_playlist(owner, &p.id)?.reconcile(existing.len())?;
                 return Ok(Checkpoint { id: p.id.clone(), added: existing.len(), ..Default::default() });
             }
             for p in lists.iter().filter(eligible)
@@ -299,11 +301,15 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
             if finalized { return Ok(Checkpoint::default()); }
             client.update_playlist(&id, serde_json::json!({"description":tag})).map_err(message)?;
         }
-        Write::Batch(id, tracks) => {
-            let complete = client.add_playlist_snapshots(&id, &tracks).map_err(write_error)?;
+        Write::Batch(id, offset, tracks) => {
+            let complete = WriteGuard::for_playlist(owner, &id)?.send(offset, ||
+                client.add_playlist_snapshots(&id, &tracks).map_err(write_error))?;
             return Ok(Checkpoint { added: if complete { tracks.len() } else { 0 }, ..Default::default() });
         }
-        Write::Add(id, track) => { client.add_playlist_track(&id, &track).map_err(write_error)?; }
+        Write::Add(id, offset, track) => {
+            WriteGuard::for_playlist(owner, &id)?.send(offset, ||
+                client.add_playlist_track(&id, &track).map_err(write_error))?;
+        }
         Write::Like(track) => { client.set_liked(&track, true).map_err(message)?; }
     }
     Ok(Checkpoint::default())
@@ -561,7 +567,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         }
                     }).map_err(|e| e.message())
                 } else {
-                    import_step(&mut client, step)
+                    import_step(&mut client, &owner, step)
                 };
                 let _ = result.send(reply);
                 if !client.has_session() {

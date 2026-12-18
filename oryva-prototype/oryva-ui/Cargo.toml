@@ -27,6 +27,7 @@ test = false
 
 [dependencies]
 url = "2"
+tempfile = "3"
 chrono = "0.4"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -60,7 +61,6 @@ path = "../oryva-platform"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-tempfile = "3"
 slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06", "renderer-femtovg", "compat-1-18"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

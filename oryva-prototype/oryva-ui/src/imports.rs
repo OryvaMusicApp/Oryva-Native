@@ -1,3 +1,4 @@
+pub(crate) mod write_guard;
 use crate::{MainWindow, ProviderAccount, Settings, SettingsPage, State, account::Command};
 use oryva_core::client_track::Track;
 use oryva_platform::integrations::{Access, Provider, ProviderProfile, ProviderRequest, ProviderSession};
@@ -14,8 +15,8 @@ pub(crate) enum Write {
     ReadLikes,
     Begin(ImportPlan),
     Finish(String, ImportPlan),
-    Batch(String, Vec<Track>),
-    Add(String, Box<Track>),
+    Batch(String, usize, Vec<Track>),
+    Add(String, usize, Box<Track>),
     Like(Box<Track>),
 }
 
@@ -473,7 +474,7 @@ impl Review {
             if !p.single_only && self.tracks.len() - p.added > 1 {
                 let end = (p.added + 100).min(self.tracks.len());
                 p.uncertain = true;
-                let saved = write(Write::Batch(id.clone(), self.tracks[p.added..end].to_vec()))
+                let saved = write(Write::Batch(id.clone(), p.added, self.tracks[p.added..end].to_vec()))
                     .inspect_err(|error| p.require_advance = ambiguous_write(error))?;
                 if saved.added == end - p.added {
                     p.added = end;
@@ -485,7 +486,7 @@ impl Review {
             }
             let track = Box::new(self.tracks[p.added].clone());
             p.uncertain = true;
-            write(Write::Add(id.clone(), track)).inspect_err(|error| p.require_advance = ambiguous_write(error))?;
+            write(Write::Add(id.clone(), p.added, track)).inspect_err(|error| p.require_advance = ambiguous_write(error))?;
             p.uncertain = false;
             p.added += 1;
         }
@@ -1201,7 +1202,8 @@ fn committed_batch_with_lost_reply_is_not_sent_twice() {
             assert!(plan.ids.starts_with(&stored));
             Ok(Checkpoint { id: "p".into(), added: stored.len(), ..Default::default() })
         }
-        Write::Batch(_, tracks) => {
+        Write::Batch(_, offset, tracks) => {
+            assert_eq!(offset, stored.len());
             writes += 1;
             stored.extend(tracks.into_iter().map(|t| t.id));
             Err(UNCONFIRMED)
@@ -1233,7 +1235,8 @@ fn import_batch_recovery_preserves_prefix_and_limits_requests() {
             assert_eq!(plan.lookup_only, !stored.is_empty());
             Ok(Checkpoint { id: "p".into(), added: stored.len(), ..Default::default() })
         }
-        Write::Batch(id, tracks) => {
+        Write::Batch(id, offset, tracks) => {
+            assert_eq!(offset, stored.len());
             assert_eq!(id, "p");
             writes += 1;
             let added = if writes == 2 { 37 } else { tracks.len() };
@@ -1261,7 +1264,7 @@ fn cancellation_after_last_track_does_not_finalize_or_like() {
     };
     let result = review.save(true, |op| match op {
         Write::Begin(_) => Ok(Checkpoint { id: "pending".into(), ..Default::default() }),
-        Write::Add(_, _) => Ok(Checkpoint::default()),
+        Write::Add(..) => Ok(Checkpoint::default()),
         _ => panic!("write after cancellation"),
     }, |done| if done == 1 { Err("Cancelled") } else { Ok(()) });
     assert_eq!(result, Err("Cancelled"));
@@ -1302,7 +1305,7 @@ fn import_resume_reconciles_ambiguous_add_and_retries_only_the_failed_like() {
     };
     assert_eq!(review.save(true, |op| match op {
         Write::Begin(_) => Ok(Checkpoint { id: "playlist".into(), ..Default::default() }),
-        Write::Add(_, _) => Err("Timeout"),
+        Write::Add(..) => Err("Timeout"),
         _ => panic!("unexpected write"),
     }, |_| Ok(())), Err("Timeout"));
     assert_eq!(review.save(false, |op| match op {
@@ -1343,7 +1346,7 @@ fn import_lost_create_reply_rechecks_the_same_operation_and_resumes_prefix() {
             assert_eq!(plan.pending_label(), label);
             Ok(Checkpoint { id: "existing".into(), added: 1, ..Default::default() })
         }
-        Write::Add(id, track) if id == "existing" => { added.push(track.id); Ok(Checkpoint::default()) }
+        Write::Add(id, 1, track) if id == "existing" => { added.push(track.id); Ok(Checkpoint::default()) }
         Write::Finish(id, plan) if id == "existing" && plan.pending_label() == label => Ok(Checkpoint::default()),
         _ => panic!("unexpected repeated step"),
     }, |_| Ok(())).unwrap();
