@@ -45,6 +45,7 @@ fn poll_error(error: &str, interval: &mut Duration) -> Result<(), Error> {
         }
         "expired_token" => Err(Error::Timeout),
         "access_denied" => Err(Error::Forbidden),
+        "invalid_grant" => Err(Error::Expired),
         "invalid_client" | "unauthorized_client" | "invalid_scope" => Err(Error::Configuration),
         _ => Err(Error::Failed),
     }
@@ -152,17 +153,10 @@ impl Attempt {
             return Err(Error::Configuration);
         }
         let http = http()?;
-        let tokens = loop {
-            self.check()?;
-            let result = self.request_device_tokens(&http, &registration, &notify);
-            self.activation.lock().unwrap().take();
-            self.check()?;
-            if matches!(result, Err(Error::Timeout)) {
-                notify();
-                continue;
-            }
-            break result?;
-        };
+        let result = self.request_device_tokens(&http, &registration, &notify);
+        self.activation.lock().unwrap().take();
+        self.check()?;
+        let tokens = result?;
         let session = Session {
             registration,
             tokens,
@@ -191,6 +185,12 @@ impl Attempt {
             ])
             .send()
             .map_err(|_| Error::Network)?;
+        if response.status().as_u16() == 403 {
+            return Err(Error::Forbidden);
+        }
+        if response.status().is_server_error() || response.status().as_u16() == 429 {
+            return Err(Error::Network);
+        }
         if !response.status().is_success() {
             return Err(Error::Configuration);
         }
@@ -231,9 +231,10 @@ impl Attempt {
                 }
                 return Ok(tokens);
             }
-            let rejection: Value = read_json(response)?;
+            let forbidden = response.status().as_u16() == 403;
+            let rejection: Value = read_json(response).map_err(|e| if forbidden { Error::Forbidden } else { e })?;
             poll_error(
-                rejection["error"].as_str().unwrap_or_default(),
+                rejection["error"].as_str().unwrap_or(if forbidden { "access_denied" } else { "" }),
                 &mut interval,
             )?;
         }
@@ -268,12 +269,13 @@ impl Attempt {
 
     pub(crate) fn youtube_access(owner: &str) -> Option<(Zeroizing<String>, Option<String>, u64)> {
         let job = Self::new(Provider::Youtube, owner);
+        let gate = job.gate();
+        let _guard = gate.lock().ok()?;
         let mut session = job.load().ok()??;
-        if session.issued.saturating_add(session.tokens.expires_in) <= now() + 30 {
+        if session.issued.saturating_add(session.tokens.expires_in) <= now() + 60 {
             if session.tokens.refresh_token.is_empty() {
                 return None;
             }
-            // Read-only worker: never recreate an entry after a concurrent sign-out.
             session.tokens = exchange(
                 &http().ok()?,
                 Provider::Youtube,
@@ -283,6 +285,7 @@ impl Attempt {
             )
             .ok()?;
             session.issued = now();
+            job.store_locked(&session).ok()?;
         }
         Some((
             Zeroizing::new(std::mem::take(&mut session.tokens.access_token)),

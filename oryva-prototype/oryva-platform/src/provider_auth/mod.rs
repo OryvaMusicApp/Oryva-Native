@@ -250,6 +250,22 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    // Login, refresh and unlink must serialize only for the same vault entry.
+    // Re-read the vault inside this gate so waiters use any rotated grant.
+    fn gate(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
+        use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex, Weak}};
+        type Gates = HashMap<String, Weak<Mutex<()>>>;
+        static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Default::default);
+        let mut gates = GATES.lock().unwrap();
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(&self.entry).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::default();
+        gates.insert(self.entry.clone(), Arc::downgrade(&gate));
+        gate
+    }
+
     pub fn new(provider: Provider, owner: &str) -> Self {
         let prefix = match provider {
             Provider::Spotify => "spotify",
@@ -285,6 +301,12 @@ impl Attempt {
     }
 
     fn save(&self, session: &Session) -> Result<(), Error> {
+        let gate = self.gate();
+        let _guard = gate.lock().map_err(|_| Error::Vault)?;
+        self.store_locked(session)
+    }
+
+    fn store_locked(&self, session: &Session) -> Result<(), Error> {
         let data = Zeroizing::new(serde_json::to_string(session).map_err(|_| Error::Vault)?);
         self.finish()?;
         self.vault
@@ -293,6 +315,8 @@ impl Attempt {
     }
 
     pub fn disconnect(&self) -> Result<(), Error> {
+        let gate = self.gate();
+        let _guard = gate.lock().map_err(|_| Error::Vault)?;
         self.finish()?;
         self.vault
             .delete_password(SERVICE, &self.entry)
@@ -337,12 +361,14 @@ impl Attempt {
     }
 
     pub fn restore(&self) -> Result<Option<String>, Error> {
+        let gate = self.gate();
+        let _guard = gate.lock().map_err(|_| Error::Vault)?;
         let Some(mut session) = self.load()? else {
             return Ok(None);
         };
         self.check()?;
         let http = http()?;
-        if session.issued.saturating_add(session.tokens.expires_in) > now() + 30 {
+        if session.issued.saturating_add(session.tokens.expires_in) > now() + 60 {
             match self.account_name(&http, &session) {
                 Err(Error::Expired) => {}
                 result => return result.map(Some),
@@ -363,7 +389,7 @@ impl Attempt {
         )?;
         session.issued = now();
         // Preserve rotated refresh tokens even on subsequent profile failure.
-        self.save(&session)?;
+        self.store_locked(&session)?;
         self.account_name(&http, &session).map(Some)
     }
 }
