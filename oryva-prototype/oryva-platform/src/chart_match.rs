@@ -9,7 +9,7 @@ pub(crate) fn is_playable(track: &Track) -> bool {
         && !matches!(track.music_video_type.as_deref(), Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC"))
 }
 
-fn normalize(value: &str) -> String {
+pub(crate) fn normalize(value: &str) -> String {
     let chars: String = value.chars().flat_map(char::to_lowercase)
         .map(|c| if c == 'ё' { 'е' } else if c.is_alphanumeric() { c } else { ' ' }).collect();
     chars.split_whitespace().collect::<Vec<_>>().join(" ")

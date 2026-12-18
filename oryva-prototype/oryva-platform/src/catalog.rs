@@ -561,7 +561,7 @@ impl Catalog {
         Ok(json::<Results>(request, "Oryva search")?.items)
     }
 
-    fn search_catalog(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
+    pub(crate) fn search_catalog(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
         // Custom catalog origins retain their configured /v1/search contract.
         if self.oryva.as_str().trim_end_matches('/') != ORYVA_API {
             return self.search_oryva(query, kind);

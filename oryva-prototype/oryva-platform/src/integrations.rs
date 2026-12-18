@@ -1,5 +1,6 @@
 //! Account-scoped Oryva integration grants. Never log or snapshot provider sessions.
 pub mod yandex;
+pub mod yandex_import;
 use oryva_core::client_track::Track;
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::Deserialize;
@@ -212,21 +213,22 @@ impl Access {
     pub fn yandex_likes(
         &self,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Vec<(String, String)>, &'static str> {
+    ) -> Result<(usize, Vec<yandex_import::Song>), &'static str> {
         let client = client()?;
         let auth = format!(
             "OAuth {}",
             self.access_token.trim().trim_start_matches("OAuth ")
         );
         let get = |path: &str| {
-            read(
+            yandex_import::request(
                 client
                     .get(format!("https://api.music.yandex.net{path}"))
                     .header("Authorization", &auth),
+                &cancelled,
             )
         };
         let account = get("/account/status")?;
-        let uid = numeric(&account["result"]["account"]["uid"]).ok_or(
+        let uid = numeric(&account["result"]["account"]["uid"]).filter(|id| id != "0").ok_or(
             "Could not read the Yandex Music library. Check your connection and try again.",
         )?;
         if cancelled() {
@@ -261,38 +263,22 @@ impl Access {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            let body = read(
+            let body = yandex_import::request(
                 client
                     .post("https://api.music.yandex.net/tracks")
                     .header("Authorization", &auth)
                     .form(&[("track-ids", list)]),
+                &cancelled,
             )?;
             let mut songs = HashMap::new();
             for entry in body["result"].as_array().ok_or("Invalid tracks")? {
-                let (Some(id), Some(title), Some(artist)) = (
-                    numeric(&entry["id"]),
-                    entry["title"].as_str(),
-                    entry["artists"][0]["name"].as_str(),
-                ) else {
-                    continue;
-                };
-                let mut title = title.trim().to_owned();
-                if let Some(version) = entry["version"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                {
-                    let suffix = format!("({version})");
-                    if !title.to_lowercase().ends_with(&suffix.to_lowercase()) {
-                        title.push(' ');
-                        title.push_str(&suffix);
-                    }
+                if let Some((id, song)) = yandex_import::Song::parse(entry) {
+                    songs.insert(id, song);
                 }
-                songs.insert(id, (title, artist.trim().to_owned()));
             }
             tracks.extend(batch.iter().filter_map(|(id, _)| songs.remove(id)));
         }
-        Ok(tracks)
+        Ok((ids.len(), tracks))
     }
 
     pub(crate) fn youtube(&self, endpoint: &str, mut body: Value) -> Result<Value, &'static str> {

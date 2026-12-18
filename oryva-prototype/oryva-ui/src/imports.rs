@@ -510,7 +510,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                                 account.ok_or("Sign in to your Oryva account to import tracks.")?;
                             let access = session(&commands, &owner, ProviderRequest::Read(Provider::Yandex, 0))?
                                 .session.filter(Access::active).ok_or("Not signed in")?;
-                            let songs = access.yandex_likes(|| {
+                            let (total, songs) = access.yandex_likes(|| {
                                 matches!(
                                     send.try_send(ResultState::Progress(
                                         "Reading liked tracks from Yandex Music…".into()
@@ -518,7 +518,18 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                                     Err(mpsc::TrySendError::Disconnected(_))
                                 )
                             })?;
-                            ("Music from Yandex".to_owned(), songs)
+                            let catalog = catalog.as_ref().ok_or("Could not reach the Oryva catalog")?;
+                            let tracks = oryva_platform::integrations::yandex_import::match_songs(
+                                catalog, &songs, |done, count| {
+                                    let label = crate::locale::lookup(locale, "Matching tracks in Oryva: {done} of {total}")
+                                        .replace("{done}", &done.to_string()).replace("{total}", &count.to_string());
+                                    !matches!(send.try_send(ResultState::Progress(label)), Err(mpsc::TrySendError::Disconnected(_)))
+                                })?;
+                            if tracks.is_empty() { return Err("No matching tracks found"); }
+                            return Ok(Review {
+                                title: "Music from Yandex".to_owned(), total, tracks,
+                                yandex: true, progress: SaveProgress::default(),
+                            });
                         } else {
                             let Some((title, text)) = pick()? else {
                                 return Err("");
