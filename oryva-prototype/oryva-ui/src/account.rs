@@ -226,16 +226,36 @@ fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Op
 fn import_step(client: &mut AccountClient, step: crate::imports::Write)
     -> Result<crate::imports::Checkpoint, &'static str> {
     use crate::imports::{Checkpoint, Write};
+    use oryva_platform::account::playlist_source;
+    let source = |p: &UserPlaylist| p.description.as_deref().and_then(playlist_source) == Some("yandex");
     let message = |error: Error| error.message();
     let ordered_ids = |mut page: UserPlaylistDetails| {
         page.items.sort_by(|a,b| a.position.total_cmp(&b.position));
         page.items.into_iter().map(|item| Track::from(item.track).id).collect::<Vec<_>>()
     };
     match step {
+        Write::ReadLikes => unreachable!("likes are handled by the account library"),
+        Write::FindYandex(expected) => {
+            let lists = client.playlists().map_err(message)?;
+            if let Some(id) = expected {
+                if !lists.iter().any(|p| p.id == id && source(p)) {
+                    return Err("Imported playlist changed. Check your library.");
+                }
+                let page = client.playlist(&id).map_err(message)?;
+                if page.playlist.id != id || !source(&page.playlist) {
+                    return Err("Imported playlist changed. Check your library.");
+                }
+                return Ok(Checkpoint { id, finished: true, tracks: page.items.into_iter()
+                    .map(|item| Track::from(item.track)).collect(), ..Default::default() });
+            }
+            if lists.iter().any(source) { return Err("Imported playlist changed. Check your library."); }
+        }
         Write::Begin(plan) => {
             let pending = plan.pending_label();
-            let tag = plan.tag();
             let lists = client.playlists().map_err(message)?;
+            if plan.yandex_likes && lists.iter().any(source) {
+                return Err("Imported playlist changed. Check your library.");
+            }
             // Only reuse an exact, private import from the current account.
             // A title alone never identifies the destination.
             let eligible = |p: &&UserPlaylist| !p.is_public && p.title == plan.title;
@@ -249,13 +269,13 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
                 }
                 let existing = ordered_ids(page);
                 if !plan.ids.starts_with(&existing) { return Err("Imported playlist changed. Check your library."); }
-                return Ok(Checkpoint { id: p.id.clone(), added: existing.len(), finished: false });
+                return Ok(Checkpoint { id: p.id.clone(), added: existing.len(), ..Default::default() });
             }
             for (index, p) in lists.iter().filter(eligible)
-                .filter(|p| p.description.as_deref() == Some(tag.as_str())).enumerate() {
+                .filter(|p| p.description.as_deref().and_then(playlist_source) == Some(plan.source)).enumerate() {
                 if index == 4 { return Err("Multiple matching imports. Check your library."); }
                 if ordered_ids(client.playlist(&p.id).map_err(message)?) == plan.ids {
-                    return Ok(Checkpoint { id: p.id.clone(), added: plan.ids.len(), finished: true });
+                    return Ok(Checkpoint { id: p.id.clone(), added: plan.ids.len(), finished: true, ..Default::default() });
                 }
             }
             if plan.lookup_only { return Err("Playlist creation not confirmed. Check your library before restarting import."); }
@@ -340,7 +360,9 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         };
         let had_session = client.has_session();
         let restoring = matches!(command, Command::Restore);
-        if matches!(command, Command::ImportStep { .. } | Command::CreatePlaylist { .. }
+        if matches!(command, Command::ImportStep { step: crate::imports::Write::Begin(_)
+            | crate::imports::Write::Finish(..) | crate::imports::Write::Reconcile(..)
+            | crate::imports::Write::Add(..), .. } | Command::CreatePlaylist { .. }
             | Command::EditPlaylist(..) | Command::DeletePlaylist(..) | Command::PlaylistCover(..)
             | Command::AddPlaylistTrack(..) | Command::RemovePlaylistItem(..)
             | Command::MovePlaylistItem(..) | Command::Selection { .. } | Command::SetLiked(..)
@@ -523,7 +545,21 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     let _ = result.send(Err("Account changed"));
                     continue;
                 }
-                let _ = result.send(import_step(&mut client, step));
+                let reply = if matches!(step, crate::imports::Write::ReadLikes) {
+                    client.update_likes(&account_id, &mut library).map(|changed| {
+                        if changed {
+                            if let Some(snapshot) = library.snapshot() { cache.save("likes", snapshot); }
+                            let _ = events.send(Event::Likes(library.visible().to_vec(), false));
+                        }
+                        crate::imports::Checkpoint {
+                            tracks: library.visible().iter().map(|t| (**t).clone()).collect(),
+                            ..Default::default()
+                        }
+                    }).map_err(|e| e.message())
+                } else {
+                    import_step(&mut client, step)
+                };
+                let _ = result.send(reply);
                 if !client.has_session() {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));
@@ -2585,6 +2621,9 @@ fn show_playlist_summary(ui: &MainWindow, state: &mut State, playlist: &UserPlay
 }
 
 fn publish_playlists(ui: &MainWindow, state: &mut State) {
+    let existing = state.playlists.iter().find(|p|
+        p.description.as_deref().and_then(oryva_platform::account::playlist_source) == Some("yandex"));
+    ui.global::<crate::Settings>().set_yandex_import_id(existing.map_or("", |p| &p.id).into());
     state.playlist_previews.retain(|id, preview| preview.count.is_some()
         && state.playlists.iter().any(|p| p.id == *id && p.updated_at == preview.updated && p.revision == preview.revision));
     for cover in state.playlists.iter().filter_map(|playlist| playlist_cover(playlist.description.as_deref().unwrap_or_default()))

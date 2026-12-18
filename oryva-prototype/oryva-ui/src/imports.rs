@@ -8,6 +8,8 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const INVALID: &str = "Expected a track CSV from Exportify";
 
 pub(crate) enum Write {
+    FindYandex(Option<String>),
+    ReadLikes,
     Begin(ImportPlan),
     Finish(String, ImportPlan),
     Reconcile(String, Box<Track>),
@@ -20,6 +22,7 @@ pub(crate) struct ImportPlan {
     pub ids: Vec<String>,
     pub source: &'static str,
     pub lookup_only: bool,
+    pub yandex_likes: bool,
 }
 
 impl ImportPlan {
@@ -42,11 +45,19 @@ impl ImportPlan {
         })
     }
 
-    pub fn tag(&self) -> String { format!("\u{2063}oryva-source:{}", self.source) }
+    pub fn tag(&self) -> String {
+        // Electron 1.8.21 only understands the original wire prefix.
+        if matches!(self.source, "yandex" | "spotify") {
+            format!("\u{2063}lane-source:{}", self.source)
+        } else {
+            format!("\u{2063}oryva-source:{}", self.source)
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Checkpoint {
+    pub tracks: Vec<Track>,
     pub id: String,
     pub added: usize,
     pub finished: bool,
@@ -356,6 +367,7 @@ struct SaveProgress {
     uncertain: bool,
     added: usize,
     liked: usize,
+    missing: Option<Vec<Track>>,
     also_like: Option<bool>,
 }
 
@@ -367,6 +379,7 @@ impl Review {
             title: self.title.clone(),
             ids: self.tracks.iter().map(|t| t.id.clone()).collect(),
             source: if self.yandex { "yandex" } else { "spotify" },
+            yandex_likes: self.yandex,
             lookup_only,
         };
         let also_like = *p.also_like.get_or_insert(also_like);
@@ -378,25 +391,50 @@ impl Review {
             p.finished = checkpoint.finished;
         }
         let id = p.id.as_ref().unwrap();
-        // Keep separate checkpoints: a failed like never repeats an accepted add.
-        while p.added < self.tracks.len() || (also_like && p.liked < p.added) {
+        while p.added < self.tracks.len() {
             progress(p.added)?;
-            if also_like && p.liked < p.added {
-                write(Write::Like(Box::new(self.tracks[p.liked].clone())))?;
-                p.liked += 1;
-            } else {
-                let track = Box::new(self.tracks[p.added].clone());
-                let step = if p.uncertain { Write::Reconcile(id.clone(), track) }
-                    else { Write::Add(id.clone(), track) };
-                p.uncertain = true;
-                write(step)?;
-                p.uncertain = false;
-                p.added += 1;
-            }
+            let track = Box::new(self.tracks[p.added].clone());
+            let step = if p.uncertain { Write::Reconcile(id.clone(), track) }
+                else { Write::Add(id.clone(), track) };
+            p.uncertain = true;
+            write(step)?;
+            p.uncertain = false;
+            p.added += 1;
         }
         if !p.finished {
+            progress(p.added)?;
             write(Write::Finish(id.clone(), plan(true)))?;
             p.finished = true;
+        }
+        if also_like {
+            if p.missing.is_none() {
+                progress(p.added)?;
+                let mut index = oryva_platform::integrations::yandex_import::RecordingIndex::default();
+                for track in write(Write::ReadLikes)?.tracks { index.remember(&track); }
+                p.missing = Some(self.tracks.iter().filter(|track|
+                    !track.id.starts_with("local:") && index.insert(track)).cloned().collect());
+                p.missing.as_mut().unwrap().reverse();
+            }
+            let missing = p.missing.as_mut().unwrap();
+            let mut failure = None;
+            for i in (0..missing.len()).rev() {
+                progress(p.added)?;
+                for attempt in 0..=2 {
+                    match write(Write::Like(Box::new(missing[i].clone()))) {
+                        Ok(_) => { missing.swap_remove(i); p.liked += 1; break; }
+                        Err(error @ ("Account changed" | "Account unavailable")) => return Err(error),
+                        Err(error @ "Too many requests. Wait a moment and try again.") => {
+                            if attempt == 2 { return Err(error); }
+                            for _ in 0..(15 << attempt) {
+                                std::thread::sleep(Duration::from_millis(100));
+                                progress(p.added)?;
+                            }
+                        }
+                        Err(error) => { failure = Some(error); break; }
+                    }
+                }
+            }
+            if let Some(error) = failure { return Err(error); }
         }
         Ok(())
     }
@@ -492,6 +530,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             let state = state.borrow();
             import.owner = state.desktop.account_owner().map(str::to_owned);
             let account = state.account_commands.clone().zip(import.owner.clone());
+            let existing = settings.get_yandex_import_id();
+            let existing = (!existing.is_empty()).then(|| existing.to_string());
             let catalog = state.catalog.clone().filter(|_| import.owner.is_some());
             let (send, receive) = mpsc::sync_channel(2);
             import.job = Some(receive);
@@ -513,6 +553,21 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         let (title, songs) = if yandex {
                             let (commands, owner) =
                                 account.ok_or("Sign in to your Oryva account to import tracks.")?;
+                            let (result, rx) = mpsc::sync_channel(1);
+                            commands.send(Command::ImportStep {
+                                owner: owner.clone(), step: Write::FindYandex(existing), result,
+                            }).map_err(|_| "Account unavailable")?;
+                            let found = rx.recv().map_err(|_| "Account unavailable")??;
+                            if found.finished {
+                                let total = found.tracks.len();
+                                if total == 0 { return Err("No matching tracks found"); }
+                                return Ok(Review {
+                                    title: crate::locale::lookup(locale, "Add to Liked Songs").into(),
+                                    tracks: found.tracks, total, yandex: true,
+                                    progress: SaveProgress { id: Some(found.id), added: total, finished: true,
+                                        also_like: Some(true), ..Default::default() },
+                                });
+                            }
                             let access = session(&commands, &owner, ProviderRequest::Read(Provider::Yandex, 0))?
                                 .session.filter(Access::active).ok_or("Not signed in")?;
                             let (total, songs) = access.yandex_likes(|| {
@@ -642,7 +697,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     if p.also_like == Some(true) {
                         message.push(' ');
                         message.push_str(&crate::locale::lookup(locale, "Added to Liked Songs: {added}. Failed: {failed}.")
-                            .replace("{added}", &p.liked.to_string()).replace("{failed}", &(p.added - p.liked).to_string()));
+                            .replace("{added}", &p.liked.to_string()).replace("{failed}", &p.missing.as_ref().map_or(p.added, Vec::len).to_string()));
                     }
                     let outcome = match (result, p.id.clone()) {
                         (Ok(()), Some(id)) => ResultState::Saved(id, message),
@@ -953,6 +1008,31 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
 }
 
 #[test]
+fn existing_import_skips_local_and_liked_tracks_and_retries_only_failures() {
+    let track = |id: &str| Track { id: id.into(), ..Default::default() };
+    let mut review = Review {
+        title: "Test".into(), tracks: ["local:1", "liked", "a", "b", "b"].map(track).into(),
+        total: 5, yandex: true,
+        progress: SaveProgress { id: Some("existing".into()), added: 5, finished: true, ..Default::default() },
+    };
+    let mut attempts = Vec::new();
+    assert_eq!(review.save(true, |op| match op {
+        Write::ReadLikes => Ok(Checkpoint { tracks: vec![track("liked")], ..Default::default() }),
+        Write::Like(t) => {
+            attempts.push(t.id.clone());
+            if t.id == "a" { Err("Failed") } else { Ok(Checkpoint::default()) }
+        }
+        _ => panic!("must not modify the existing playlist"),
+    }, |_| Ok(())), Err("Failed"));
+    assert_eq!(attempts, ["a", "b"]);
+    review.save(true, |op| {
+        assert!(matches!(op, Write::Like(t) if t.id == "a"));
+        Ok(Checkpoint::default())
+    }, |_| Ok(())).unwrap();
+    assert_eq!(review.progress.liked, 2);
+}
+
+#[test]
 fn import_resume_reconciles_ambiguous_add_and_retries_only_the_failed_like() {
     let mut review = Review {
         title: "Test".into(), tracks: vec![Track { id: "one".into(), ..Default::default() }],
@@ -965,12 +1045,13 @@ fn import_resume_reconciles_ambiguous_add_and_retries_only_the_failed_like() {
     }, |_| Ok(())), Err("Timeout"));
     assert_eq!(review.save(false, |op| match op {
         Write::Reconcile(id, _) if id == "playlist" => Ok(Checkpoint::default()),
+        Write::Finish(_, _) | Write::ReadLikes => Ok(Checkpoint::default()),
         Write::Like(_) => Err("Rate limited"),
         _ => panic!("unexpected repeat"),
     }, |_| Ok(())), Err("Rate limited"));
     assert_eq!((review.progress.added, review.progress.liked), (1, 0));
     review.save(false, |op| {
-        assert!(matches!(op, Write::Like(_) | Write::Finish(_, _)));
+        assert!(matches!(op, Write::Like(_)));
         Ok(Checkpoint::default())
     }, |_| Ok(())).unwrap();
     assert_eq!((review.progress.added, review.progress.liked), (1, 1));
@@ -998,7 +1079,7 @@ fn import_lost_create_reply_rechecks_the_same_operation_and_resumes_prefix() {
         Write::Begin(plan) => {
             assert!(plan.lookup_only);
             assert_eq!(plan.pending_label(), label);
-            Ok(Checkpoint { id: "existing".into(), added: 1, finished: false })
+            Ok(Checkpoint { id: "existing".into(), added: 1, ..Default::default() })
         }
         Write::Add(id, track) if id == "existing" => { added.push(track.id); Ok(Checkpoint::default()) }
         Write::Finish(id, plan) if id == "existing" && plan.pending_label() == label => Ok(Checkpoint::default()),

@@ -132,6 +132,7 @@ export global Settings {
     callback open-import();
     in property <bool> import-saving;
     in property <bool> import-yandex;
+    in property <string> yandex-import-id;
     in property <bool> youtube-connected;
     in property <string> youtube-name;
     in property <string> youtube-subtitle;
@@ -585,8 +586,9 @@ component ProviderSettings inherits VerticalLayout {
             : root.account.connected ? "Connected" : root.yandex ? "Not signed in" : "Sign in to import personal playlists.");
         HorizontalLayout {
             spacing: 8px;
-            if root.yandex && root.account.connected: ActionButton {
-                width: 88px; label: Language.t("Import");
+            if root.yandex && (root.account.connected || Settings.yandex-import-id != ""): ActionButton {
+                width: Settings.yandex-import-id != "" ? 172px : 88px;
+                label: Language.t(Settings.yandex-import-id != "" ? "Add to Liked Songs" : "Import");
                 enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
                 clicked => { Settings.import-tracks(true); }
             }
