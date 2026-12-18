@@ -54,6 +54,7 @@ pub(crate) struct Checkpoint {
 
 enum YoutubeUpdate {
     Unchanged,
+    Expired(u64),
     Connected(Access, ProviderProfile, Option<u64>),
     Disconnected,
     Changed,
@@ -88,7 +89,7 @@ fn restore_youtube(
     // The server intentionally omits the payload for an unchanged revision.
     if known > 0 && remote.revision <= known { return Ok(YoutubeUpdate::Unchanged); }
     let Some(access) = remote.session else { return Ok(YoutubeUpdate::Disconnected) };
-    if !access.active() { return Err("Session expired. Sign in again."); }
+    if !access.active() { return Ok(YoutubeUpdate::Expired(remote.revision)); }
     let profile = access.profile(Provider::Youtube)?;
     Ok(YoutubeUpdate::Connected(access, profile, Some(remote.revision)))
 }
@@ -142,7 +143,7 @@ fn yandex_account(
     if action == Action::Disconnect && remote.revision != known {
         return Err(SYNC);
     }
-    if action == Action::Check && known > 0 && remote.revision == known {
+    if action == Action::Check && known > 0 && remote.revision <= known {
         return Ok(Update::Unchanged);
     }
     let write = |access| {
@@ -769,7 +770,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             checked_youtube = None;
             youtube_avatar_slot = 0;
             youtube_avatar_loaded = false;
-            settings.set_youtube_connected(false);
+            clear_youtube(&ui, &mut state.borrow_mut());
             settings.set_provider_message("".into());
             settings.set_youtube_name("".into());
             settings.set_youtube_subtitle("".into());
@@ -800,6 +801,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             checked_youtube = Some(Instant::now());
             match result {
                 Ok(YoutubeUpdate::Unchanged) => {}
+                Ok(YoutubeUpdate::Expired(revision)) => {
+                    *shared.borrow_mut() = Some((id, revision));
+                    library.borrow_mut().take();
+                    clear_youtube(&ui, &mut state.borrow_mut());
+                    settings.set_provider_message("Session expired. Sign in again.".into());
+                }
                 Ok(YoutubeUpdate::Connected(access, profile, revision)) => {
                     *shared.borrow_mut() = revision.map(|r| (id, r));
                     let mut state = state.borrow_mut();
@@ -877,7 +884,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 .is_none_or(|a| !a.active())
         {
             if !settings.get_provider_busy() {
-                shared.borrow_mut().take();
+                // Retain the revision so a stale response cannot revive this grant.
+                settings.set_provider_message("Session expired. Sign in again.".into());
                 library.borrow_mut().take();
                 clear_youtube(&ui, &mut state.borrow_mut());
                 checked_youtube = None;
@@ -1048,7 +1056,7 @@ fn yandex_check_never_launches_login_and_disconnect_uses_current_revision() {
     let live = Arc::new(());
     let alive = Arc::downgrade(&live);
     let account = std::thread::spawn(move || {
-        for expected in [0, 7, 0, 0] {
+        for expected in [0, 7, 8, 0, 0] {
             let Command::ProviderSession { owner, request: ProviderRequest::Read(Provider::Yandex, known), result }
                 = rx.recv().unwrap() else { panic!("expected read") };
             assert_eq!(owner, "liner:fixture");
@@ -1064,6 +1072,7 @@ fn yandex_check_never_launches_login_and_disconnect_uses_current_revision() {
     let run = |action, known| yandex_account(&tx, "liner:fixture", action, known, &alive).unwrap();
     assert!(matches!(run(Action::Check, 0), Update::Account(7, None)));
     assert!(matches!(run(Action::Check, 7), Update::Unchanged));
+    assert!(matches!(run(Action::Check, 8), Update::Unchanged));
     assert!(yandex_account(&tx, "liner:fixture", Action::Disconnect, 6, &alive).is_err());
     assert!(matches!(run(Action::Disconnect, 7), Update::Account(8, None)));
     account.join().unwrap();

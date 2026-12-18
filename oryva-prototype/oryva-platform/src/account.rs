@@ -1629,6 +1629,37 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "live test account only: provide email and password on separate stdin lines"]
+    fn live_integration_restore() {
+        use crate::integrations::{Provider, ProviderRequest};
+        let mut client = AccountClient::with_vault(Box::<TestVault>::default()).unwrap();
+        let mut email = zeroize::Zeroizing::new(String::new());
+        let mut password = zeroize::Zeroizing::new(String::new());
+        std::io::stdin().read_line(&mut email).unwrap();
+        std::io::stdin().read_line(&mut password).unwrap();
+        assert!(!email.trim().is_empty() && !password.trim().is_empty());
+        client.login(email.trim(), password.trim_end()).expect("test login");
+        eprintln!("Oryva login OK");
+        let playlists = client.playlists().expect("library");
+        eprintln!("Yandex import present: {}", playlists.iter().any(|p|
+            p.description.as_deref().and_then(playlist_source) == Some("yandex")));
+        for provider in [Provider::Yandex, Provider::Youtube] {
+            let reply = client.provider_session(ProviderRequest::Read(provider, 0)).unwrap();
+            eprintln!("{} linked: {}", provider.name(), reply.session.is_some());
+            if let Some(access) = reply.session {
+                let check = client.provider_session(ProviderRequest::Read(provider, reply.revision)).unwrap();
+                assert_eq!(check.revision, reply.revision);
+                assert!(check.session.is_none());
+                eprintln!("{} profile: {:?}", provider.name(), access.profile(provider).map(|_| ()));
+                if matches!(provider, Provider::Yandex) {
+                    let (total, songs) = access.yandex_likes(|| false).unwrap();
+                    eprintln!("Yandex metadata: {}/{total}", songs.len());
+                }
+            }
+        }
+    }
+
     fn fixture_client() -> AccountClient {
         let mut client = AccountClient::with_vault(Box::<TestVault>::default()).unwrap();
         client.session = Some(Session {
