@@ -1018,6 +1018,23 @@ impl AccountClient {
         Ok(playlist)
     }
 
+    /// False means the caller must reconcile the ordered prefix before falling back.
+    pub fn add_playlist_snapshots(&mut self, id: &str, tracks: &[Track]) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Saved {
+            added: usize,
+            #[serde(default)]
+            rejected: usize,
+        }
+        let url = self.api_url(&["v1", "me", "playlists", id, "tracks"])?;
+        let body = json!({"tracks": tracks.iter().map(track_snapshot).collect::<Vec<_>>()});
+        match self.request::<Saved>(Method::POST, url, Some(body)) {
+            Ok(saved) => Ok(saved.added == tracks.len() && saved.rejected == 0),
+            Err(Error::Http { status: 404 | 405 | 413, .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn add_playlist_track(&mut self, id: &str, track: &Track) -> Result<PlaylistItem, Error> {
         let url = self.api_url(&["v1", "me", "playlists", id, "tracks", &track.id])?;
         let mut item: PlaylistItem =
@@ -1367,6 +1384,11 @@ fn edit_playlist_description(previous: &str, text: &str, cover: Option<&str>) ->
 }
 
 fn track_body(track: &Track) -> Value {
+    let snapshot = track_snapshot(track);
+    json!({ "track": snapshot, "trackSnapshot": snapshot })
+}
+
+fn track_snapshot(track: &Track) -> oryva_core::catalog::Track {
     let artists = track.artist_list.as_ref().map_or_else(
         || {
             vec![oryva_core::catalog::ArtistCredit {
@@ -1384,7 +1406,7 @@ fn track_body(track: &Track) -> Value {
                 .collect()
         },
     );
-    let snapshot = oryva_core::catalog::Track {
+    oryva_core::catalog::Track {
         id: track.id.clone(),
         title: track.title.clone(),
         artists,
@@ -1400,8 +1422,7 @@ fn track_body(track: &Track) -> Value {
         explicit: track.explicit,
         music_video_type: track.music_video_type.clone(),
         catalog_unavailable: track.catalog_unavailable,
-    };
-    json!({ "track": snapshot, "trackSnapshot": snapshot })
+    }
 }
 
 fn resolve_cover(base: &Url, track: &mut AccountTrack) {
