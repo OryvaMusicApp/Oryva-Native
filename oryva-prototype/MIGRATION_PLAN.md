@@ -1588,3 +1588,15 @@ Opening a previous v1 database for writing updates its ID transactionally.
 Read-only import verification accepts both IDs. For rollback to an older
 client, retain a pre-upgrade backup of the database. Linux synthetic tests
 verified that the snapshot bytes and version survive the ID change.
+
+### Integration parity — 18 Dec 2026
+
+- [Electron 1.8.21 / Native matrix and wire contracts](../docs/INTEGRATION_PARITY.md).
+  Native now writes the legacy personal import marker, checks existing Yandex
+  imports before matching and saving, and finalizes the playlist before likes.
+  Public Yandex links retain version, artists, album and duration for matching.
+- Import modal: use the theme surface instead of an inverted color mix.
+  Serbian software-renderer coverage is distinct from a physical device check.
+- Shared YouTube access and local Google refresh are separate. No claim of
+  cross-client refresh, first-time Android OAuth, authenticated playback,
+  preference migration or release readiness.
