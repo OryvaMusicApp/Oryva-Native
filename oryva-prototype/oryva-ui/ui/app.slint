@@ -8,7 +8,8 @@ import { OryvaMenu, SortPopup, MenuItem, MenuSurface } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
-import { ProfileField, ProfilePrivacy, ProfileSettings, ProfileCrop } from "settings.slint";
+import { ProfileField, ProfilePrivacy, ProfileSettings, ProfileCrop, ImportReview, ImportChoice } from "settings.slint";
+export { ImportChoice }
 export { Auth, AuthStep, PrivacyOption }
 import { Language } from "language.slint";
 import { TransportButton, PlayerFrame, QualityMenu } from "player.slint";
@@ -508,6 +509,7 @@ export global App {
     callback liked-action(int);
     callback save-detail-playlist();
     callback open-public-playlist(string);
+    pure callback playlist-provider(string) -> string;
     callback enqueue-track(int, bool);
     callback open-collection(CollectionRow);
     callback detail-back();
@@ -7894,11 +7896,16 @@ export component MainWindow inherits Window {
             backdrop-blur: 4px;
             TouchArea { clicked => { if !Auth.busy { App.creating-playlist = false; } } }
             if draft-layer.progress > 0: draft := Rectangle {
-                property <bool> importing: !Auth.enabled;
+                property <bool> importing: !Auth.enabled || (!self.pending && self.import-active);
                 property <bool> pending: App.playlist-picker-track >= 0 || App.picking-selection;
                 property <bool> valid: App.has-query(title-field.text) && !root.choosing-art && !Auth.busy && Auth.enabled;
                 width: min(440px, parent.width - 32px);
-                height: self.importing ? 340px : (self.pending ? 354px : 404px) + (Auth.message == "" ? 0px : 24px);
+                property <bool> submitted;
+                property <bool> import-active: Settings.import-from-link && (Settings.import-ready || Settings.import-busy);
+                property <bool> show-result: self.import-active || (self.submitted && Settings.import-message != "" && Auth.message == "");
+                property <bool> reviewing: self.importing && self.import-active && Settings.import-choices.length > 0;
+                height: self.reviewing ? min(670px, parent.height - 24px) : self.importing ? 260px + (self.show-result ? 72px : 0px)
+                    + (Auth.message != "" ? 24px : 0px) : (self.pending ? 354px : 404px) + (Auth.message == "" ? 0px : 24px);
                 animate height { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2 - (root.draft-open ? 24px : 9px) * (1 - draft-layer.progress);
@@ -7909,11 +7916,11 @@ export component MainWindow inherits Window {
                 background: draft.importing ? Theme.elevated : Theme.elevated.transparentize(0.1); backdrop-blur: 24px;
                 drop-shadow-blur: 80px; drop-shadow-color: #0006; drop-shadow-offset-y: 24px;
                 TouchArea {}
-                Text { x: 20px; y: 18px; height: 22px; text: Language.t(draft.importing ? "Import" : "Create playlist"); font-size: 18px; font-weight: 500; color: Theme.foreground; }
-                Text { x: 20px; y: 42px; height: 17px; width: parent.width - 70px; overflow: elide; text: Language.t(draft.importing ? "Import a playlist" : draft.pending ? "Add to playlist" : "Create a brand new empty playlist"); font-size: 13px; color: draft.importing ? Theme.secondary : Theme.tertiary; }
+                Text { x: 20px; y: draft.importing ? 21px : 18px; height: 22px; text: Language.t(draft.importing ? "Import a playlist" : "Create playlist"); font-size: 18px; font-weight: 500; color: Theme.foreground; }
+                Text { x: 20px; y: draft.importing ? 47px : 42px; height: draft.importing ? 40px : 17px; width: parent.width - 70px; wrap: word-wrap; overflow: elide; text: Language.t(draft.importing ? "Paste a link from YouTube, SoundCloud, Spotify, Deezer, Apple Music or Yandex Music" : draft.pending ? "Add to playlist" : "Create a brand new empty playlist"); font-size: 13px; color: draft.importing ? Theme.secondary : Theme.tertiary; }
                 ChromeButton { x: parent.width - 52px; y: 16px; width: 32px; height: 32px; label: Language.t("Close"); icon: @image-url("icons/close.svg"); enabled: !Auth.busy; clicked => { App.creating-playlist = false; } }
                 if !draft.pending: Rectangle {
-                    x: 20px; y: 73px; width: parent.width - 40px; height: 38px; border-radius: 12px; background: draft.importing ? Theme.hover : Theme.surface;
+                    x: 20px; y: draft.importing ? 101px : 73px; width: parent.width - 40px; height: 38px; border-radius: 12px; background: draft.importing ? Theme.hover : Theme.surface;
                     Rectangle {
                         x: draft.importing ? parent.width / 2 + 2px : 4px; y: 4px; width: (parent.width - 12px) / 2; height: 30px;
                         border-radius: 9px; background: Theme.elevated;
@@ -7977,19 +7984,65 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if draft.importing: VerticalLayout {
-                    x: 20px; y: 125px; width: parent.width - 40px; height: 138px; spacing: 10px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        public-id := LineEdit { placeholder-text: "Oryva playlist ID / URL"; accepted => { App.open-public-playlist(self.text); } }
-                        AccountButton { width: 110px; label: Language.t("Open"); enabled: App.has-query(public-id.text); clicked => { App.open-public-playlist(public-id.text); } }
+                if draft.importing: import-field := Rectangle {
+                    x: 20px; y: 154px; width: parent.width - 40px; height: 44px;
+                    property <string> provider: App.playlist-provider(public-id.text);
+                    property <string> hint: provider != "" ? provider : Language.t("Paste a link from YouTube, SoundCloud, Spotify, Deezer, Apple Music or Yandex Music");
+                    background: Theme.hover; border-radius: 12px;
+                    border-width: 1px; border-color: Theme.border;
+                    Image { x: 14px; width: 16px; height: 16px; source: @image-url("icons/link.svg"); colorize: Theme.secondary; }
+                    public-id := FormInput {
+                        x: 28px; width: parent.width - 68px; height: 44px; limit: 2048;
+                        border-width: 0px; background: transparent;
+                        enabled: !draft.import-active; placeholder-text: Language.t("Paste link…");
+                        changed text => { Auth.message = ""; draft.submitted = false; }
+                        accepted => { submit.clicked(); }
                     }
-                    if Auth.enabled: HorizontalLayout {
-                        spacing: 8px;
-                        AccountButton { label: "Exportify CSV"; enabled: !Settings.import-busy && !Settings.import-ready; clicked => { Settings.import-tracks(false); } }
-                        AccountButton { label: "Music from Yandex"; enabled: !Settings.import-busy && !Settings.import-ready; clicked => { Settings.import-tracks(true); } }
+                    Image {
+                        x: parent.width - 30px; width: 16px; height: 16px;
+                        source: parent.provider == "" ? @image-url("icons/info-circle.svg") : @image-url("icons/check.svg");
+                        colorize: parent.provider != "" ? Theme.accent : help.has-hover ? Theme.secondary : Theme.tertiary;
                     }
-                    Text { text: Language.t(Settings.import-message); color: Theme.secondary; wrap: word-wrap; font-size: 13px; }
+                    help-focus := FocusScope { x: parent.width - 38px; width: 32px; height: 32px; }
+                    help := TouchArea {
+                        x: parent.width - 38px; width: 32px; height: 32px; mouse-cursor: MouseCursor.help;
+                        accessible-role: button; accessible-label: parent.hint;
+                        clicked => { help-focus.focus(); }
+                    }
+                    if help.has-hover || help-focus.has-focus: Rectangle {
+                        width: parent.provider == "" ? min(240px, parent.width) : tip.preferred-width + 20px;
+                        height: tip.preferred-height + 10px;
+                        x: min(parent.width - 22px - self.width / 2, draft-layer.width - draft.x - 28px - self.width);
+                        y: 6px - self.height; border-radius: 4px; background: #232325;
+                        tip := Text { x: 10px; y: 5px; width: min(220px, import-field.width - 20px); text: import-field.hint;
+                            font-size: 12px; font-weight: 500; color: white; wrap: word-wrap; }
+                    }
+                    if draft.show-result: Text {
+                        y: 51px; width: parent.width; height: 62px;
+                        text: Language.t(Settings.import-message); color: Theme.secondary; wrap: word-wrap; overflow: elide; font-size: 13px;
+                    }
+                    if draft.show-result && Settings.import-open: AccountButton {
+                        x: 0px; y: draft.height - 204px; width: min(185px, parent.width - 100px); height: 32px;
+                        label: Language.t("Open playlist"); clicked => { Settings.open-import(); }
+                    }
+                    submit := AccountButton {
+                        visible: !draft.import-active; enabled: !Settings.import-ready && !Settings.import-busy;
+                        x: parent.width - self.width; y: draft.height - 204px; width: max(66px, measure-import.preferred-width + 24px); height: 32px;
+                        label: Language.t("Import"); primary: true; background: Theme.foreground;
+                        primary-ink: Theme.light ? #fff : #111;
+                        measure-import := Text { visible: false; text: parent.label; font-size: 13px; font-weight: 500; }
+                        clicked => {
+                            if !Settings.import-ready && !Settings.import-busy {
+                                Auth.message = ""; draft.submitted = true;
+                                App.open-public-playlist(public-id.text);
+                            }
+                        }
+                    }
+                }
+                if draft.reviewing: Rectangle {
+                    x: 12px; y: 14px; width: parent.width - 24px; height: parent.height - 76px; background: Theme.elevated;
+                    TouchArea {}
+                    ImportReview { x: 8px; width: parent.width - 16px; height: parent.height; }
                 }
                 Text { x: 20px; y: parent.height - 70px; width: parent.width - 40px; height: 22px; text: Language.t(Auth.message); color: Theme.secondary; font-size: 12px; overflow: elide; }
                 if !draft.importing: AccountButton {
@@ -7997,10 +8050,10 @@ export component MainWindow inherits Window {
                     label: Language.t(Auth.busy ? "Creating playlist…" : "Create playlist"); enabled: draft.valid;
                     clicked => { root.save-playlist-title(title-field.text, description.text); }
                 }
-                if draft.importing && (Settings.import-ready || Settings.import-busy): HorizontalLayout {
+                if draft.importing && draft.import-active: HorizontalLayout {
                     x: 20px; y: parent.height - 54px; width: parent.width - 40px; height: 38px; spacing: 8px;
-                    AccountButton { label: Language.t("Cancel"); enabled: !Settings.import-saving; clicked => { Settings.cancel-import(); } }
-                    AccountButton { label: Language.t("Import"); primary: true; enabled: Settings.import-ready && !Settings.import-saving; clicked => { Settings.confirm-import(); } }
+                    AccountButton { label: Language.t("Cancel"); clicked => { Settings.cancel-import(); } }
+                    AccountButton { label: Language.t(draft.reviewing ? "Import selected" : Settings.import-retry ? "Retry" : "Import"); primary: true; enabled: Settings.import-ready && !Settings.import-saving; clicked => { Settings.confirm-import(); } }
                 }
             }
         }

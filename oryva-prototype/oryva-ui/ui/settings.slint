@@ -1,4 +1,4 @@
-import { LineEdit, ScrollView, Slider } from "std-widgets.slint";
+import { LineEdit, ScrollView, Slider, ListView } from "std-widgets.slint";
 import { ChromeButton, Shell, Theme } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption } from "login.slint";
 import { OryvaMenu, MenuItem } from "menu.slint";
@@ -19,7 +19,10 @@ export struct ShortcutRow { entries: [ShortcutEntry] }
 export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 
+export struct ImportChoice { original: string, candidate: string, detail: string, accepted: bool }
 export global Settings {
+    in property <[ImportChoice]> import-choices;
+    callback choose-match(int, bool);
     // Opt-in comparison mode retains the original live stacked blur.
     in property <bool> legacy-effects: false;
     in property <bool> profile-scroll: false;
@@ -133,6 +136,7 @@ export global Settings {
     in property <bool> import-saving;
     in property <bool> import-yandex;
     in property <string> yandex-import-id;
+    in property <bool> import-from-link;
     in property <bool> youtube-connected;
     in property <string> youtube-name;
     in property <string> youtube-subtitle;
@@ -171,7 +175,7 @@ export global Settings {
     callback rename-device(string);
     callback pair(string);
     callback transfer(int);
-    callback import-tracks(bool);
+    callback import-tracks(bool, string);
     callback youtube-restore();
     callback youtube-disconnect();
     callback youtube-library-refresh();
@@ -568,6 +572,32 @@ component YoutubeAccount inherits VerticalLayout {
     }
 }
 
+export component ImportReview inherits VerticalLayout {
+    spacing: 6px;
+    Text { text: Language.t("Review Import") + " · " + Settings.import-choices.length; color: Theme.foreground; font-size: 15px; font-weight: 600; }
+    HorizontalLayout {
+        height: 32px; spacing: 6px;
+        AccountButton { label: Language.t("Select all"); clicked => { Settings.choose-match(-1, true); } }
+        AccountButton { label: Language.t("Deselect all"); clicked => { Settings.choose-match(-1, false); } }
+    }
+    ListView {
+        for item[i] in Settings.import-choices: Rectangle {
+            height: 134px;
+            Rectangle {
+                height: 126px; border-radius: 10px; background: Theme.surface; border-width: 1px; border-color: Theme.border;
+                Text { x: 10px; y: 7px; width: parent.width - 114px; height: 34px; text: item.original; color: Theme.secondary; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                Text { x: parent.width - 102px; width: 92px; y: 14px; horizontal-alignment: right; text: item.detail; color: Theme.secondary; font-size: 12px; }
+                Text { x: 10px; y: 42px; width: parent.width - 20px; height: 36px; text: item.candidate; color: Theme.foreground; font-size: 13px; wrap: word-wrap; overflow: elide; }
+                HorizontalLayout {
+                    x: 10px; y: 84px; width: parent.width - 20px; height: 32px; spacing: 8px;
+                    AccountButton { primary: item.accepted; label: Language.t("Add"); clicked => { Settings.choose-match(i, true); } }
+                    AccountButton { primary: !item.accepted; label: Language.t("Skip"); clicked => { Settings.choose-match(i, false); } }
+                }
+            }
+        }
+    }
+}
+
 component ProviderSettings inherits VerticalLayout {
     private property <bool> spotify: Settings.page == SettingsPage.Spotify;
     private property <bool> yandex: Settings.page == SettingsPage.Yandex;
@@ -586,11 +616,16 @@ component ProviderSettings inherits VerticalLayout {
             : root.account.connected ? "Connected" : root.yandex ? "Not signed in" : "Sign in to import personal playlists.");
         HorizontalLayout {
             spacing: 8px;
+            if root.spotify && root.account.connected: ActionButton {
+                width: 110px; label: Language.t("Import");
+                enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
+                clicked => { Settings.import-tracks(false, "spotify-likes"); }
+            }
             if root.yandex && (root.account.connected || Settings.yandex-import-id != ""): ActionButton {
                 width: Settings.yandex-import-id != "" ? 172px : 88px;
                 label: Language.t(Settings.yandex-import-id != "" ? "Add to Liked Songs" : "Import");
                 enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
-                clicked => { Settings.import-tracks(true); }
+                clicked => { Settings.import-tracks(true, ""); }
             }
             ActionButton {
                 private property <bool> outline: root.yandex && root.account.connected;
@@ -613,15 +648,18 @@ component ProviderSettings inherits VerticalLayout {
         ActionButton {
             width: 132px; label: Language.t("Import") + " CSV";
             enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
-            clicked => { Settings.import-tracks(false); }
+            clicked => { Settings.import-tracks(false, ""); }
         }
     }
-    if !root.youtube && root.yandex == Settings.import-yandex && (Settings.import-message != "" || Settings.import-busy): SettingCard {
+    if !Settings.import-from-link && !root.youtube && root.yandex == Settings.import-yandex && Settings.import-choices.length > 0: ImportReview {
+        height: 320px;
+    }
+    if !Settings.import-from-link && !root.youtube && root.yandex == Settings.import-yandex && (Settings.import-message != "" || Settings.import-busy): SettingCard {
         SettingRow {
             title: Language.t(Settings.import-message);
             HorizontalLayout {
                 spacing: 6px;
-                if !Settings.import-saving && (Settings.import-ready || Settings.import-busy): AccountButton {
+                if Settings.import-ready || Settings.import-busy: AccountButton {
                     width: 94px; height: 34px; label: Language.t("Cancel"); clicked => { Settings.cancel-import(); }
                 }
                 if Settings.import-ready: AccountButton {

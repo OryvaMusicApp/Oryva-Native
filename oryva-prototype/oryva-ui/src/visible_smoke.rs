@@ -2372,6 +2372,59 @@ mod menu_tests {
     }
 
     #[test]
+    fn import_playlist_modal_submits_pasted_link_from_compact_footer() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let app = ui.global::<App>();
+        let serbian = include_str!("../assets/interface.tsv").lines().next().unwrap()
+            .split('\t').position(|code| code == "sr").unwrap();
+        ui.global::<crate::Language>().set_selected(serbian as i32);
+        ui.global::<crate::Language>().on_translate(|i, source, _|
+            crate::locale::lookup(i as usize, &source).into());
+        ui.global::<Auth>().set_enabled(true);
+        ui.global::<Auth>().set_locked(false);
+        app.on_limit_text(|s, _| s);
+        let submitted = Rc::new(RefCell::new(Vec::new()));
+        app.on_open_public_playlist({
+            let submitted = submitted.clone();
+            move |link| submitted.borrow_mut().push(link.to_string())
+        });
+        ui.show().unwrap();
+        app.set_creating_playlist(true);
+        let settle = || {
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(Duration::from_millis(250));
+            slint::platform::update_timers_and_animations();
+        };
+        settle();
+        click(ui.window(), 700., 280.);
+        settle();
+        for (preset, name) in [(0, "amoled"), (1, "dark"), (8, "light")] {
+            ui.global::<crate::Theme>().set_preset(preset);
+            slint::platform::update_timers_and_animations();
+            let frame = ui.window().take_snapshot().unwrap();
+            let pixels = frame.as_slice();
+            let background = pixels[290 * frame.width() as usize + 600].r;
+            assert!(if preset == 8 { background > 180 } else { background < 75 },
+                "{name} dialog background: {background}");
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                let path = std::path::PathBuf::from(dir).join(format!("import-sr-{name}.png"));
+                image::RgbaImage::from_raw(frame.width(), frame.height(),
+                    pixels.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
+                    .unwrap().save(path).unwrap();
+            }
+        }
+        click(ui.window(), 500., 436.);
+        let link = "https://music.youtube.com/playlist?list=PL_test";
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: link.into() });
+        click(ui.window(), 763., 486.);
+        assert_eq!(&*submitted.borrow(), &[link]);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn create_playlist_modal_handles_submit_busy_and_escape_without_navigation() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();

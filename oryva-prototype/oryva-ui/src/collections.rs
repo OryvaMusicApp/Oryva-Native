@@ -1430,12 +1430,24 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             app.invoke_open_collection(target);
         }
     });
+    app.on_playlist_provider(|input| {
+        oryva_platform::integrations::playlist::parse(&input)
+            .map(|p| p.name).unwrap_or_default().into()
+    });
     app.on_open_public_playlist({
         let weak = ui.as_weak();
         move |input| {
             let Some(ui) = weak.upgrade() else { return };
+            if oryva_platform::integrations::playlist::parse(&input).is_some() {
+                ui.global::<crate::Settings>().invoke_import_tracks(false, input);
+                return;
+            }
             let Some(id) = oryva_platform::catalog::public_playlist_target(&input) else {
-                ui.global::<Auth>().set_message("Enter a playlist ID or an Oryva playlist link.".into());
+                ui.global::<Auth>().set_message(if input.trim().is_empty() {
+                    "Paste a link first"
+                } else {
+                    "Unrecognized or unsupported link"
+                }.into());
                 return;
             };
             ui.global::<App>().set_creating_playlist(false);

@@ -21,6 +21,9 @@ use url::Url;
 use wry::{WebContext, WebView, WebViewBuilder};
 use zeroize::Zeroizing;
 
+mod collection;
+use collection::{SpotifyCollection, valid_spotify_page};
+
 const SPOTIFY: &str = "https://open.spotify.com/";
 const LOGIN: &str = "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
 const FAILED: &str = "Could not update your Spotify sign-in. Try again.";
@@ -28,7 +31,11 @@ const FAILED: &str = "Could not update your Spotify sign-in. Try again.";
 #[derive(Serialize, Deserialize)]
 enum Request {
     Yandex,
-    Spotify { partition: [u8; 32], action: Action },
+    Spotify {
+        partition: [u8; 32],
+        action: Action,
+        page: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +43,7 @@ enum Reply {
     Cancelled,
     Yandex(String),
     Spotify(Option<Identity>),
+    Tracks(String, Vec<(String, String)>),
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -60,7 +68,16 @@ pub fn spotify(
     alive: &Weak<()>,
 ) -> Result<Option<ProviderProfile>, &'static str> {
     let partition = Sha256::digest(owner.as_bytes()).into();
-    match launch(Request::Spotify { partition, action }, alive).map_err(|_| FAILED)? {
+    match launch(
+        Request::Spotify {
+            partition,
+            action,
+            page: None,
+        },
+        alive,
+    )
+    .map_err(|_| FAILED)?
+    {
         Reply::Spotify(profile) => Ok(profile.map(|p| ProviderProfile {
             name: p.name,
             avatar: p.avatar,
@@ -68,6 +85,24 @@ pub fn spotify(
         })),
         Reply::Cancelled => Ok(None),
         _ => Err(FAILED),
+    }
+}
+
+pub fn spotify_tracks(
+    owner: &str,
+    page: String,
+    alive: &Weak<()>,
+) -> Result<(String, Vec<(String, String)>), &'static str> {
+    let partition = Sha256::digest(owner.as_bytes()).into();
+    let request = Request::Spotify {
+        partition,
+        action: Action::Check,
+        page: Some(page),
+    };
+    match launch(request, alive) {
+        Ok(Reply::Tracks(title, tracks)) if !tracks.is_empty() => Ok((title, tracks)),
+        Ok(Reply::Spotify(None)) => Err("Sign in to Spotify"),
+        _ => Err("Failed to import playlist"),
     }
 }
 
@@ -82,8 +117,18 @@ fn launch(request: Request, alive: &Weak<()>) -> std::io::Result<Reply> {
         let input = child.stdin.as_mut().unwrap();
         serde_json::to_writer(&mut *input, &request)?;
         input.write_all(b"\n")?;
+        // A collection is larger than an OS pipe. Drain while the child writes.
+        let stdout = child.stdout.take().unwrap();
+        let reader = std::thread::Builder::new()
+            .name("oryva-provider-reply".into())
+            .spawn(move || {
+                let mut bytes = Zeroizing::new(Vec::new());
+                stdout.take(16 * 1024 * 1024).read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            })?;
         let deadline = Instant::now()
             + Duration::from_secs(match request {
+                Request::Spotify { page: Some(_), .. } => 600,
                 Request::Spotify {
                     action: Action::Check | Action::Disconnect,
                     ..
@@ -95,13 +140,9 @@ fn launch(request: Request, alive: &Weak<()>) -> std::io::Result<Reply> {
                 if !status.success() {
                     break;
                 }
-                let mut bytes = Zeroizing::new(Vec::new());
-                child
-                    .stdout
-                    .take()
-                    .unwrap()
-                    .take(4096)
-                    .read_to_end(&mut bytes)?;
+                let bytes = reader
+                    .join()
+                    .map_err(|_| std::io::Error::other("Provider reply failed"))??;
                 return Ok(serde_json::from_slice(&bytes)?);
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -122,7 +163,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Missing parent".into());
     }
     let mut line = String::new();
-    std::io::stdin().lock().take(512).read_line(&mut line)?;
+    std::io::stdin().lock().take(1024).read_line(&mut line)?;
     let request: Request = serde_json::from_str(&line)?;
     std::thread::spawn(|| {
         // Parent exit also closes a pending login window.
@@ -138,13 +179,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn window(request: Request) -> Result<Reply, Box<dyn std::error::Error>> {
     let (title, size, action, directory) = match request {
         Request::Yandex => ("Yandex ID", (520, 680), Action::Connect, None),
-        Request::Spotify { partition, action } => {
+        Request::Spotify {
+            partition,
+            action,
+            ref page,
+        } => {
+            if let Some(page) = page
+                && !valid_spotify_page(page)
+            {
+                return Err(FAILED.into());
+            }
             let folder = partition
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
             let path = crate::desktop::profile_dir()?.join("spotify").join(folder);
-            if action != Action::Connect && !path.try_exists()? {
+            if action != Action::Connect && page.is_none() && !path.try_exists()? {
                 return Ok(Reply::Spotify(None));
             }
             let mut builder = std::fs::DirBuilder::new();
@@ -189,7 +239,7 @@ fn window(request: Request) -> Result<Reply, Box<dyn std::error::Error>> {
                     false
                 })
         }
-        Request::Spotify { .. } => {
+        Request::Spotify { ref page, .. } => {
             #[cfg(target_os = "macos")]
             let builder = {
                 use wry::WebViewBuilderExtDarwin;
@@ -202,7 +252,9 @@ fn window(request: Request) -> Result<Reply, Box<dyn std::error::Error>> {
                 builder.with_data_store_identifier(partition[..16].try_into()?)
             };
             let builder = builder.with_navigation_handler(|raw| spotify_navigation(&raw));
-            if action == Action::Connect {
+            if let Some(page) = page {
+                builder.with_url(page)
+            } else if action == Action::Connect {
                 builder.with_url(LOGIN)
             } else {
                 builder
@@ -219,6 +271,7 @@ fn window(request: Request) -> Result<Reply, Box<dyn std::error::Error>> {
     let view = builder.build(&window)?;
 
     let mut spotify = Spotify::default();
+    let mut collection = SpotifyCollection::default();
     if action == Action::Disconnect {
         view.clear_all_browsing_data()?;
     }
@@ -248,6 +301,13 @@ fn window(request: Request) -> Result<Reply, Box<dyn std::error::Error>> {
                     });
                     reply.map(|r| r.map(|mut token| Reply::Yandex(std::mem::take(&mut *token))))
                 }
+                Request::Spotify {
+                    page: Some(ref page),
+                    ..
+                } => match collection.step(&view, page) {
+                    Ok(reply) => reply.map(Ok),
+                    Err(_) => Some(Err(FAILED)),
+                },
                 Request::Spotify { .. } => match spotify.step(&view, &window, action) {
                     Ok(reply) => reply.map(Ok),
                     Err(_) => Some(Err(FAILED)),

@@ -233,6 +233,11 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
         page.items.sort_by(|a,b| a.position.total_cmp(&b.position));
         page.items.into_iter().map(|item| Track::from(item.track).id).collect::<Vec<_>>()
     };
+    let write_error = |error: Error| match error {
+        Error::Network | Error::Timeout | Error::InvalidResponse | Error::Http { status: 500..=599, .. } =>
+            crate::imports::UNCONFIRMED,
+        _ => error.message(),
+    };
     match step {
         Write::ReadLikes => unreachable!("likes are handled by the account library"),
         Write::FindYandex(expected) => {
@@ -264,16 +269,16 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
             if let Some(p) = unfinished.next() {
                 if unfinished.next().is_some() { return Err("Multiple unfinished imports. Check your library."); }
                 let page = client.playlist(&p.id).map_err(message)?;
-                if page.playlist.is_public || page.playlist.description != p.description {
+                if page.playlist.id != p.id || page.playlist.title != plan.title
+                    || page.playlist.is_public || page.playlist.description != p.description {
                     return Err("Imported playlist changed. Check your library.");
                 }
                 let existing = ordered_ids(page);
                 if !plan.ids.starts_with(&existing) { return Err("Imported playlist changed. Check your library."); }
                 return Ok(Checkpoint { id: p.id.clone(), added: existing.len(), ..Default::default() });
             }
-            for (index, p) in lists.iter().filter(eligible)
-                .filter(|p| p.description.as_deref().and_then(playlist_source) == Some(plan.source)).enumerate() {
-                if index == 4 { return Err("Multiple matching imports. Check your library."); }
+            for p in lists.iter().filter(eligible)
+                .filter(|p| p.description.as_deref().and_then(playlist_source) == Some(plan.source)) {
                 if ordered_ids(client.playlist(&p.id).map_err(message)?) == plan.ids {
                     return Ok(Checkpoint { id: p.id.clone(), added: plan.ids.len(), finished: true, ..Default::default() });
                 }
@@ -287,19 +292,18 @@ fn import_step(client: &mut AccountClient, step: crate::imports::Write)
             let description = page.playlist.description.as_deref().unwrap_or_default();
             let tag = plan.tag();
             let finalized = description == tag;
-            if page.playlist.is_public || (!finalized && !crate::imports::ImportPlan::matches_pending(&plan.pending_label(), description)) || ordered_ids(page) != plan.ids {
+            if page.playlist.id != id || page.playlist.title != plan.title || page.playlist.is_public
+                || (!finalized && !crate::imports::ImportPlan::matches_pending(&plan.pending_label(), description)) || ordered_ids(page) != plan.ids {
                 return Err("Imported playlist changed. Check your library.");
             }
             if finalized { return Ok(Checkpoint::default()); }
             client.update_playlist(&id, serde_json::json!({"description":tag})).map_err(message)?;
         }
-        Write::Reconcile(id, track) => {
-            let playlist = client.playlist(&id).map_err(message)?;
-            if !playlist.items.into_iter().any(|item| Track::from(item.track).id == track.id) {
-                client.add_playlist_track(&id, &track).map_err(message)?;
-            }
+        Write::Batch(id, tracks) => {
+            let complete = client.add_playlist_snapshots(&id, &tracks).map_err(write_error)?;
+            return Ok(Checkpoint { added: if complete { tracks.len() } else { 0 }, ..Default::default() });
         }
-        Write::Add(id, track) => { client.add_playlist_track(&id, &track).map_err(message)?; }
+        Write::Add(id, track) => { client.add_playlist_track(&id, &track).map_err(write_error)?; }
         Write::Like(track) => { client.set_liked(&track, true).map_err(message)?; }
     }
     Ok(Checkpoint::default())
@@ -361,8 +365,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         let had_session = client.has_session();
         let restoring = matches!(command, Command::Restore);
         if matches!(command, Command::ImportStep { step: crate::imports::Write::Begin(_)
-            | crate::imports::Write::Finish(..) | crate::imports::Write::Reconcile(..)
-            | crate::imports::Write::Add(..), .. } | Command::CreatePlaylist { .. }
+            | crate::imports::Write::Finish(..)
+            | crate::imports::Write::Batch(..) | crate::imports::Write::Add(..), .. } | Command::CreatePlaylist { .. }
             | Command::EditPlaylist(..) | Command::DeletePlaylist(..) | Command::PlaylistCover(..)
             | Command::AddPlaylistTrack(..) | Command::RemovePlaylistItem(..)
             | Command::MovePlaylistItem(..) | Command::Selection { .. } | Command::SetLiked(..)
