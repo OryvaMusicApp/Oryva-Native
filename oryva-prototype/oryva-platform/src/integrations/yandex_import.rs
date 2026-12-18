@@ -108,6 +108,48 @@ fn track_key(track: &Track) -> Key {
     }
 }
 
+#[derive(Default)]
+pub struct RecordingIndex {
+    ids: HashSet<String>,
+    durations: HashMap<Key, Vec<f64>>,
+}
+
+impl RecordingIndex {
+    // The existing library can contain distinct IDs for the same recording.
+    // Keep every identity and duration when seeding, just like TrackIndex.add.
+    pub fn remember(&mut self, track: &Track) {
+        if track.id.is_empty() || !self.ids.insert(track.id.clone()) {
+            return;
+        }
+        let key = track_key(track);
+        if !key.0.is_empty() && !key.1.is_empty() && track.duration_ms > 0. {
+            self.durations
+                .entry(key)
+                .or_default()
+                .push(track.duration_ms);
+        }
+    }
+
+    pub fn insert(&mut self, track: &Track) -> bool {
+        if track.id.is_empty() || self.ids.contains(&track.id) {
+            return false;
+        }
+        let key = track_key(track);
+        if !key.0.is_empty() && !key.1.is_empty() && track.duration_ms > 0. {
+            let durations = self.durations.entry(key).or_default();
+            if durations
+                .iter()
+                .any(|d| (d - track.duration_ms).abs() <= 2000.)
+            {
+                return false;
+            }
+            durations.push(track.duration_ms);
+        }
+        self.ids.insert(track.id.clone());
+        true
+    }
+}
+
 impl Song {
     pub(super) fn parse(entry: &Value) -> Option<(String, Self)> {
         let id = numeric(&entry["id"])?;
@@ -269,22 +311,11 @@ fn run(
     if done != count || !progress(done, count) {
         return Err("");
     }
-    let mut ids = HashSet::new();
-    let mut recordings = HashMap::<Key, Vec<f64>>::new();
+    let mut recordings = RecordingIndex::default();
     let tracks: Vec<_> = tracks
         .into_iter()
         .flatten()
-        .filter(|t| {
-            if !ids.insert(t.id.clone()) {
-                return false;
-            }
-            let durations = recordings.entry(track_key(t)).or_default();
-            if durations.iter().any(|d| (d - t.duration_ms).abs() <= 2000.) {
-                return false;
-            }
-            durations.push(t.duration_ms);
-            true
-        })
+        .filter(|t| recordings.insert(t))
         .collect();
     if tracks.is_empty()
         && let Some(error) = failure
@@ -292,4 +323,71 @@ fn run(
         return Err(error);
     }
     Ok(tracks)
+}
+
+#[test]
+fn recording_identity_requires_positive_duration_and_metadata() {
+    let mut index = RecordingIndex::default();
+    type Row = (String, String, Vec<String>, f64, bool);
+    let rows: Vec<Row> =
+        serde_json::from_str(include_str!("../../tests/fixtures/yandex-recordings.json")).unwrap();
+    for (id, title, names, duration_ms, expected) in rows {
+        let track = Track {
+            id,
+            title,
+            artists: names.join(", "),
+            duration_ms,
+            ..Default::default()
+        };
+        assert_eq!(index.insert(&track), expected, "source {}", track.id);
+    }
+}
+
+#[test]
+fn matching_preserves_source_order_at_library_sizes() {
+    for size in [0, 1, 100, 1000, 5000] {
+        let started = Instant::now();
+        let tracks = run(
+            size,
+            |i, _| {
+                Ok(Some(Track {
+                    id: i.to_string(),
+                    title: format!("Трек {i}"),
+                    artists: "Б, А".into(),
+                    duration_ms: 10000.,
+                    ..Default::default()
+                }))
+            },
+            |done, total| done <= total && total == size,
+        )
+        .unwrap();
+        assert_eq!(tracks.len(), size);
+        assert!(
+            tracks
+                .iter()
+                .enumerate()
+                .all(|(i, track)| track.id == i.to_string())
+        );
+        eprintln!("synthetic {size}: {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn matching_cancellation_and_throttling_do_not_publish_partial_results() {
+    assert_eq!(
+        run(100, |_, _| Ok(None), |done, _| done < 10).err(),
+        Some("")
+    );
+    assert_eq!(
+        run(100, |_, _| Err(LIMITED), |_, _| true).err(),
+        Some(LIMITED)
+    );
+    let now = UNIX_EPOCH + Duration::from_secs(1);
+    assert_eq!(delay(0, Some("5"), now), Ok(Duration::from_secs(5)));
+    assert_eq!(delay(2, Some("1"), now), Ok(Duration::from_secs(6)));
+    assert_eq!(
+        delay(0, Some("Thu, 01 Jan 1970 00:01:01 GMT"), now),
+        Ok(Duration::from_secs(60))
+    );
+    assert_eq!(delay(0, Some("61"), now), Err(LIMITED));
 }
