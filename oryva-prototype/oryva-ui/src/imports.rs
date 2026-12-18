@@ -130,8 +130,14 @@ fn yandex_account(
     alive: &Weak<()>,
 ) -> Result<Update, &'static str> {
     const SYNC: &str = "Could not sync the Yandex connection.";
-    let remote = session(commands, owner, ProviderRequest::Read(Provider::Yandex, known))
+    // A conditional GET omits the grant on an unchanged revision. Never
+    // mistake that omission for permission to replace a connection.
+    let since = if action == Action::Check { known } else { 0 };
+    let remote = session(commands, owner, ProviderRequest::Read(Provider::Yandex, since))
         .map_err(|_| SYNC)?;
+    if action == Action::Disconnect && remote.revision != known {
+        return Err(SYNC);
+    }
     if action == Action::Check && known > 0 && remote.revision == known {
         return Ok(Update::Unchanged);
     }
@@ -181,7 +187,7 @@ impl Link {
             .zip(self.owner.clone()) else { return };
         let (tx, rx) = mpsc::sync_channel(1);
         let alive = Arc::downgrade(&self.alive);
-        let known = if action == Action::Check { self.revision } else { 0 };
+        let known = self.revision;
         self.checked = Some(Instant::now());
         account.message = "".into();
         let worker = std::thread::Builder::new().name("oryva-provider".into()).spawn(move || {
@@ -1018,7 +1024,7 @@ fn yandex_check_never_launches_login_and_disconnect_uses_current_revision() {
     let live = Arc::new(());
     let alive = Arc::downgrade(&live);
     let account = std::thread::spawn(move || {
-        for expected in [0, 7, 0] {
+        for expected in [0, 7, 0, 0] {
             let Command::ProviderSession { owner, request: ProviderRequest::Read(Provider::Yandex, known), result }
                 = rx.recv().unwrap() else { panic!("expected read") };
             assert_eq!(owner, "liner:fixture");
@@ -1034,6 +1040,7 @@ fn yandex_check_never_launches_login_and_disconnect_uses_current_revision() {
     let run = |action, known| yandex_account(&tx, "liner:fixture", action, known, &alive).unwrap();
     assert!(matches!(run(Action::Check, 0), Update::Account(7, None)));
     assert!(matches!(run(Action::Check, 7), Update::Unchanged));
-    assert!(matches!(run(Action::Disconnect, 0), Update::Account(8, None)));
+    assert!(yandex_account(&tx, "liner:fixture", Action::Disconnect, 6, &alive).is_err());
+    assert!(matches!(run(Action::Disconnect, 7), Update::Account(8, None)));
     account.join().unwrap();
 }
