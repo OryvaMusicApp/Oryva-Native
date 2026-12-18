@@ -210,6 +210,10 @@ impl Access {
             && self.expires_at.is_none_or(|at| at > crate::connect::now())
     }
 
+    pub fn refresh_due(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= crate::connect::now().saturating_add(60_000))
+    }
+
     pub fn yandex_likes(
         &self,
         cancelled: impl Fn() -> bool,

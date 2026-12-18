@@ -53,6 +53,7 @@ pub(crate) struct Checkpoint {
 }
 
 enum YoutubeUpdate {
+    Unchanged,
     Connected(Access, ProviderProfile, Option<u64>),
     Disconnected,
     Changed,
@@ -71,7 +72,7 @@ fn disconnect_youtube(
 }
 
 fn restore_youtube(
-    commands: &mpsc::Sender<Command>, owner: &str, native: bool,
+    commands: &mpsc::Sender<Command>, owner: &str, native: bool, known: u64,
 ) -> Result<YoutubeUpdate, &'static str> {
     if native {
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -83,8 +84,11 @@ fn restore_youtube(
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         return Err("Account unavailable");
     }
-    let remote = session(commands, owner, ProviderRequest::Read(Provider::Youtube, 0))?;
+    let remote = session(commands, owner, ProviderRequest::Read(Provider::Youtube, known))?;
+    // The server intentionally omits the payload for an unchanged revision.
+    if known > 0 && remote.revision <= known { return Ok(YoutubeUpdate::Unchanged); }
     let Some(access) = remote.session else { return Ok(YoutubeUpdate::Disconnected) };
+    if !access.active() { return Err("Session expired. Sign in again."); }
     let profile = access.profile(Provider::Youtube)?;
     Ok(YoutubeUpdate::Connected(access, profile, Some(remote.revision)))
 }
@@ -238,7 +242,7 @@ impl Link {
                 Ok(Update::Unchanged) => {}
                 Err(error) => account.message = error.into(),
             }
-        } else if visible && self.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(if spotify { 120 } else { 30 }))
+        } else if (visible || (!spotify && self.checked.is_none())) && self.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(if spotify { 120 } else { 30 }))
             && !settings.get_import_busy() && !settings.get_import_ready() {
             self.start(state, &mut account, spotify, Action::Check);
         } else if visible && self.avatar_slot > 0 {
@@ -696,7 +700,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             if std::thread::Builder::new().name("oryva-youtube-account".into()).spawn(move || {
                 let result = match revision.filter(|_| disconnect) {
                     Some(revision) => disconnect_youtube(&commands, &owner, revision),
-                    None => restore_youtube(&commands, &owner, native),
+                    None => restore_youtube(&commands, &owner, native, revision.unwrap_or_default()),
                 };
                 let _ = send.send((owner, request, result));
             }).is_err() {
@@ -748,7 +752,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let timer = Timer::default();
     let mut prompted = None;
     let mut owner = None::<String>;
-    let mut checked_youtube = false;
+    let mut checked_youtube = None::<Instant>;
     let mut native_youtube = false;
     let mut youtube_avatar_slot = 0;
     let mut youtube_avatar_loaded = false;
@@ -762,7 +766,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             library.borrow_mut().take();
             native_youtube = false;
             owner = current_owner;
-            checked_youtube = false;
+            checked_youtube = None;
             youtube_avatar_slot = 0;
             youtube_avatar_loaded = false;
             settings.set_youtube_connected(false);
@@ -783,7 +787,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             generation.set(generation.get().wrapping_add(1));
             settings.set_provider_busy(false);
             settings.set_provider_message("".into());
-            checked_youtube = true;
+            checked_youtube = Some(Instant::now());
             shared.borrow_mut().take();
             library.borrow_mut().take();
             clear_youtube(&ui, &mut state.borrow_mut());
@@ -793,10 +797,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             && request == generation.get() && owner.as_ref() == Some(&id)
         {
             settings.set_provider_busy(false);
+            checked_youtube = Some(Instant::now());
             match result {
+                Ok(YoutubeUpdate::Unchanged) => {}
                 Ok(YoutubeUpdate::Connected(access, profile, revision)) => {
                     *shared.borrow_mut() = revision.map(|r| (id, r));
                     let mut state = state.borrow_mut();
+                    library.borrow_mut().take();
+                    clear_youtube(&ui, &mut state);
                     settings.set_youtube_connected(true);
                     settings.set_youtube_name(profile.name.into());
                     settings.set_youtube_subtitle(profile.subtitle.into());
@@ -840,13 +848,18 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             yandex.borrow_mut().tick(&ui, &mut state, SettingsPage::Yandex);
             spotify.borrow_mut().tick(&ui, &mut state, SettingsPage::Spotify);
         }
-        // Verify existing synced grants on first visit, only while signed in.
-        // Never start a browser sign-in without the user's interaction.
+        // Restore on login, then check revisions without reloading unchanged libraries.
+        // Local Google grants are refreshed through the vault, never the TV endpoint.
+        let due = if native {
+            state.borrow().desktop.youtube.as_ref().is_none_or(|a| a.refresh_due())
+        } else { true };
+        if owner.is_some() && due && settings.get_provider_ready()
+            && !settings.get_youtube_busy() && !settings.get_provider_busy()
+            && checked_youtube.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+            checked_youtube = Some(Instant::now());
+            settings.invoke_youtube_restore();
+        }
         if owner.is_some() && ui.global::<crate::Shell>().get_settings_open() {
-            if settings.get_page() == crate::SettingsPage::Youtube && !checked_youtube && !settings.get_youtube_busy() {
-                checked_youtube = true;
-                if !settings.get_youtube_connected() && !settings.get_provider_busy() { settings.invoke_youtube_restore(); }
-            }
             let mut state = state.borrow_mut();
             let scale = ui.window().scale_factor();
             if settings.get_page() == crate::SettingsPage::Youtube && settings.get_youtube_connected()
@@ -867,7 +880,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 shared.borrow_mut().take();
                 library.borrow_mut().take();
                 clear_youtube(&ui, &mut state.borrow_mut());
-                settings.invoke_youtube_restore();
+                checked_youtube = None;
             }
         }
         let session = ui.global::<crate::App>().get_youtube_retry_session();
