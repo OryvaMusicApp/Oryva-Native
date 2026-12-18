@@ -1,6 +1,7 @@
 //! Desktop provider accounts. Credentials stay in the OS vault, scoped to
 //! both the Oryva backend/user and the provider, never in player snapshots.
 mod callback;
+mod spotify;
 pub(crate) mod youtube;
 
 use crate::{KeyringAdapter, KeyringImpl};

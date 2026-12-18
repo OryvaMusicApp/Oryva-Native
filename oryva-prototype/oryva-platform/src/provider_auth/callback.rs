@@ -36,7 +36,7 @@ fn authorize_url(
     let (endpoint, scope) = match provider {
         Provider::Spotify => (
             "https://accounts.spotify.com/authorize",
-            "user-read-private",
+            "user-read-private user-library-read playlist-read-private playlist-read-collaborative",
         ),
         Provider::Yandex => ("https://oauth.yandex.ru/authorize", "login:info"),
         Provider::Youtube => (

@@ -13,7 +13,7 @@
 
 pub mod account;
 pub mod client_policy;
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 pub mod provider_auth;
 pub mod audio_cache;
 pub mod artwork_cache;
