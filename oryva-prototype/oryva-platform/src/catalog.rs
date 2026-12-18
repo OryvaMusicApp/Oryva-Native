@@ -807,6 +807,11 @@ impl Catalog {
     }
 
     fn chart_track_until(&self, title: &str, artist: &str, deadline: Instant) -> Result<Option<Track>, String> {
+        self.search_recording(title, artist, deadline, |_| {})
+    }
+
+    pub(crate) fn search_recording(&self, title: &str, artist: &str, deadline: Instant,
+        mut inspect: impl FnMut(&Track)) -> Result<Option<Track>, String> {
         if title.trim().is_empty() || artist.trim().is_empty() { return Ok(None); }
         let query = format!("{} {}", artist.trim(), title.trim());
         let mut successful = false;
@@ -822,7 +827,7 @@ impl Catalog {
                         catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
                         _ => None,
                     });
-                    if let Some(track) = chart_match::select(title, artist, candidates) { return Ok(Some(track)); }
+                    if let Some(track) = chart_match::select(title, artist, candidates.inspect(&mut inspect)) { return Ok(Some(track)); }
                 }
                 Err(error) => {
                     if error.contains("429") { return Err(error); }
@@ -834,7 +839,7 @@ impl Catalog {
         match self.audius_tracks("search", &[("query", query.as_str()), ("limit", "20")], 20) {
             Ok(tracks) => {
                 successful = true;
-                if let Some(track) = chart_match::select(title, artist, tracks) { return Ok(Some(track)); }
+                if let Some(track) = chart_match::select(title, artist, tracks.into_iter().inspect(&mut inspect)) { return Ok(Some(track)); }
             }
             Err(error) => last_error = error,
         }
@@ -842,7 +847,7 @@ impl Catalog {
         match self.search_soundcloud(&query) {
             Ok(tracks) => {
                 successful = true;
-                if let Some(track) = chart_match::select(title, artist, tracks.into_iter().filter(|t| t.duration_ms > 60_000.0).take(10)) {
+                if let Some(track) = chart_match::select(title, artist, tracks.into_iter().filter(|t| t.duration_ms > 60_000.0).take(10).inspect(&mut inspect)) {
                     return Ok(Some(track));
                 }
             }

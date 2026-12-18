@@ -219,6 +219,7 @@ impl Song {
         &self,
         catalog: &Catalog,
         cancelled: &impl Fn() -> bool,
+        mut inspect: impl FnMut(&Track),
     ) -> Result<Option<Track>, &'static str> {
         let query = format!("{} {}", self.artists[0], self.title);
         let mut failed = false;
@@ -235,7 +236,7 @@ impl Song {
                             }
                             _ => None,
                         });
-                        if let Some(track) = self.approve(tracks) {
+                        if let Some(track) = self.approve(tracks.inspect(&mut inspect)) {
                             return Ok(Some(track));
                         }
                         break;
@@ -261,14 +262,64 @@ impl Song {
     }
 }
 
+pub struct Proposal {
+    pub position: usize,
+    pub original: String,
+    pub score: u32,
+}
+
+pub struct Matched {
+    pub track: Track,
+    pub proposal: Option<Proposal>,
+}
+
+fn choose(
+    position: usize,
+    title: &str,
+    artist: &str,
+    search: impl FnOnce(&mut dyn FnMut(&Track)) -> Result<Option<Track>, &'static str>,
+) -> Result<Option<Matched>, &'static str> {
+    let mut best = None;
+    let mut score = 0;
+    let approved = search(&mut |track| {
+        if let Some(value) = crate::chart_match::review_score(title, artist, track)
+            && value > score
+        {
+            score = value;
+            best = Some(track.clone());
+        }
+    })?;
+    if let Some(track) = approved {
+        return Ok(Some(Matched {
+            track,
+            proposal: None,
+        }));
+    }
+    Ok(best.map(|track| Matched {
+        track,
+        proposal: Some(Proposal {
+            position,
+            original: format!("{title} — {artist}"),
+            score,
+        }),
+    }))
+}
+
 pub fn match_songs(
     catalog: &Catalog,
     songs: &[Song],
     progress: impl Fn(usize, usize) -> bool + Sync,
-) -> Result<Vec<Track>, &'static str> {
-    run(
+) -> Result<Vec<Matched>, &'static str> {
+    ordered(
         songs.len(),
-        |i, cancel| songs[i].lookup(catalog, &cancel),
+        |i, cancel| {
+            choose(
+                i,
+                &songs[i].title,
+                &songs[i].artists.join(", "),
+                |inspect| songs[i].lookup(catalog, &cancel, inspect),
+            )
+        },
         progress,
     )
 }
@@ -277,41 +328,48 @@ pub fn match_playlist(
     catalog: &Catalog,
     songs: &[(String, String)],
     progress: impl Fn(usize, usize) -> bool + Sync,
-) -> Result<Vec<Track>, &'static str> {
+) -> Result<Vec<Matched>, &'static str> {
     // Only collapse identical catalog requests. Keep the first source position.
     let mut keys = std::collections::HashSet::new();
-    let unique: Vec<_> = songs.iter().filter(|pair| keys.insert(*pair)).collect();
+    let unique: Vec<_> = songs
+        .iter()
+        .enumerate()
+        .filter(|(_, pair)| keys.insert(*pair))
+        .collect();
     drop(keys);
-    let tracks = ordered(
+    ordered(
         unique.len(),
         |i, cancelled| {
-            let (title, artist) = unique[i];
-            for attempt in 0..=4 {
-                if cancelled() {
-                    return Err("");
-                }
-                match catalog.chart_track(title, artist) {
-                    Ok(track) => return Ok(track),
-                    Err(e) if e.contains("429") => {
-                        if attempt == 4 {
-                            return Err(LIMITED);
-                        }
-                        wait(Duration::from_millis(1500 << attempt), &cancelled)?;
+            let (position, (title, artist)) = unique[i];
+            choose(position, title, artist, |inspect| {
+                for attempt in 0..=4 {
+                    if cancelled() {
+                        return Err("");
                     }
-                    Err(_) => return Err("Could not reach the Oryva catalog"),
+                    match catalog.search_recording(
+                        title,
+                        artist,
+                        Instant::now() + Duration::from_secs(18),
+                        &mut *inspect,
+                    ) {
+                        Ok(track) => return Ok(track),
+                        Err(e) if e.contains("429") => {
+                            if attempt == 4 {
+                                return Err(LIMITED);
+                            }
+                            wait(Duration::from_millis(1500 << attempt), &cancelled)?;
+                        }
+                        Err(_) => return Err("Could not reach the Oryva catalog"),
+                    }
                 }
-            }
-            Err(LIMITED)
+                Err(LIMITED)
+            })
         },
         progress,
-    )?;
-    let mut ids = std::collections::HashSet::new();
-    Ok(tracks
-        .into_iter()
-        .filter(|track| ids.insert(track.id.clone()))
-        .collect())
+    )
 }
 
+#[cfg(test)]
 fn run(
     count: usize,
     lookup: impl Fn(usize, &dyn Fn() -> bool) -> Result<Option<Track>, &'static str> + Sync,
@@ -324,13 +382,13 @@ fn run(
         .collect())
 }
 
-fn ordered(
+fn ordered<T: Send>(
     count: usize,
-    lookup: impl Fn(usize, &dyn Fn() -> bool) -> Result<Option<Track>, &'static str> + Sync,
+    lookup: impl Fn(usize, &dyn Fn() -> bool) -> Result<Option<T>, &'static str> + Sync,
     progress: impl Fn(usize, usize) -> bool + Sync,
-) -> Result<Vec<Track>, &'static str> {
+) -> Result<Vec<T>, &'static str> {
     let queue = Mutex::new(0..count);
-    let results = Mutex::new((0, vec![None; count], None, None));
+    let results = Mutex::new((0, Vec::from_iter((0..count).map(|_| None)), None));
     let worker = || loop {
         let cancelled = || {
             let state = results.lock().unwrap();
@@ -346,10 +404,9 @@ fn ordered(
         let mut state = results.lock().unwrap();
         match result {
             Ok(track) => state.1[i] = track,
-            Err(error @ (LIMITED | "")) => {
+            Err(error) => {
                 state.2.get_or_insert(error);
             }
-            Err(error) => state.3 = Some(error),
         }
         state.0 += 1;
     };
@@ -359,20 +416,14 @@ fn ordered(
         }
         worker();
     });
-    let (done, tracks, fatal, failure) = results.into_inner().unwrap();
+    let (done, tracks, fatal) = results.into_inner().unwrap();
     if let Some(error) = fatal {
         return Err(error);
     }
     if done != count || !progress(done, count) {
         return Err("");
     }
-    let tracks: Vec<_> = tracks.into_iter().flatten().collect();
-    if tracks.is_empty()
-        && let Some(error) = failure
-    {
-        return Err(error);
-    }
-    Ok(tracks)
+    Ok(tracks.into_iter().flatten().collect())
 }
 
 #[test]

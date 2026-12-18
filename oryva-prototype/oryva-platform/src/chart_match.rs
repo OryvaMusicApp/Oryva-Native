@@ -141,6 +141,22 @@ fn artist_quality(source: &str, candidate: &Track) -> u32 {
     0
 }
 
+// A suggestion is never an automatic match. Require a shared title and
+// explicit artist evidence, or the exact title with a different credit.
+pub(crate) fn review_score(title: &str, artist: &str, track: &Track) -> Option<u32> {
+    if !is_playable(track) { return None; }
+    let a = base_title(title);
+    let b = base_title(&track.title);
+    if a.is_empty() || b.is_empty() { return None; }
+    let quality = artist_quality(artist, track);
+    if a == b { return Some(55 + quality * 8); }
+    if quality == 0 { return None; }
+    let left: std::collections::BTreeSet<_> = a.split_whitespace().collect();
+    let right: std::collections::BTreeSet<_> = b.split_whitespace().collect();
+    let overlap = 100 * left.intersection(&right).count() / left.union(&right).count();
+    (overlap >= 50).then_some((overlap / 2) as u32 + quality * 10)
+}
+
 fn score(title: &str, artist: &str, track: &Track) -> Option<u32> {
     if !is_playable(track) || versions(title) != versions(&track.title) { return None; }
     let quality = artist_quality(artist, track);
