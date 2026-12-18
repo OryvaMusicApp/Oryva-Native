@@ -26,6 +26,7 @@ path = "src/bin/oryva-ui.rs"
 test = false
 
 [dependencies]
+url = "2"
 chrono = "0.4"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -71,7 +72,6 @@ global-hotkey = "0.8"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 tao = "0.38"
 wry = "0.58"
-url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

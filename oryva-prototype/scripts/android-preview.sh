@@ -31,7 +31,9 @@ if [[ ${1:-} == --fixture ]]; then
     features=(--features android-fixture)
 fi
 declare -A targets=([arm64-v8a]=aarch64-linux-android [armeabi-v7a]=armv7-linux-androideabi)
-for abi in arm64-v8a armeabi-v7a; do
+abis=(arm64-v8a armeabi-v7a)
+if [[ ${ORYVA_PREVIEW_ARM64_ONLY:-0} == 1 ]]; then abis=(arm64-v8a); fi
+for abi in "${abis[@]}"; do
     # Skia's Android C++ bindings require API 26 (including strtod_l).
     cargo ndk -t "$abi" -p 26 rustc --locked -p oryva-ui "${features[@]}" --lib --crate-type cdylib -j 2
     install -Dm755 "${CARGO_TARGET_DIR:-target}/${targets[$abi]}/debug/liboryva_ui.so" \
@@ -43,7 +45,7 @@ cp oryva-ui/ui/icons/oryva.png "$stage/res/drawable/"
 "$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" \
     --manifest android/AndroidManifest.xml --rename-manifest-package "$package" -o "$stage/base.apk" "$stage/res.zip"
 cd "$stage"
-for abi in arm64-v8a armeabi-v7a; do
+for abi in "${abis[@]}"; do
     readelf -Ws "lib/$abi/liboryva_ui.so" > "$abi.symbols"
     grep -Eq 'GLOBAL +DEFAULT +[0-9]+ ANativeActivity_onCreate$' "$abi.symbols"
     if grep -E 'UND +_ZNSt6__ndk1' "$abi.symbols"; then

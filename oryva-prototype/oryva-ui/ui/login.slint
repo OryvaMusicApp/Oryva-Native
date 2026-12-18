@@ -55,6 +55,7 @@ export global Auth {
 }
 
 export component AccountButton inherits Rectangle {
+    in property <color> primary-ink: #111111;
     in property <bool> tab;
     in property <bool> form-button;
     in property <bool> verification;
@@ -84,7 +85,7 @@ export component AccountButton inherits Rectangle {
         width: parent.width - (root.themed-link ? 8px : 0px);
         text: root.label;
         color: root.themed-link ? (hit.has-hover ? Theme.foreground : Theme.tertiary)
-            : root.primary ? #111111 : root.resend ? white : root.link ? (hit.has-hover ? white : #ffffffbf)
+            : root.primary ? root.primary-ink : root.resend ? white : root.link ? (hit.has-hover ? white : #ffffffbf)
             : root.tab ? (hit.has-hover ? white : #ffffffb3) : #ffffffd9;
         font-size: root.resend ? 14px : root.link ? 12px : root.verification ? (root.primary ? 15px : 21px) : root.form-button ? 14px : 13px;
         font-weight: root.link ? 400 : root.form-button || root.tab ? 500 : 600;

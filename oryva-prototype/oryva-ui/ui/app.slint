@@ -7897,14 +7897,14 @@ export component MainWindow inherits Window {
                 transform-scale-y: self.transform-scale-x;
                 opacity: draft-layer.progress;
                 border-radius: 20px; border-width: 1px; border-color: Theme.border;
-                background: Theme.elevated.transparentize(0.1); backdrop-blur: 24px;
+                background: draft.importing ? Theme.elevated : Theme.elevated.transparentize(0.1); backdrop-blur: 24px;
                 drop-shadow-blur: 80px; drop-shadow-color: #0006; drop-shadow-offset-y: 24px;
                 TouchArea {}
                 Text { x: 20px; y: 18px; height: 22px; text: Language.t(draft.importing ? "Import" : "Create playlist"); font-size: 18px; font-weight: 500; color: Theme.foreground; }
-                Text { x: 20px; y: 42px; height: 17px; width: parent.width - 70px; overflow: elide; text: Language.t(draft.importing ? "Import a playlist" : draft.pending ? "Add to playlist" : "Create a brand new empty playlist"); font-size: 13px; color: Theme.tertiary; }
+                Text { x: 20px; y: 42px; height: 17px; width: parent.width - 70px; overflow: elide; text: Language.t(draft.importing ? "Import a playlist" : draft.pending ? "Add to playlist" : "Create a brand new empty playlist"); font-size: 13px; color: draft.importing ? Theme.secondary : Theme.tertiary; }
                 ChromeButton { x: parent.width - 52px; y: 16px; width: 32px; height: 32px; label: Language.t("Close"); icon: @image-url("icons/close.svg"); enabled: !Auth.busy; clicked => { App.creating-playlist = false; } }
                 if !draft.pending: Rectangle {
-                    x: 20px; y: 73px; width: parent.width - 40px; height: 38px; border-radius: 12px; background: Theme.surface;
+                    x: 20px; y: 73px; width: parent.width - 40px; height: 38px; border-radius: 12px; background: draft.importing ? Theme.hover : Theme.surface;
                     Rectangle {
                         x: draft.importing ? parent.width / 2 + 2px : 4px; y: 4px; width: (parent.width - 12px) / 2; height: 30px;
                         border-radius: 9px; background: Theme.elevated;
