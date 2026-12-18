@@ -24,9 +24,10 @@ export global Shell {
 export component MobileNav inherits Rectangle {
     in property <int> page;
     callback navigate(int);
-    height: 56px;
-    background: Theme.light ? Theme.canvas : #000;
-    Rectangle { y: 0; height: 1px; background: Theme.border; }
+    height: 58px;
+    background: Theme.canvas.with-alpha(0.55);
+    backdrop-blur: 40px;
+    Rectangle { y: 0; height: 1px; background: #ffffff0f; }
     HorizontalLayout {
         for item in [
             { label: "Home", icon: @image-url("icons/home.svg"), page: 0 },
@@ -38,11 +39,12 @@ export component MobileNav inherits Rectangle {
             accessible-role: tab;
             accessible-label: Language.t(item.label);
             accessible-item-selected: root.page == item.page;
-            property <color> tint: self.accessible-item-selected || self.pressed ? Theme.foreground : Theme.secondary;
-            Image { y: 8px; width: 22px; height: 22px; source: item.icon; colorize: parent.tint; }
+            opacity: self.accessible-item-selected || self.pressed ? 1 : 0.5;
+            animate opacity { duration: 150ms; }
+            Image { y: 11px; width: 23px; height: 23px; source: item.icon; colorize: Theme.foreground; }
             Text {
-                y: 33px; height: 17px; text: parent.accessible-label;
-                color: parent.tint; font-size: 10px; font-weight: 500;
+                y: 35px; height: 15px; text: parent.accessible-label;
+                color: Theme.foreground; font-size: 10.5px; font-weight: 500;
                 horizontal-alignment: center; overflow: elide;
             }
             clicked => { root.navigate(item.page); }

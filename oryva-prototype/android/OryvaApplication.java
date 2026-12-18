@@ -16,6 +16,10 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class OryvaApplication extends Application {
+    public PlaybackControls playbackControls() {
+        return new PlaybackControls(this);
+    }
+
     private static final String ALIAS = "oryva.credentials.v1";
 
     // Called on Rust account/provider workers. Serialize key creation and

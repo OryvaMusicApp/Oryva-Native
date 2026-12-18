@@ -19,7 +19,7 @@ stage=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 jar="$sdk/platforms/android-35/android.jar"
 mkdir "$stage/classes"
-javac --release 8 -classpath "$jar" -d "$stage/classes" android/OryvaApplication.java
+javac --release 8 -classpath "$jar" -d "$stage/classes" android/*.java
 "$tools/d8" --min-api 26 --lib "$jar" --output "$stage" "$stage"/classes/app/oryva/*.class
 export CARGO_PROFILE_DEV_DEBUG=0
 package=app.oryva.nativepreview
@@ -35,8 +35,11 @@ abis=(arm64-v8a armeabi-v7a)
 if [[ ${ORYVA_PREVIEW_ARM64_ONLY:-0} == 1 ]]; then abis=(arm64-v8a); fi
 for abi in "${abis[@]}"; do
     # Skia's Android C++ bindings require API 26 (including strtod_l).
-    cargo ndk -t "$abi" -p 26 rustc --locked -p oryva-ui "${features[@]}" --lib --crate-type cdylib -j 2
-    install -Dm755 "${CARGO_TARGET_DIR:-target}/${targets[$abi]}/debug/liboryva_ui.so" \
+    profile=debug
+    flags=()
+    if [[ ${ORYVA_PREVIEW_RELEASE:-0} == 1 ]]; then profile=release; flags=(--release); fi
+    cargo ndk -t "$abi" -p 26 rustc --locked -p oryva-ui "${flags[@]}" "${features[@]}" --lib --crate-type cdylib -j 2
+    install -Dm755 "${CARGO_TARGET_DIR:-target}/${targets[$abi]}/$profile/liboryva_ui.so" \
         "$stage/lib/$abi/liboryva_ui.so"
 done
 mkdir -p "$stage/res/drawable"

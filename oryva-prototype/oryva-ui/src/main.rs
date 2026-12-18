@@ -13,6 +13,8 @@ slint::include_modules!();
 
 mod account;
 mod announcements;
+#[cfg(target_os = "android")]
+mod android_media;
 mod audio_lifecycle;
 mod collections;
 mod backdrop;
@@ -1352,6 +1354,8 @@ fn run_ui(
     let ui = MainWindow::new()?;
     ui.set_mobile(cfg!(target_os = "android"));
     #[cfg(target_os = "android")]
+    let _controls = activity.as_ref().and_then(|app| android_media::install(app, &ui));
+    #[cfg(target_os = "android")]
     if let Some(activity) = activity {
         ui.on_background_task(move || {
             // AndroidApp owns both references for this Activity's lifetime.
@@ -1810,6 +1814,8 @@ fn playback_message(error: &str) -> &'static str {
 }
 
 fn publish_player(ui: &MainWindow, state: &mut State) {
+    #[cfg(target_os = "android")]
+    android_media::publish(state);
     if state.mirror.is_some() && matches!(state.desktop.player.status, Status::Playing | Status::Loading) {
         state.mirror = None;
         state.effects_view = Default::default();

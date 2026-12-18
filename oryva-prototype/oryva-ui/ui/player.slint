@@ -4,6 +4,7 @@ import { Language } from "language.slint";
 // Keep the hit area fixed while the icon and the round mini-player plate grow.
 export component TransportButton inherits Rectangle {
     in property <bool> mini;
+    in property <bool> dock;
     in property <bool> playing;
     in property <bool> loading;
     callback clicked;
@@ -16,7 +17,7 @@ export component TransportButton inherits Rectangle {
         hover-background: transparent; expand-on-hover: root.mini;
         clicked => { root.clicked(); }
     }
-    private property <color> ink: !mini || Theme.light ? white : black;
+    private property <color> ink: dock ? Theme.foreground : !mini || Theme.light ? white : black;
     private property <float> scale: button.pressed ? 0.95 : button.hovered ? (mini ? 1.05 : 1.1) : 1;
     private property <float> p: playing ? 1 : 0;
     animate p { duration: 230ms; easing: ease-in-out; }
@@ -24,7 +25,7 @@ export component TransportButton inherits Rectangle {
     // Two halves share an edge in play state, then separate into pause bars.
     Path {
         visible: !root.loading;
-        width: (root.mini ? 16px : 38.5px) * root.scale; height: self.width;
+        width: (root.dock ? 22px : root.mini ? 16px : 38.5px) * root.scale; height: self.width;
         x: (parent.width - self.width) / 2 + (root.mini ? 0.5px : 1.75px) * (1 - root.p);
         y: (parent.height - self.height) / 2;
         viewbox-width: 24; viewbox-height: 24; fill: root.ink;

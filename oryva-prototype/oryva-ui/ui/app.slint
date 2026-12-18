@@ -6303,33 +6303,42 @@ component DevicePicker inherits Rectangle {
 }
 
 component MobileMiniPlayer inherits Rectangle {
-    height: 60px; border-radius: 12px; background: Theme.canvas; clip: true;
-    border-color: Theme.border; border-width: 1px;
-    CoverArt { x: 7px; width: 44px; height: 44px; radius: 8px; track-index: App.now-index; }
+    height: 56px; border-radius: 12px; background: Theme.elevated.with-alpha(0.75); clip: true;
+    backdrop-blur: 40px; border-color: #ffffff0f; border-width: 1px;
+    CoverArt { x: 9px; width: 40px; height: 40px; radius: 6px; track-index: App.now-index; }
     VerticalLayout {
-        x: 60px; width: max(0px, buttons.x - 64px); alignment: center; spacing: 3px;
-        Text { text: App.now-title; font-size: 13px; font-weight: 600; color: Theme.foreground; overflow: elide; }
-        Text { text: App.now-artists; font-size: 11px; color: Theme.secondary; overflow: elide; }
+        x: 59px; width: max(0px, buttons.x - 69px); alignment: center; spacing: 3px;
+        Text { text: App.now-title; font-size: 14px; font-weight: 500; color: Theme.foreground; overflow: elide; }
+        Text {
+            text: App.mirroring ? Language.format("Playing on {name}",
+                Settings.playing-peer >= 0 && Settings.playing-peer < Settings.peers.length
+                ? Settings.peers[Settings.playing-peer] : "…") : App.now-artists;
+            font-size: 12px; color: App.mirroring ? Theme.heading-accent : Theme.tertiary; overflow: elide;
+        }
     }
     TouchArea {
         accessible-role: button; accessible-label: Language.t("Open fullscreen player");
         clicked => { App.open-fullscreen(); }
     }
     buttons := HorizontalLayout {
-        x: parent.width - self.width - 4px; width: 176px; height: 44px;
+        x: parent.width - self.width - 5px; width: 178px; height: 40px; spacing: 10px;
         ChromeButton {
-            width: 44px; height: 44px; icon-size: 21px;
+            width: 36px; height: 40px; icon-size: 21px;
             label: Language.t(App.now-liked ? "Unlike" : "Like");
             icon: App.now-liked ? @image-url("icons/liked.svg") : @image-url("icons/heart.svg");
             tint: App.now-liked ? #ff3b5c : Theme.foreground;
             enabled: App.likes-ready && !Auth.busy;
             clicked => { App.toggle-like(App.now-index); }
         }
-        ChromeButton { width: 44px; height: 44px; icon-size: 23px; label: Language.t("Previous"); icon: @image-url("icons/previous.svg"); clicked => { App.prev-track(); } }
-        TransportButton { width: 44px; mini: true; loading: App.player-loading; playing: App.playing; clicked => { App.play-pause(); } }
-        ChromeButton { width: 44px; height: 44px; icon-size: 23px; label: Language.t("Next"); icon: @image-url("icons/next.svg"); clicked => { App.next-track(); } }
+        ChromeButton { width: 36px; height: 40px; icon-size: 22px; label: Language.t("Previous"); icon: @image-url("icons/previous.svg"); clicked => { App.prev-track(); } }
+        TransportButton { width: 40px; dock: true; loading: App.player-loading; playing: App.playing; clicked => { App.play-pause(); } }
+        ChromeButton { width: 36px; height: 40px; icon-size: 22px; label: Language.t("Next"); icon: @image-url("icons/next.svg"); clicked => { App.next-track(); } }
     }
-    Rectangle { x: 0; y: parent.height - 2px; height: 2px; width: parent.width * App.paint-progress; background: Theme.foreground; }
+    Rectangle {
+        x: 9px; y: parent.height - 3px; height: 2px; width: parent.width - 18px;
+        background: Theme.foreground.with-alpha(0.14); border-radius: 1px;
+        Rectangle { x: 0; width: parent.width * App.paint-progress; background: Theme.foreground; border-radius: 1px; }
+    }
 }
 
 component OryvaMiniPlayer inherits Rectangle {
@@ -6730,7 +6739,7 @@ export component MainWindow inherits Window {
     icon: @image-url("icons/oryva.png");
     preferred-width: 1200px; preferred-height: 780px;
     in-out property <bool> mobile <=> Shell.mobile;
-    property <length> nav-space: mobile && self.virtual-keyboard-size.height == 0px ? 56px : 0px;
+    property <length> nav-space: mobile && self.virtual-keyboard-size.height == 0px ? 58px : 0px;
     min-width: mobile ? 0px : 1100px; min-height: mobile ? 0px : 705px;
     no-frame: true;
     resize-border-width: mobile || Shell.maximized ? 0px : 5px;
@@ -7090,7 +7099,7 @@ export component MainWindow inherits Window {
             property <length> home-bleed: !root.mobile && Shell.expanded && App.page == 0 ? sidebar.width + 6px : 0px;
             x: root.mobile ? 0px : sidebar.x + sidebar.width + 6px; y: root.inset;
             width: parent.width - self.x - root.inset;
-            height: max(0px, parent.height - root.inset - self.y - root.nav-space - 76px * root.player-reveal);
+            height: max(0px, parent.height - root.inset - self.y - root.nav-space - (root.mobile ? 68px : 76px) * root.player-reveal);
             border-top-left-radius: 4px; border-top-right-radius: Shell.edge-to-edge ? 0px : 12px;
             border-bottom-left-radius: 4px; border-bottom-right-radius: 4px;
             background: Theme.surface; clip: home-bleed == 0px;
@@ -7569,7 +7578,7 @@ export component MainWindow inherits Window {
             }
         }
         if root.mobile && root.nav-space > 0px && root.player-reveal > 0: MobileMiniPlayer {
-            x: 8px; y: root.player-top; width: parent.width - 16px; opacity: root.player-reveal;
+            x: 8px; y: root.player-top; width: parent.width - 12px; opacity: root.player-reveal;
         }
         if !root.mobile && (root.show-player || root.player-reveal > 0): OryvaMiniPlayer {
             x: surface.x; y: root.player-top; width: surface.width; opacity: root.player-reveal;
