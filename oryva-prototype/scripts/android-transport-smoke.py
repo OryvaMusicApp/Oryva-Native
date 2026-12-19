@@ -61,7 +61,7 @@ if __name__ == "__main__":
     try:
         tap(675, 2220)  # library
         tap(175, 434)   # likes
-        tap(370, 1520)  # first track
+        tap(370, 1685)  # first track below tag filters
         expect("PLAYING", "synthetic test track")
         dispatch("pause")
         expect("PAUSED", "synthetic test track")

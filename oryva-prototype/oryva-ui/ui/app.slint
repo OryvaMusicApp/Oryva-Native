@@ -390,6 +390,8 @@ export global App {
     in-out property <length> library-context-y;
     in-out property <string> liked-query;
     in-out property <int> liked-sort;
+    in-out property <int> liked-tag;
+    in property <[int]> tag-counts;
     in property <[string]> liked-dates;
     in property <[PlaylistTrackMatches]> liked-marks;
     in-out property <int> find-request;
@@ -1811,6 +1813,38 @@ component TrackOptions inherits PlaylistToolbarButton {
     }
 }
 
+component MobileTagFilters inherits Flickable {
+    height: 54px;
+    content-height: self.height;
+    content-width: max(self.width, tags.preferred-width + 16px);
+    tags := HorizontalLayout {
+        x: 8px; y: 8px; width: self.preferred-width; height: 30px; spacing: 6px;
+        for label[i] in ["All", "Fast", "Slow", "Rap", "Pop", "Soul / R&B", "Rock", "Electronic", "Jazz", "Classical"]: Rectangle {
+            property <int> count: i < App.tag-counts.length ? App.tag-counts[i] : 0;
+            property <bool> selected: App.liked-tag == i;
+            width: title.preferred-width + 26px + (i == 0 ? 0px : number.preferred-width + 6px);
+            border-radius: 10px;
+            background: selected ? Theme.foreground : Theme.foreground.with-alpha(0.14);
+            animate background { duration: 150ms; }
+            opacity: i == 0 || count > 0 ? 1 : 0.55;
+            title := Text {
+                x: 13px; text: Language.t(label); font-size: 13px; font-weight: 500;
+                color: parent.selected ? Theme.canvas : Theme.secondary;
+            }
+            number := Text {
+                x: 19px + title.preferred-width; visible: i > 0; text: parent.count;
+                font-size: 13px; font-weight: 500;
+                color: parent.selected ? Theme.canvas.with-alpha(0.6) : Theme.tertiary;
+            }
+            TouchArea {
+                enabled: i == 0 || parent.count > 0;
+                accessible-role: button; accessible-label: title.text;
+                clicked => { App.liked-tag = i; App.filter-likes(); }
+            }
+        }
+    }
+}
+
 component LibraryPage inherits Rectangle {
     background: transparent;
     private property <length> queue-width: max(140px, queue-caption.preferred-width + 52px);
@@ -1908,6 +1942,7 @@ component LibraryPage inherits Rectangle {
             Text { text: Language.t("This playlist is empty"); color: Theme.foreground; font-size: 15px; font-weight: 500; height: 22px; vertical-alignment: center; }
             Text { text: Language.t("Search for songs to add"); color: Theme.tertiary; font-size: 13px; height: 20px; vertical-alignment: center; }
         }
+        if Shell.mobile && App.track-count > 0 && App.selection-scope != 1: MobileTagFilters {}
         if !root.empty && (App.likes-error != "" || !App.likes-ready || App.visible-liked-count == 0): HorizontalLayout {
             height: 34px; alignment: center; spacing: 8px;
             Text {

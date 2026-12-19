@@ -15,6 +15,8 @@ mod account;
 mod announcements;
 #[cfg(target_os = "android")]
 mod android_media;
+#[cfg(target_os = "android")]
+mod android_tags;
 mod audio_lifecycle;
 mod collections;
 mod backdrop;
@@ -275,6 +277,8 @@ struct State {
     collections: collections::Collections,
     visible_likes: Vec<usize>,
     playable_likes: Vec<usize>,
+    #[cfg(target_os = "android")]
+    tags: android_tags::Lookup,
     local_media: local_media::View,
     privacy_save: account::PrivacySave,
 }
@@ -345,6 +349,12 @@ impl State {
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        #[cfg(target_os = "android")]
+        {
+            self.tags = Default::default();
+            ui.global::<App>().set_liked_tag(0);
+            ui.global::<App>().set_tag_counts(ModelRc::default());
+        }
         self.mirror = None;
         self.remote_notice_until = None;
         connect::clear(&ui.global::<Settings>());
@@ -1024,6 +1034,8 @@ fn refresh_likes(ui: &MainWindow, state: &mut State) {
     let query = track_search::Query::new(&app.get_liked_query());
     // Desktop search projects the sorted list without filtering playback.
     let mut indices: Vec<_> = state.liked_rows().filter(|&index| state.track(index).is_some()).collect();
+    #[cfg(target_os = "android")]
+    android_tags::filter(ui, state, &mut indices);
     track_search::sort(&mut indices, app.get_liked_sort(), |i| state.track(i),
         |i| track_search::timestamp(state.track(i)?.liked_at.as_ref()));
     let (visible, playable) = liked_projection(
@@ -1528,6 +1540,8 @@ fn run_ui(
         collections: collections::Collections::default(),
         visible_likes: Vec::new(),
         playable_likes: Vec::new(),
+        #[cfg(target_os = "android")]
+        tags: Default::default(),
         local_media: local_media::View::default(),
         privacy_save: account::PrivacySave::default(),
     }));
@@ -2722,7 +2736,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                             let offset = if page == 0 { app.get_return_home_offset() } else { 0.0 };
                             if page == 1 {
                                 if let Ok(mut state) = state.try_borrow_mut() {
-                                    if !app.get_liked_query().is_empty() {
+                                    if !app.get_liked_query().is_empty() || app.get_liked_tag() != 0 {
+                                        app.set_liked_tag(0);
                                         app.set_liked_query("".into());
                                         refresh_likes(&ui, &mut state);
                                     } else {
@@ -3496,6 +3511,8 @@ fn install_timers(
             if let Some(remote) = &state.mirror { remote.publish(&ui.global::<App>()); }
             lyrics::publish(&ui, &mut state);
             local_media::tick(&ui, &mut state);
+            #[cfg(target_os = "android")]
+            android_tags::tick(&ui, &mut state);
             account::request_preview(&ui, &mut state);
             if last_history_flush.elapsed() >= Duration::from_secs(60) {
                 last_history_flush = Instant::now();
