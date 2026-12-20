@@ -514,7 +514,9 @@ jobs:
           run_smoke playlist-search-smoke 'PLAYLIST_SEARCH_SMOKE_OK matches=3 queue=4 keyboard=true'
       - name: Exercise Settings controls and persistence (offline smoke)
         working-directory: oryva-prototype
-        timeout-minutes: 2
+        # Debug Settings took 109s on Apple Silicon; Intel runners are slower.
+        # Keep the original deadline for release runs and other platforms.
+        timeout-minutes: ${{ runner.os == 'macOS' && github.event_name != 'workflow_dispatch' && 6 || 2 }}
         shell: bash
         env:
           ORYVA_UI_OFFLINE: '1'
@@ -567,7 +569,8 @@ jobs:
           # imposing a hardware-specific 60 FPS threshold.
       - name: Exercise the synthetic Home page (offline smoke)
         working-directory: oryva-prototype
-        timeout-minutes: 2
+        # Home also opens Settings and exercises multiple animated transitions.
+        timeout-minutes: ${{ runner.os == 'macOS' && github.event_name != 'workflow_dispatch' && 4 || 2 }}
         shell: bash
         env:
           ORYVA_UI_OFFLINE: '1'
