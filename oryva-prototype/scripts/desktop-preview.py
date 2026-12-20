@@ -18,13 +18,14 @@ def linux_packages(stage, output, stem):
     dest = tree / "opt/oryva-native-preview"
     dest.parent.mkdir(parents=True)
     app.rename(dest)
-    desktop = tree / "usr/share/applications/oryva-native-preview.desktop"
+    desktop = tree / "usr/share/applications/oryva-native.desktop"
     desktop.parent.mkdir(parents=True)
     desktop.write_text("""[Desktop Entry]
 Type=Application
 Name=Oryva Native Preview
 Exec=/opt/oryva-native-preview/oryva-native
 Icon=oryva-native-preview
+StartupWMClass=oryva-native
 Categories=AudioVideo;Audio;Player;
 """)
     icon = tree / "usr/share/pixmaps/oryva-native-preview.png"

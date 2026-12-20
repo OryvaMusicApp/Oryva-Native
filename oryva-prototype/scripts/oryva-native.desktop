@@ -6,6 +6,7 @@ Comment[ru]=Музыкальный плеер Oryva
 Exec=oryva-native
 TryExec=oryva-native
 Icon=oryva-native
+StartupWMClass=oryva-native
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 StartupNotify=true

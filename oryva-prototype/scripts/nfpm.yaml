@@ -10,8 +10,8 @@ contents:
   - src: opt/oryva-native-preview
     dst: /opt/oryva-native-preview
     type: tree
-  - src: usr/share/applications/oryva-native-preview.desktop
-    dst: /usr/share/applications/oryva-native-preview.desktop
+  - src: usr/share/applications/oryva-native.desktop
+    dst: /usr/share/applications/oryva-native.desktop
   - src: usr/share/pixmaps/oryva-native-preview.png
     dst: /usr/share/pixmaps/oryva-native-preview.png
 overrides:

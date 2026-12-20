@@ -1375,6 +1375,12 @@ fn run_ui(
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Slint needs a platform before setting the Wayland app_id / X11 WM_CLASS.
+        slint::BackendSelector::new().select()?;
+        slint::set_xdg_app_id("oryva-native")?;
+    }
     let options = Options::from_env();
     let started = Instant::now();
     let stats = Rc::new(RefCell::new(FrameStats::new(started)));

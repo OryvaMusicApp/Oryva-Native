@@ -1,5 +1,12 @@
 # Oryva Native — план миграции на Rust / Slint
 
+### GNOME — 20 декабря 2026
+
+Окна Slint на Linux получают `oryva-native` как Wayland app_id и X11
+WM_CLASS. Запись меню и Linux-пакеты используют `oryva-native.desktop`
+с таким же StartupWMClass. Проверка: на новом запуске GNOME должен
+сопоставить окно с записью Oryva Native и её значком вместо Unknown.
+
 ### Сверка main и сборок с Oryva 1.8.21 — 20 декабря 2026
 
 Все ветки `origin` на момент сверки входят в локальный `main`. После
