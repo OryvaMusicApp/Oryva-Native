@@ -1,5 +1,18 @@
 # Oryva Native — план миграции на Rust / Slint
 
+### Постоянная подпись Android preview — 20 декабря 2026
+
+`app.oryva.nativepreview` использует один сертификат для локальной сборки
+и GitHub Actions на `main`. Скрипт проверяет SHA-256 сертификата после
+подписи. При отсутствии ключа или несовпадении сертификата упаковка
+останавливается. `--build-only` работает без доступа к ключу.
+Файлы `preview.p12` и `password` хранятся вне репозитория в
+`~/.local/share/oryva-preview-signing/` или `ORYVA_PREVIEW_SIGNING_DIR`.
+В Actions используются секреты `ORYVA_PREVIEW_KEYSTORE_B64` и
+`ORYVA_PREVIEW_KEYSTORE_PASSWORD`. При переносе восстановить исходные файлы
+из защищённой резервной копии. Проверка на телефоне: установить два
+последовательных APK поверх друг друга и проверить сохранение настроек.
+
 ### Connect на Android — 20 декабря 2026
 
 - Android получает имя `Android` по умолчанию и отправляет `kind: phone`
@@ -229,9 +242,9 @@ Explorer и меню Android требует проверки на соответ
 `android_preview`: артефакты на 7 дней с SHA256SUMS. Цели:
 Windows x64 setup EXE, portable ZIP и обычный ZIP, macOS ARM64 и Intel DMG/ZIP,
 Linux x64 AppImage/DEB/RPM/tar.gz/ZIP (нужны системные WebKitGTK 4.1,
-OpenSSL и ALSA), Android ARM64 + ARMv7 в одном APK с API 26 и одноразовой
-подписью. Для переустановки APK с новой подписью потребуется удалить
-предыдущий preview с потерей его локальных данных. Отдельных legacy APK
+OpenSSL и ALSA), Android ARM64 + ARMv7 в одном APK с API 26 и постоянной
+подписью preview. Для перехода со старого одноразового сертификата потребуется
+удалить старый preview с потерей его локальных данных. Отдельных legacy APK
 и проекта iOS для IPA нет. Каналы обновления и подписи стабильной версии
 не используются.
 

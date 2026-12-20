@@ -3,6 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
+signing_dir=${ORYVA_PREVIEW_SIGNING_DIR:-"$HOME/.local/share/oryva-preview-signing"}
+if [[ ${1:-} != --build-only ]]; then
+    if [[ ! -s "$signing_dir/preview.p12" || ! -s "$signing_dir/password" ]]; then
+        echo "Missing Android preview signing files. Restore the existing key or use --build-only." >&2
+        exit 1
+    fi
+    signing_dir=$(realpath "$signing_dir")
+fi
 export CARGO_PROFILE_DEV_DEBUG=0
 package=app.oryva.nativepreview
 name=oryva-native-preview
@@ -82,8 +90,13 @@ for abi in "${abis[@]}"; do
 done
 zip -q -r base.apk lib classes.dex
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk
-keytool -genkeypair -keystore preview.p12 -alias preview -keyalg RSA -validity 30 \
-    -storepass android -keypass android -dname "CN=Disposable Android Debug"
-"$tools/apksigner" sign --ks preview.p12 --ks-pass pass:android --out preview.apk aligned.apk
-"$tools/apksigner" verify --verbose preview.apk
+"$tools/apksigner" sign --ks "$signing_dir/preview.p12" --ks-key-alias preview \
+    --ks-pass "file:$signing_dir/password" --out preview.apk aligned.apk
+# Refuse a different certificate even if the APK itself verifies successfully.
+expected=9ff2ac3b2d8e4482690d3b1c869beb3cc78f84289326e46c1018e7adeb928ae4
+"$tools/apksigner" verify --verbose --print-certs preview.apk | tee verification.txt
+grep -Fxq "Signer #1 certificate SHA-256 digest: $expected" verification.txt || {
+    echo "Unexpected Android preview signing certificate" >&2
+    exit 1
+}
 mv preview.apk "$out/$name.apk"

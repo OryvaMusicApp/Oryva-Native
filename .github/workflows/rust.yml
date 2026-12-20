@@ -171,6 +171,7 @@ jobs:
           retention-days: 1
           overwrite: true
   android-apk:
+    if: github.ref == 'refs/heads/main'
     needs: android-lib
     runs-on: ubuntu-24.04
     steps:
@@ -195,9 +196,20 @@ jobs:
         with:
           pattern: lib-*
           path: oryva-prototype/target/android-libs
-      - name: Package Android preview with disposable debug certificate
+      - name: Sign Android preview with the pinned preview certificate
         working-directory: oryva-prototype
+        env:
+          PREVIEW_KEYSTORE_B64: ${{ secrets.ORYVA_PREVIEW_KEYSTORE_B64 }}
+          PREVIEW_PASSWORD: ${{ secrets.ORYVA_PREVIEW_KEYSTORE_PASSWORD }}
         run: |
+          set -euo pipefail
+          umask 077
+          export ORYVA_PREVIEW_SIGNING_DIR
+          ORYVA_PREVIEW_SIGNING_DIR=$(mktemp -d "$RUNNER_TEMP/oryva-signing.XXXXXX")
+          trap 'rm -rf "$ORYVA_PREVIEW_SIGNING_DIR"' EXIT
+          printf '%s' "${PREVIEW_KEYSTORE_B64:?Missing preview keystore}" | base64 --decode > "$ORYVA_PREVIEW_SIGNING_DIR/preview.p12"
+          printf '%s\n' "${PREVIEW_PASSWORD:?Missing preview password}" > "$ORYVA_PREVIEW_SIGNING_DIR/password"
+          unset PREVIEW_KEYSTORE_B64 PREVIEW_PASSWORD
           bash scripts/android-preview.sh --package-only
           cd target/android-preview
           sha256sum -- *.apk > SHA256SUMS
