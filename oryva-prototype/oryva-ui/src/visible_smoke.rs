@@ -2748,6 +2748,12 @@ mod menu_tests {
         ui.show().unwrap();
         let snapshot = |label: &str| {
             let frame = clock.settled_frame(&ui);
+            if matches!(label, "networks" | "copied" | "reset") {
+                let green = frame.as_slice().chunks_exact(frame.width() as usize)
+                    .skip(298).take(34).flat_map(|row| &row[784..818])
+                    .any(|p| p.g > 110 && p.r < 80 && p.b < p.g);
+                assert_eq!(green, label == "copied", "copy confirmation: {label}");
+            }
             if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
                 image::RgbaImage::from_raw(frame.width(), frame.height(),
                     frame.as_slice().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
@@ -2759,9 +2765,11 @@ mod menu_tests {
         snapshot("donate");
         click(ui.window(), 600., 414.);
         snapshot("networks");
-        click(ui.window(), 809., 302.);
+        click(ui.window(), 801., 315.);
         snapshot("copied");
         assert_eq!(clock.1.borrow().as_str(), "TRDoWdRHhc1b7XFjXX2WRKrk6DnyPaJJoC");
+        clock.0.set(clock.0.get() + Duration::from_secs(2));
+        snapshot("reset");
         assert_eq!(link.get(), -1);
         let escape = || ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         escape();
@@ -3643,6 +3651,12 @@ mod menu_tests {
         app.set_now_index(0);
         let main_left = 1200.0 - ui.get_content_width() - 6.0;
         let center = main_left + ui.get_content_width() / 2.0;
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            let frame = ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(frame.width(), frame.height(),
+                frame.as_slice().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
+                .unwrap().save(std::path::PathBuf::from(dir).join("mini-player.png")).unwrap();
+        }
         click(ui.window(), center, player_y);
         assert_eq!(transport.get(), 1, "mini play/pause button");
         click(ui.window(), center + 40.0, player_y);

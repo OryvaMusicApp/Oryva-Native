@@ -7127,15 +7127,15 @@ component OryvaMiniPlayer inherits Rectangle {
                 icon: App.repeat == 2 ? @image-url("icons/repeat-one.svg") : @image-url("icons/repeat.svg");
                 selected: App.repeat != 0; clicked => { root.close-popovers(); App.cycle-repeat(); }
             }
-            MiniButton { label: "Equalizer"; icon: @image-url("icons/eq.svg"); selected: App.eq-active || App.effects-open;
+            MiniButton { label: "Equalizer"; icon: @image-url("icons/eq.svg"); icon-size: 20px; selected: App.eq-active || App.effects-open;
                 clicked => { App.volume-open = false; Shell.queue-open = false; App.speed-open = false; App.effects-open = !App.effects-open; }
             }
             MiniButton { label: Language.t("Speed & Pitch"); icon: @image-url("icons/speed.svg"); selected: App.speed-open || App.playback-rate != 1 || App.pitch-semitones != 0;
-                icon-size: App.speed-open ? 19.44px : 18px;
-                animate icon-size { duration: 300ms; easing: cubic-bezier(0.25, 1.4, 0.5, 1); }
+                icon-size: 18px;
                 clicked => { App.volume-open = false; Shell.queue-open = false; App.effects-open = false; App.speed-open = !App.speed-open; }
             }
             volume-button := MiniButton {
+                icon-size: 20px;
                 label: App.volume == 0 ? "Unmute" : "Mute";
                 icon: App.volume == 0 ? @image-url("icons/mute.svg") : root.volume-level < 0.5 ? @image-url("icons/volume-low.svg") : @image-url("icons/volume.svg");
                 selected: root.volume-open;
@@ -7143,6 +7143,7 @@ component OryvaMiniPlayer inherits Rectangle {
                 clicked => { App.toggle-mute(); root.volume-open = true; }
             }
             MiniButton { label: Language.t("Devices"); icon: @image-url("icons/connect.svg"); selected: App.devices-open;
+                icon-size: 20px;
                 tint: Settings.playing-peer >= 0 ? Theme.heading-accent : Theme.foreground;
                 clicked => { App.volume-open = false; App.effects-open = false; App.speed-open = false; App.devices-open = !App.devices-open; }
             }
@@ -7400,7 +7401,7 @@ export component MainWindow inherits Window {
             profile-copy.select-all();
             profile-copy.copy();
             profile-copy.text = "";
-            copied.restart();
+            copied.stop(); copied.start();
         }
     }
     callback audio-ready();
@@ -8570,7 +8571,7 @@ export component MainWindow inherits Window {
             changed text => {
                 if self.text != "" && App.home-share-open {
                     self.select-all(); self.copy(); App.home-share-open = false;
-                    copied.restart();
+                    copied.stop(); copied.start();
                 }
             }
         }

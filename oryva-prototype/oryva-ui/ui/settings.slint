@@ -270,6 +270,10 @@ export component SettingButton inherits Rectangle {
     in property <length> icon-size: 18px;
     in property <bool> trailing-icon;
     in property <bool> centered-icon;
+    in property <length> icon-gap: root.label == "" ? 0px : 6px;
+    in property <length> leading-inset: 10px;
+    in property <length> trailing-inset: 0px;
+    in property <color> icon-tint: root.centered-icon ? root.text-color : root.selected ? Theme.foreground : Theme.tertiary;
     in property <bool> left-aligned;
     in property <length> font-size: root.left-aligned ? 14.5px : 13px;
     in property <string> font-family;
@@ -296,16 +300,18 @@ export component SettingButton inherits Rectangle {
     forward-focus: keys;
 
     if root.icon.width > 0: Image {
-        x: root.trailing-icon ? parent.width - 26px :
-            root.centered-icon ? (parent.width - caption.preferred-width - root.icon-size - 4px) / 2 : 10px;
+        x: root.centered-icon && root.label == "" ? (parent.width - root.icon-size) / 2 :
+            root.trailing-icon ? parent.width - 26px :
+            root.centered-icon ? max(0px, (parent.width - caption.preferred-width - root.icon-size - root.icon-gap) / 2) : root.leading-inset;
+        y: (parent.height - self.height) / 2;
         width: root.icon-size; height: root.icon-size;
         source: root.icon;
-        colorize: root.centered-icon ? root.text-color : root.selected ? Theme.foreground : Theme.tertiary;
+        colorize: root.icon-tint;
     }
     caption := Text {
-        x: root.left-aligned ? (root.trailing-icon ? 12px : 20px + root.icon-size) :
-            root.centered-icon ? root.icon-size + 4px : 0px;
-        width: parent.width - self.x - (root.trailing-icon ? 27px : 0px);
+        x: root.left-aligned ? (root.trailing-icon ? 12px : root.leading-inset + 10px + root.icon-size) :
+            root.centered-icon ? root.icon-size + root.icon-gap : 0px;
+        width: max(0px, parent.width - self.x - (root.trailing-icon ? 27px : root.trailing-inset));
         text: root.label; font-size: root.font-size; font-family: root.font-family;
         font-weight: root.font-weight;
         color: root.text-color;
@@ -1150,29 +1156,30 @@ component DonationAddress inherits Rectangle {
     in property <string> network;
     in property <image> logo;
     in property <string> address;
-    height: max(68px, address-label.preferred-height + 48px);
+    height: max(68px, address-label.preferred-height + 46px);
     border-radius: 12px; background: Theme.ink.transparentize(0.97);
     border-width: 1px; border-color: Theme.ink.transparentize(0.87);
-    Image { x: 12px; y: 8px; width: 22px; height: 22px; source: root.logo; }
+    Image { x: 12px; y: 10px; width: 22px; height: 22px; source: root.logo; }
     Text {
-        x: 40px; y: 8px; height: 22px;
+        x: 40px; y: 10px; height: 22px;
         text: root.network; font-size: 13px; font-weight: 600; color: Theme.foreground;
         vertical-alignment: center;
     }
     address-label := Text {
-        x: 14px; y: 38px; width: root.width - 28px;
+        x: 14px; y: 36px; width: root.width - 68px;
         text: root.address; font-size: 12px; color: Theme.secondary; wrap: char-wrap;
     }
     source := TextInput { visible: false; read-only: true; text: root.address; }
     copied := Timer { running: false; interval: 2s; triggered => { self.stop(); } }
     SettingButton {
-        x: root.width - self.width - 8px; y: 6px; width: 30px; height: 30px;
+        x: root.width - self.width - 14px; y: (root.height - self.height) / 2;
+        width: 34px; height: 34px; corner-radius: 9px;
         description: Language.t(copied.running ? "Copied" : "Copy") + " · " + root.network;
         icon: copied.running ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
-        icon-size: 16px; centered-icon: true;
+        icon-size: 18px; centered-icon: true;
         text-color: copied.running ? #00bf87 : Theme.foreground;
         background: self.hovered ? Theme.active : Theme.hover;
-        clicked => { source.select-all(); source.copy(); copied.restart(); }
+        clicked => { source.select-all(); source.copy(); copied.stop(); copied.start(); }
     }
 }
 
@@ -1180,15 +1187,16 @@ component DonationOption inherits SettingButton {
     in property <bool> primary;
     in property <bool> external;
     height: 48px; corner-radius: 11px; left-aligned: true;
-    font-weight: 550; icon-size: 19px;
+    leading-inset: 15px; trailing-inset: 44px; icon-tint: self.text-color;
+    font-weight: 550; icon-size: 20px;
     background: primary ? (self.hovered ? Theme.foreground : Theme.ink) :
         self.hovered ? Theme.hover : Theme.ink.transparentize(0.975);
     text-color: primary ? Theme.canvas : Theme.foreground;
     border-width: 1px; border-color: self.focused ? Theme.secondary : Theme.ink.transparentize(0.86);
     Image {
-        x: parent.width - 34px; width: 18px; height: 18px;
-        source: root.external ? @image-url("icons/arrow-right.svg") : @image-url("icons/chevron-right.svg");
-        transform-rotation: root.external ? -45deg : 0deg;
+        x: parent.width - 35px; y: (parent.height - self.height) / 2;
+        width: 20px; height: 20px;
+        source: root.external ? @image-url("icons/open-external.svg") : @image-url("icons/chevron-right.svg");
         colorize: root.text-color;
     }
 }
@@ -1245,11 +1253,11 @@ export component DonationDialog inherits Rectangle {
                     spacing: 9px;
                     DonationOption {
                         label: "DonationAlerts"; primary: true; external: true;
-                        Image { x: 12px; width: 19px; height: 19px; source: @image-url("icons/donationalerts.png"); }
+                        icon: @image-url("icons/donationalerts.png"); icon-tint: transparent;
                         clicked => { root.dismiss(); Settings.open-about-link(5); }
                     }
                     DonationOption {
-                        label: Language.t("Cryptocurrency"); icon: @image-url("icons/web3-eth.svg");
+                        label: Language.t("Cryptocurrency"); icon: @image-url("icons/wallet.svg");
                         clicked => { root.crypto = true; keys.focus(); }
                     }
                     Rectangle { height: 15px; Rectangle { height: 1px; background: Theme.border; } }
