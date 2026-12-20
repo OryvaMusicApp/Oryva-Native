@@ -175,7 +175,7 @@ impl Session {
         // A single UI tick can flush two deliberate, identical skips. Give
         // each frame a distinct timestamp without changing the v1 envelope.
         let time = now().max(self.last_sent.get().saturating_add(1));
-        payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":"desktop","lastSeen":time});
+        payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":crate::settings::connect_device().kind,"lastSeen":time});
         payload["clock"] = json!(time.max(self.clock));
         if !connect::fit_message(&mut payload) {
             return false;
@@ -655,7 +655,7 @@ impl Drop for Session {
                 .link
                 .send
                 .try_send(json!({"t":"bye", "clock":time.max(self.clock),
-                "from":{"id":self.id,"name":self.device_name,"kind":"desktop","lastSeen":time}}));
+                "from":{"id":self.id,"name":self.device_name,"kind":crate::settings::connect_device().kind,"lastSeen":time}}));
         }
     }
 }

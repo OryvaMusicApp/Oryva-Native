@@ -6963,7 +6963,7 @@ component DevicePicker inherits Rectangle {
                 }
             }
             if Settings.connect-linked: DeviceRow {
-                local: true; name: Settings.device-name; playing: Settings.playing-peer < 0;
+                local: true; name: Settings.device-name; phone: Settings.device-phone; playing: Settings.playing-peer < 0;
                 clicked => { if !self.playing { Settings.transfer(-1); } App.devices-open = false; }
             }
             for peer[i] in (Settings.connect-linked ? Settings.peers : []): DeviceRow {

@@ -1353,7 +1353,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn run_ui(
     #[cfg(target_os = "android")] activity: Option<slint::android::AndroidApp>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    settings::default_device_name();
+    settings::connect_device();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     if matches!(args.as_slice(), [flag] if flag == "--provider-window") {

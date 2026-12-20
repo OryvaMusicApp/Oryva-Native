@@ -42,15 +42,38 @@ fn distribution_name(release: &str) -> Option<String> {
     })
 }
 
-pub(super) fn default_device_name() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        if cfg!(target_os = "windows") { return "PC (Windows)".into(); }
-        if cfg!(target_os = "macos") { return "Mac".into(); }
-        ["/etc/os-release", "/usr/lib/os-release"].into_iter()
-            .find_map(|path| distribution_name(&std::fs::read_to_string(path).ok()?))
-            .unwrap_or_else(|| "PC (Linux)".into())
-    })
+pub(super) struct ConnectDevice {
+    pub name: &'static str,
+    pub kind: &'static str,
+}
+
+fn connect_device_for(os: &str) -> ConnectDevice {
+    static LINUX_NAME: OnceLock<String> = OnceLock::new();
+    let name = match os {
+        "android" => return ConnectDevice { name: "Android", kind: "phone" },
+        "windows" => "PC (Windows)",
+        "macos" => "Mac",
+        "linux" => LINUX_NAME.get_or_init(|| {
+            ["/etc/os-release", "/usr/lib/os-release"].into_iter()
+                .find_map(|path| distribution_name(&std::fs::read_to_string(path).ok()?))
+                .unwrap_or_else(|| "PC (Linux)".into())
+        }).as_str(),
+        _ => "Oryva",
+    };
+    ConnectDevice { name, kind: "desktop" }
+}
+
+pub(super) fn connect_device() -> ConnectDevice {
+    connect_device_for(std::env::consts::OS)
+}
+
+#[test]
+fn android_connect_identifies_as_a_phone_without_linux_distribution_detection() {
+    let device = connect_device_for("android");
+    assert_eq!((device.name, device.kind), ("Android", "phone"));
+    for os in ["linux", "macos", "windows"] {
+        assert_eq!(connect_device_for(os).kind, "desktop");
+    }
 }
 
 #[test]
@@ -94,7 +117,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_also_like(prefs.yandex_also_like);
     settings.set_sync_theme(prefs.sync_theme);
     settings.set_device_name(if prefs.device_name.is_empty() {
-        default_device_name()
+        connect_device().name
     } else { &prefs.device_name }.into());
     settings.set_download_likes(prefs.download_likes);
     settings.set_logout_downloads(prefs.logout_downloads as i32);
@@ -1838,6 +1861,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             .collect(),
     ));
     settings.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
+    settings.set_device_phone(connect_device().kind == "phone");
     settings.set_account_platform(match std::env::consts::OS {
         "linux" => "Linux", "macos" => "macOS", "android" => "Android", "windows" => "Windows",
         "ios" => "iOS", other => other,

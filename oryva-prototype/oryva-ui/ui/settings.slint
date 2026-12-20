@@ -156,6 +156,7 @@ export global Settings {
     in property <bool> also-like;
     in property <bool> sync-theme;
     in property <string> device-name;
+    in property <bool> device-phone;
     in property <string> pairing-code;
     in property <string> pairing-status;
     in property <string> connect-channel;
@@ -1021,7 +1022,7 @@ component ConnectSettings inherits VerticalLayout {
         SettingCard {
             VerticalLayout {
                 padding: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 3px;
-                if Settings.connect-channel != "": ConnectDeviceRow { device-name: Settings.device-name; }
+                if Settings.connect-channel != "": ConnectDeviceRow { device-name: Settings.device-name; phone: Settings.device-phone; }
                 for peer[index] in Settings.peers: ConnectDeviceRow {
                     peer-index: index; device-name: peer; phone: Settings.peer-phones[index];
                 }
