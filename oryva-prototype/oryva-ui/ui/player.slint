@@ -1,7 +1,7 @@
 import { ChromeButton, Theme } from "chrome.slint";
 import { Language } from "language.slint";
 
-// Keep the hit area fixed while the icon and the round mini-player plate grow.
+// Keep the hit area fixed while the icon and mini-player plate grow.
 export component TransportButton inherits Rectangle {
     in property <bool> mini;
     in property <bool> dock;
@@ -13,7 +13,7 @@ export component TransportButton inherits Rectangle {
     button := ChromeButton {
         width: parent.width; height: parent.height;
         label: Language.t(root.loading ? "Cancel" : root.playing ? "Pause" : "Play");
-        primary: root.mini; radius: root.mini ? 18px : 8px;
+        primary: root.mini; radius: root.mini ? 10px : 8px;
         hover-background: transparent; expand-on-hover: root.mini;
         clicked => { root.clicked(); }
     }

@@ -316,6 +316,19 @@ impl AudioCache {
         File::create_new(marker).map(drop)
     }
 
+    /// Delete all renditions of one track, including sidecars. Invalidate
+    /// pending writes before deleting so a finishing stream cannot restore it.
+    pub fn remove_track(&self, id: &str) -> io::Result<()> {
+        let mut config = self.config.lock().expect("cache lock");
+        config.generation = config.generation.wrapping_add(1);
+        self.changed();
+        for quality in [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High] {
+            let path = self.path(id, quality);
+            self.remove_entry(path.file_name().expect("cache filename"))?;
+        }
+        Ok(())
+    }
+
     pub fn clear(&self) -> io::Result<()> {
         let mut config = self.config.lock().expect("cache lock");
         config.generation = config.generation.wrapping_add(1);
@@ -485,6 +498,33 @@ mod tests {
             .put_complete_reader("late", quality, stream(b"abc"), 3, generation)
             .unwrap();
         assert_eq!(cache.usage().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn remove_track_is_scoped_and_rejects_late_stream_writes() {
+        let profile = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(profile.path(), "a", 100);
+        let other = AudioCache::new(profile.path(), "b", 100);
+        let downloads = AudioCache::new(&profile.path().join("downloads"), "a", 100);
+        let generation = cache.generation();
+        let write = |store: &AudioCache, id: &str, quality| {
+            store.for_track(&Track { id: id.into(), ..Default::default() })
+                .put_complete_reader(id, quality, stream(b"abc"), 3, generation).unwrap();
+        };
+        for store in [&cache, &other, &downloads] {
+            write(store, "remove", AudioQuality::High);
+        }
+        write(&cache, "remove", AudioQuality::Standard);
+        write(&cache, "keep", AudioQuality::Low);
+        let before = cache.revision();
+        cache.remove_track("remove").unwrap();
+        write(&cache, "remove", AudioQuality::High);
+        assert_ne!(before, cache.revision());
+        assert_eq!(cache.usage().unwrap(), (1, 3));
+        assert_eq!(cache.tracks().unwrap()[0].id, "keep");
+        assert!(!cache.path("remove", AudioQuality::High).with_extension("json").exists());
+        assert!(other.contains("remove", AudioQuality::High));
+        assert!(downloads.contains("remove", AudioQuality::High));
     }
 
     #[test]

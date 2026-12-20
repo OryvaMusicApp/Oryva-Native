@@ -1,5 +1,9 @@
 Unicode true
 Name "Oryva Native Preview"
+Icon "oryva.ico"
+!ifndef PORTABLE
+UninstallIcon "oryva.ico"
+!endif
 OutFile "${OUTPUT}"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\Oryva Native Preview"

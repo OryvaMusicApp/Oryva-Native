@@ -139,6 +139,7 @@ impl HomeSnapshot {
             ModelRc::new(VecModel::from(rows))
         };
         let releases = snapshot.releases.iter().map(|release| ShelfRow {
+            credits: Default::default(),
             origin: Default::default(),
             title: release.title.as_str().into(),
             subtitle: release.artist.as_str().into(),
@@ -153,6 +154,11 @@ impl HomeSnapshot {
                 .flat_map(|feed| &feed.items).collect();
             items.sort_by_key(|item| std::cmp::Reverse(item.play_count));
             let rows = items.into_iter().map(|item| ShelfRow {
+                credits: if item.track.artists.len() > 1 {
+                    ModelRc::new(VecModel::from(item.track.artists.iter().map(|artist|
+                        crate::collections::row(crate::collections::ARTIST, "", &artist.name, "", "")
+                    ).collect::<Vec<_>>()))
+                } else { Default::default() },
                 origin: crate::track_origin(&item.track.id),
                 title: item.track.title.as_str().into(),
                 subtitle: item.track.artists.iter().map(|artist| artist.name.as_str())

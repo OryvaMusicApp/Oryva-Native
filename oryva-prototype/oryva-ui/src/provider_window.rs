@@ -204,8 +204,21 @@ fn window(request: Request) -> Result<Reply, Box<dyn std::error::Error>> {
             ("Spotify", (480, 720), action, Some(path))
         }
     };
+    #[cfg(target_os = "linux")]
+    {
+        glib::set_prgname(Some("oryva-native"));
+        glib::set_application_name("Oryva Native");
+    }
     let mut events = EventLoop::new();
+    let icon = image::load_from_memory(include_bytes!("../ui/icons/oryva.png"))
+        .ok()
+        .and_then(|image| {
+            let rgba = image.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            tao::window::Icon::from_rgba(rgba.into_raw(), width, height).ok()
+        });
     let window = WindowBuilder::new()
+        .with_window_icon(icon)
         .with_title(title)
         .with_visible(action == Action::Connect)
         .with_inner_size(LogicalSize::new(size.0, size.1))

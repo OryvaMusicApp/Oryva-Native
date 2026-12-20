@@ -15,8 +15,8 @@ thiserror.workspace = true
 
 tempfile = "3"
 
-[target.'cfg(target_os = "android")'.dependencies]
-# The NDK does not expose Android's private system SQLite library.
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+# The NDK hides SQLite; older macOS SDKs lack sqlite3_set_clientdata.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

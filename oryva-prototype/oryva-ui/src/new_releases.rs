@@ -374,6 +374,7 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, toda
         let index = cards.len() as i32;
         let cover_slot = state.register_cover(&release.cover);
         cards.push(ShelfRow { title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
+            credits: Default::default(),
             origin: Default::default(),
             metadata: release.date.as_str().into(),
             play_count: Default::default(),

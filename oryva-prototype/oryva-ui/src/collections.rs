@@ -211,6 +211,7 @@ pub struct Collections {
     tab_queries: [SharedString; 4],
     cached_count: Option<i32>,
     cached_scan: Option<Receiver<Option<HashSet<String>>>>,
+    cache_removals: Vec<Receiver<(String, bool)>>,
     cached_ids: HashSet<String>,
     cached_revision: Option<(usize, std::time::Instant)>,
     indexed_rows: usize,
@@ -1096,6 +1097,35 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
             if app.get_page() == 3 { scan_cached_count(state); }
         }
     }
+    let mut removed = Vec::new();
+    state.collections.cache_removals.retain(|rx| match rx.try_recv() {
+        Ok((id, success)) => {
+            if success { removed.push(id); }
+            else {
+                let locale = ui.global::<crate::Language>().get_selected() as usize;
+                ui.global::<App>().set_cache_status(crate::locale::lookup(locale, "Could not remove from cache").into());
+            }
+            false
+        }
+        Err(TryRecvError::Empty) => true,
+        Err(TryRecvError::Disconnected) => false,
+    });
+    if !removed.is_empty() {
+        // A scan started before the deletion must not put the badge back.
+        state.collections.cached_scan = None;
+        state.collections.cached_revision = None;
+        state.collections.indexed_rows = 0;
+        for id in &removed { state.collections.cached_ids.remove(id); }
+        let app = ui.global::<App>();
+        if app.get_page() == 9 && app.get_detail().kind == CACHED {
+            let remaining = state.collections.indices.iter().copied()
+                .filter(|&i| !state.track(i).is_some_and(|t| removed.contains(&t.id)))
+                .collect::<Vec<_>>();
+            app.invoke_end_selection();
+            if remaining.is_empty() { app.set_detail_status("No playable tracks".into()); }
+            set_tracks(ui, state, remaining, &[]);
+        }
+    }
     if let Some(cache) = &state.desktop.audio_cache
         && state.collections.cached_revision.is_none_or(|(rev, at)| rev != cache.revision() && at.elapsed().as_secs() >= 3)
     {
@@ -1500,6 +1530,42 @@ pub(super) fn player_credits(track: &Track) -> Vec<CollectionRow> {
     rows
 }
 
+pub(super) fn card_credits(track: &Track) -> ModelRc<CollectionRow> {
+    if let Some(artists) = track.artist_list.as_ref().filter(|list| !list.is_empty()) {
+        if artists.len() == 1 { return Default::default(); }
+        let rows = artists.iter().filter(|a| !a.name.trim().is_empty())
+            .map(|a| {
+                let id = a.id.as_deref().filter(|s| *s != "unknown").unwrap_or_default();
+                row(ARTIST, id, a.name.trim(), "", "")
+            }).collect::<Vec<_>>();
+        return ModelRc::new(VecModel::from(rows));
+    }
+    if !track.artists.contains(',') && !track.artists.contains(' ') {
+        return Default::default();
+    }
+    let rows = player_credits(track);
+    if rows.len() < 2 { return Default::default(); }
+    ModelRc::new(VecModel::from(rows))
+}
+
+#[test]
+fn card_links_preserve_individual_artist_ids_and_group_names() {
+    use oryva_core::client_track::ArtistCredit;
+    let mut track = Track { artists: "First, Second".into(), artist_id: Some("a".into()), ..Default::default() };
+    let links = card_credits(&track);
+    assert_eq!(links.row_data(0).unwrap().id, "a");
+    assert_eq!(links.row_data(1).unwrap().title, "Second");
+    assert!(links.row_data(1).unwrap().id.is_empty());
+    track.artist_list = Some(vec![
+        ArtistCredit { id: Some("a".into()), name: "First, Group".into() },
+        ArtistCredit { id: Some("b".into()), name: "Second".into() },
+    ]);
+    let links = card_credits(&track);
+    assert_eq!(links.row_count(), 2);
+    assert_eq!(links.row_data(0).unwrap().title, "First, Group");
+    assert_eq!(links.row_data(1).unwrap().id, "b");
+}
+
 pub fn search_artists(state: &State) -> ModelRc<CollectionRow> {
     #[cfg(all(target_os = "android", feature = "android-fixture"))]
     if state.popular.is_empty() {
@@ -1531,6 +1597,22 @@ fn artist_target(state: &State, index: usize) -> Option<CollectionRow> {
 }
 
 pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    ui.global::<App>().on_remove_cached_track({
+        let state = state.clone();
+        move |index| {
+            let mut state = state.borrow_mut();
+            let Some(cache) = state.desktop.audio_cache.clone() else { return };
+            let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)) else { return };
+            if !state.collections.cached_ids.contains(&track.id) { return; }
+            let id = track.id.clone();
+            let (send, receive) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let success = cache.remove_track(&id).is_ok();
+                let _ = send.send((id, success));
+            });
+            state.collections.cache_removals.push(receive);
+        }
+    });
     ui.global::<App>().on_collection_saved({
         let state = state.clone();
         move |entry| is_saved(&state.borrow(), &entry)

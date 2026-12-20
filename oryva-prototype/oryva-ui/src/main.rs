@@ -580,6 +580,7 @@ impl State {
         let liked = self.track(index).is_some_and(|track| self.liked_ids.contains(&track.id));
         match self.library.tracks.get(index) {
             Some(track) => TrackRow {
+                credits: self.track(index).map(collections::card_credits).unwrap_or_default(),
                 origin: track_origin(&track.id),
                 liked,
                 explicit: self.track(index).is_some_and(|t| t.explicit == Some(true)),
@@ -593,6 +594,7 @@ impl State {
             None if self.remote_tracks.contains_key(&index) => {
                 let track = &self.remote_tracks[&index];
                 TrackRow {
+                    credits: collections::card_credits(track),
                     origin: track_origin(&track.id),
                     liked,
                     explicit: track.explicit.unwrap_or(false),
@@ -605,6 +607,7 @@ impl State {
                 }
             }
             None => TrackRow {
+                credits: Default::default(),
                 origin: TrackOrigin::Unmarked,
                 liked: false,
                 explicit: false,
@@ -3550,6 +3553,7 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
                 let mut shelf = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let row = ShelfRow {
+                        credits: collections::card_credits(&entry.track),
                         origin: track_origin(&entry.track.id),
                         title: entry.track.title.as_str().into(),
                         subtitle: entry.track.artists.as_str().into(),

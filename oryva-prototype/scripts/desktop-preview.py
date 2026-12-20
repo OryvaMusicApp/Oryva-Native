@@ -73,7 +73,10 @@ def main():
         for path in filter(None, assets):
             package.write(root / path, base + path.removeprefix("oryva-ui/"))
         if mac:
+            package.write(root / "oryva-ui/ui/icons/oryva.icns",
+                          "Oryva Native.app/Contents/Resources/oryva.icns")
             package.writestr("Oryva Native.app/Contents/Info.plist", plistlib.dumps({
+                "CFBundleIconFile": "oryva.icns",
                 "CFBundleExecutable": binary.name,
                 "CFBundleIdentifier": "app.oryva.nativepreview",
                 "CFBundleName": "Oryva Native",
@@ -97,6 +100,7 @@ def main():
             subprocess.run(["hdiutil", "verify", dmg], check=True)
         elif win:
             nsis = Path(os.environ["ProgramFiles(x86)"]) / "NSIS/makensis.exe"
+            shutil.copyfile(root / "oryva-ui/ui/icons/oryva.ico", stage / "oryva.ico")
             for mode in ("setup", "portable"):
                 subprocess.run([nsis, "/NOCD", f"/DOUTPUT={output / stem}-{mode}.exe",
                                 f"/D{mode.upper()}", root / "scripts/preview.nsi"],

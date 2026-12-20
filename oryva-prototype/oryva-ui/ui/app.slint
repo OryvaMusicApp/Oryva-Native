@@ -6,7 +6,7 @@ import { Button, Slider, LineEdit, ListView, ScrollView, Spinner } from "std-wid
 import { ChromeButton, MobileNav, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
 import { OryvaMenu, SortPopup, MenuItem, MenuSurface } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption, SessionRow } from "login.slint";
-import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
+import { DonationDialog, Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
 import { ProfileField, ProfilePrivacy, ProfileSettings, AccountSettings, ProfileCrop, ImportReview, ImportChoice, ImportPreview } from "settings.slint";
 export { ImportChoice, ImportPreview }
@@ -27,7 +27,25 @@ export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, Setti
 // Data structures
 // ---------------------------------------------------------------------------
 
+export struct CollectionRow {
+    explicit: bool,
+    provider: string,
+    fallback-slot: int,
+    kind: int,
+    id: string,
+    title: string,
+    subtitle: string,
+    cover-slot: int,
+    cover-url: string,
+    position: int,
+    pinned: bool,
+    artwork: [int],
+    has-count: bool,
+    count: int,
+}
+
 export struct TrackRow {
+    credits: [CollectionRow],
     origin: TrackOrigin,
     explicit: bool,
     index: int,
@@ -133,6 +151,7 @@ export struct TrendRow {
 }
 
 export struct ShelfRow {
+    credits: [CollectionRow],
     origin: TrackOrigin,
     title: string,
     subtitle: string,
@@ -141,23 +160,6 @@ export struct ShelfRow {
     cover-slot: int,
     explicit: bool,
     index: int,
-}
-
-export struct CollectionRow {
-    explicit: bool,
-    provider: string,
-    fallback-slot: int,
-    kind: int,
-    id: string,
-    title: string,
-    subtitle: string,
-    cover-slot: int,
-    cover-url: string,
-    position: int,
-    pinned: bool,
-    artwork: [int],
-    has-count: bool,
-    count: int,
 }
 
 export struct ProfileCard {
@@ -204,6 +206,7 @@ export global App {
     in-out property <int> view-mode: 0;     // 0 grid, 1 list
     in property <[int]> track-cover-slots;
     in property <[bool]> track-cached;
+    callback remove-cached-track(int);
     out property <length> grid-inset: 16px;
     public pure function cached(index: int) -> bool {
         return index >= 0 && index < self.track-cached.length && self.track-cached[index];
@@ -846,6 +849,12 @@ component TrackActions inherits VerticalLayout {
         row-height: 30px; icon: @image-url("icons/user-minus.svg");
         clicked => { let index = root.index; root.dismiss(); App.toggle-chart-recommendation(index, true); }
     }
+    if root.available && App.cached(root.index): MenuItem {
+        text: Language.t("Remove from cache"); row-height: 30px;
+        separator: true; icon: @image-url("icons/trash.svg");
+        enabled: !App.home-download-busy && !App.cache-busy;
+        clicked => { let index = root.index; root.dismiss(); App.remove-cached-track(index); }
+    }
     if root.artist-position >= 0: MenuItem {
         text: Language.t("Select tracks"); icon: @image-url("icons/list-check.svg"); separator: true;
         enabled: !App.mirroring;
@@ -1006,12 +1015,54 @@ component CacheBadge inherits Rectangle {
     }
 }
 
+component ArtistLinks inherits Rectangle {
+    in property <[CollectionRow]> credits;
+    out property <bool> has-hover: hover.has-hover;
+    callback navigate(CollectionRow);
+    callback context-menu(length, length);
+    clip: true;
+    hover := TouchArea {
+    names := HorizontalLayout {
+        width: self.preferred-width;
+        x: root.has-hover ? min(0px, root.width - self.width) : 0px;
+        animate x { duration: root.has-hover ? 1400ms : 200ms; easing: ease-in-out; }
+        for credit[i] in root.credits: HorizontalLayout {
+            Text {
+                text: i == 0 ? "" : ", "; color: Theme.tertiary;
+                font-size: 13px; vertical-alignment: center;
+            }
+            Text {
+                text: credit.title; font-size: 13px; vertical-alignment: center;
+                color: link.has-hover || keys.has-focus ? Theme.foreground : Theme.tertiary;
+                accessible-role: button; accessible-label: credit.title;
+                accessible-action-default => { root.navigate(credit); }
+                keys := FocusScope {
+                    key-pressed(event) => {
+                        if event.text == Key.Return || event.text == " " { root.navigate(credit); return accept; }
+                        return reject;
+                    }
+                }
+                link := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate(credit); }
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                            root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
 component TrackCard inherits Rectangle {
     in property <length> crop-top;
     in property <length> crop-bottom;
     in property <color> grid-background: Theme.surface.mix(Theme.ink, Theme.light ? 0.969 : 0.961);
     private property <bool> highlighted: !root.selecting && root.track.only-on-device == ""
-        && (card-hit.has-hover || options.hovering || play-hit.has-hover || artist-hit.has-hover);
+        && (card-hit.has-hover || options.hovering || play-hit.has-hover || artist-hit.has-hover || artist-links.has-hover);
     in property <bool> artist-saved;
     private property <bool> selecting: App.selecting && App.selection-scope == (root.artist-saved ? 12 : App.page);
     changed selecting => { pending-play.stop(); }
@@ -1053,6 +1104,7 @@ component TrackCard inherits Rectangle {
             if root.liked-actions && root.track.explicit: ExplicitMark { background: Theme.secondary; }
             if root.track.origin != TrackOrigin.Unmarked: SourceBadge { origin: root.track.origin; }
             artist-label := Text {
+                opacity: artist-links.visible ? 0 : 1;
                 text: root.track.only-on-device != "" ? Language.format("Only on “{device}”", root.track.only-on-device) : root.track.artists;
                 color: artist-hit.has-hover ? Theme.foreground : Theme.tertiary;
                 font-size: 13px;
@@ -1107,6 +1159,7 @@ component TrackCard inherits Rectangle {
         x: 8px; y: root.width - 26px;
     }
     artist-hit := TouchArea {
+        visible: !artist-links.visible;
         x: artist-label.x; y: byline.y; height: byline.height;
         width: min(artist-label.width, artist-label.preferred-width);
         enabled: !App.selecting && root.track.only-on-device == "" && root.track.artists != "";
@@ -1117,6 +1170,13 @@ component TrackCard inherits Rectangle {
                 options.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px);
             }
         }
+    }
+    artist-links := ArtistLinks {
+        visible: !App.selecting && root.track.only-on-device == "" && root.track.credits.length > 1;
+        x: artist-label.x; y: byline.y; width: artist-label.width; height: byline.height;
+        credits: root.track.credits;
+        navigate(credit) => { pending-play.stop(); App.open-collection(credit); }
+        context-menu(x, y) => { pending-play.stop(); options.open-at(x, y, 0px); }
     }
     Rectangle {
         y: 0px; height: root.width; border-radius: 16px;
@@ -4405,7 +4465,7 @@ component HomeShelfCard inherits Rectangle {
     in property <bool> valid-release: release-actions && entry.index >= 0 && entry.index < App.release-targets.length;
     callback album-options(CollectionRow, length, length);
     property <bool> valid-track: root.track-actions && root.entry.index >= 0;
-    property <bool> show-options: hit.has-hover || play-hit.has-hover || artist-link.has-hover || options.hovering || album-button.hovered || album-button.focused;
+    property <bool> show-options: hit.has-hover || play-hit.has-hover || artist-link.has-hover || artist-links.has-hover || options.hovering || album-button.hovered || album-button.focused;
     callback open;
     function open-track-menu(x: length, y: length) {
         pending-open.stop();
@@ -4458,6 +4518,7 @@ component HomeShelfCard inherits Rectangle {
         origin: root.entry.origin; x: root.entry.explicit ? 21px : 0px; y: 207px;
     }
     artist-caption := Text {
+        visible: !artist-links.visible;
         x: (root.entry.explicit ? 21px : 0px) + (root.entry.origin == TrackOrigin.Unmarked ? 0px : 18px); y: 204px;
         width: parent.width - self.x; height: 19.5px;
         text: root.entry.subtitle; color: artist-link.has-hover ? Theme.foreground : Theme.tertiary;
@@ -4512,6 +4573,7 @@ component HomeShelfCard inherits Rectangle {
         }
     }
     artist-link := TouchArea {
+        visible: !artist-links.visible;
         x: artist-caption.x; y: artist-caption.y;
         width: min(artist-caption.width, artist-caption.preferred-width); height: artist-caption.height;
         enabled: root.track-actions && root.entry.index >= 0 && root.entry.subtitle != "";
@@ -4522,6 +4584,13 @@ component HomeShelfCard inherits Rectangle {
                 root.open-track-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
+    }
+    artist-links := ArtistLinks {
+        visible: root.valid-track && root.entry.credits.length > 1;
+        x: artist-caption.x; y: artist-caption.y; width: artist-caption.width; height: artist-caption.height;
+        credits: root.entry.credits;
+        navigate(credit) => { pending-open.stop(); App.open-collection(credit); }
+        context-menu(x, y) => { root.open-track-menu(x, y); }
     }
     if root.busy: Rectangle {
         x: 0px; y: 0px; width: 175px; height: 175px; border-radius: 6px; background: #0009;
@@ -6821,8 +6890,9 @@ component MiniButton inherits ChromeButton {
         label: root.label; shown: root.tip-ready && root.show-tip;
     }
     radius: 6px;
-    selected-background: Theme.ink.transparentize(0.90);
-    hover-background: self.selected && !self.nav ? Theme.ink.transparentize(0.85) : Theme.hover;
+    idle-icon-opacity: 1;
+    selected-background: Theme.ink.mix(Theme.elevated, 0.14);
+    hover-background: Theme.ink.mix(Theme.elevated, self.selected && !self.nav ? 0.21 : 0.09);
 }
 
 component DeviceRow inherits Rectangle {
@@ -7047,7 +7117,7 @@ component OryvaMiniPlayer inherits Rectangle {
     tools := Rectangle {
         x: parent.width - self.width - 18px; y: 14px;
         width: 269px; height: 36px; border-radius: 12px;
-        background: Theme.light ? #0000000e : #00000038;
+        background: Theme.elevated;
         TouchArea {}
         HorizontalLayout {
             padding: 3px; spacing: 2px;
@@ -9077,8 +9147,9 @@ export component MainWindow inherits Window {
             animate x { duration: 120ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
         }
         if FollowList.open && !Auth.locked: FollowDialog { z: 8; }
-        if Shell.settings-open && !Auth.locked: Rectangle {
+        if Shell.settings-open && !Auth.locked: settings-layer := Rectangle {
             z: 5;
+            property <bool> donations;
             property <bool> entered: false;
             Timer {
                 interval: 16ms; running: true;
@@ -9102,6 +9173,7 @@ export component MainWindow inherits Window {
                 }
             }
             settings-dialog := SettingsDialog {
+                show-donations => { settings-layer.donations = true; }
                 width: root.mobile ? parent.width : min(900px, parent.width - 32px);
                 height: root.mobile ? parent.height - root.nav-space : min(700px, parent.height * 0.92);
                 property <float> progress: parent.entered ? 1 : 0;
@@ -9159,6 +9231,12 @@ export component MainWindow inherits Window {
                     ProfileSettings {}
                 }
                 if Settings.page == SettingsPage.Audio: PlayerEqualizer {}
+            }
+            if settings-layer.donations: DonationDialog {
+                dismiss => {
+                    settings-layer.donations = false;
+                    settings-dialog.restore-focus();
+                }
             }
         }
         if root.announcement-visible: Rectangle {

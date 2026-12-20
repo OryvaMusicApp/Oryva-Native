@@ -1150,21 +1150,23 @@ component DonationAddress inherits Rectangle {
     in property <string> network;
     in property <image> logo;
     in property <string> address;
-    height: max(56px, address-label.preferred-height + 36px);
-    Image { x: 6px; y: 5px; width: 24px; height: 24px; source: root.logo; }
+    height: max(68px, address-label.preferred-height + 48px);
+    border-radius: 12px; background: Theme.ink.transparentize(0.97);
+    border-width: 1px; border-color: Theme.ink.transparentize(0.87);
+    Image { x: 12px; y: 8px; width: 22px; height: 22px; source: root.logo; }
     Text {
-        x: 34px; y: 6px; height: 22px;
+        x: 40px; y: 8px; height: 22px;
         text: root.network; font-size: 13px; font-weight: 600; color: Theme.foreground;
         vertical-alignment: center;
     }
     address-label := Text {
-        x: 10px; y: 29px; width: root.width - 20px;
+        x: 14px; y: 38px; width: root.width - 28px;
         text: root.address; font-size: 12px; color: Theme.secondary; wrap: char-wrap;
     }
     source := TextInput { visible: false; read-only: true; text: root.address; }
     copied := Timer { running: false; interval: 2s; triggered => { self.stop(); } }
     SettingButton {
-        x: root.width - self.width - 6px; y: 4px; width: 112px; height: 24px;
+        x: root.width - self.width - 8px; y: 6px; width: 128px; height: 26px;
         label: Language.t(copied.running ? "Copied" : "Copy"); font-size: 12px;
         description: self.label + " · " + root.network;
         background: Theme.hover;
@@ -1172,32 +1174,108 @@ component DonationAddress inherits Rectangle {
     }
 }
 
-component DonateButton inherits SettingButton {
-    label: Language.t("Donate"); icon: @image-url("icons/heart.svg");
-    clicked => { donations.show(); }
-    donations := OryvaMenu {
-        width: min(420px, Shell.window-width - 16px); scrollable: true;
-        origin: root.absolute-position; anchor-x: root.width - self.width;
-        anchor-y: root.height + 4px; trigger-height: root.height;
-        MenuItem {
-            text: "DonationAlerts"; icon: @image-url("icons/donationalerts.png"); icon-color: transparent;
-            clicked => { donations.close(); Settings.open-about-link(5); }
+component DonationOption inherits SettingButton {
+    in property <bool> primary;
+    in property <bool> external;
+    height: 48px; corner-radius: 11px; left-aligned: true;
+    font-weight: 550; icon-size: 19px;
+    background: primary ? (self.hovered ? Theme.foreground : Theme.ink) :
+        self.hovered ? Theme.hover : Theme.ink.transparentize(0.975);
+    text-color: primary ? Theme.canvas : Theme.foreground;
+    border-width: 1px; border-color: self.focused ? Theme.secondary : Theme.ink.transparentize(0.86);
+    Image {
+        x: parent.width - 34px; width: 18px; height: 18px;
+        source: root.external ? @image-url("icons/arrow-right.svg") : @image-url("icons/chevron-right.svg");
+        transform-rotation: root.external ? -45deg : 0deg;
+        colorize: root.text-color;
+    }
+}
+
+export component DonationDialog inherits Rectangle {
+    callback dismiss();
+    private property <bool> crypto;
+    background: #00000099; backdrop-blur: 10px;
+    init => { keys.focus(); }
+    TouchArea {
+        scroll-event => { return accept; }
+        clicked => { root.dismiss(); }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == Key.Back {
+                if root.crypto { root.crypto = false; keys.focus(); }
+                else { root.dismiss(); }
+            }
+            return accept;
         }
-        DonationAddress {
-            network: "TRON"; logo: @image-url("icons/web3-tron.svg");
-            address: "TRDoWdRHhc1b7XFjXX2WRKrk6DnyPaJJoC";
-        }
-        DonationAddress {
-            network: "TON"; logo: @image-url("icons/web3-ton.svg");
-            address: "EQBXsnU3ddsrdatuWvHAeqxqJHOSjGkL185Wc7MPdYi7PRrT";
-        }
-        DonationAddress {
-            network: "Polygon"; logo: @image-url("icons/web3-polygon.svg");
-            address: "0x34c1eded4d75b014f4c1e2bc57d8883e9b300a6a";
-        }
-        DonationAddress {
-            network: "Ethereum"; logo: @image-url("icons/web3-eth.svg");
-            address: "0x765d65c78792b40bd4163d2ecc50b56459652fc9";
+        Rectangle {
+            width: min(512px, root.width - 32px); height: content.preferred-height + 48px;
+            background: Theme.surface; border-radius: 20px;
+            border-width: 1px; border-color: Theme.ink.transparentize(0.90);
+            TouchArea { scroll-event => { return accept; } }
+            content := VerticalLayout {
+                x: 24px; y: 24px; width: parent.width - 48px; height: self.preferred-height;
+                spacing: 9px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.crypto: SettingButton {
+                        width: 30px; height: 30px; icon: @image-url("icons/arrow-left.svg");
+                        centered-icon: true; description: Language.t("Back");
+                        clicked => { root.crypto = false; keys.focus(); }
+                    }
+                    Text {
+                        text: root.crypto ? Language.t("Cryptocurrency") : Language.t("Support Oryva");
+                        font-weight: 650; font-size: 19px; color: Theme.foreground;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    SettingButton {
+                        width: 30px; height: 30px; icon: @image-url("icons/close.svg");
+                        centered-icon: true; description: Language.t("Close");
+                        clicked => { root.dismiss(); }
+                    }
+                }
+                Text {
+                    text: Language.t(root.crypto ? "Copy the address for your network" : "Choose how to donate");
+                    color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+                }
+                Rectangle { height: 4px; }
+                if !root.crypto: VerticalLayout {
+                    spacing: 9px;
+                    DonationOption {
+                        label: "DonationAlerts"; primary: true; external: true;
+                        Image { x: 12px; width: 19px; height: 19px; source: @image-url("icons/donationalerts.png"); }
+                        clicked => { root.dismiss(); Settings.open-about-link(5); }
+                    }
+                    DonationOption {
+                        label: Language.t("Cryptocurrency"); icon: @image-url("icons/web3-eth.svg");
+                        clicked => { root.crypto = true; keys.focus(); }
+                    }
+                    Rectangle { height: 15px; Rectangle { height: 1px; background: Theme.border; } }
+                    DonationOption {
+                        label: Language.t("Support"); icon: @image-url("icons/discord.svg"); external: true;
+                        clicked => { root.dismiss(); Settings.open-about-link(1); }
+                    }
+                }
+                if root.crypto: VerticalLayout {
+                    spacing: 9px;
+                    DonationAddress {
+                        network: "TRON"; logo: @image-url("icons/web3-tron.svg");
+                        address: "TRDoWdRHhc1b7XFjXX2WRKrk6DnyPaJJoC";
+                    }
+                    DonationAddress {
+                        network: "TON"; logo: @image-url("icons/web3-ton.svg");
+                        address: "EQBXsnU3ddsrdatuWvHAeqxqJHOSjGkL185Wc7MPdYi7PRrT";
+                    }
+                    DonationAddress {
+                        network: "Polygon"; logo: @image-url("icons/web3-polygon.svg");
+                        address: "0x34c1eded4d75b014f4c1e2bc57d8883e9b300a6a";
+                    }
+                    DonationAddress {
+                        network: "Ethereum"; logo: @image-url("icons/web3-eth.svg");
+                        address: "0x765d65c78792b40bd4163d2ecc50b56459652fc9";
+                    }
+                }
+            }
         }
     }
 }
@@ -2307,6 +2385,8 @@ component ShortcutScopeButton inherits Rectangle {
 }
 
 export component SettingsDialog inherits Rectangle {
+    callback show-donations();
+    public function restore-focus() { scope.focus(); }
     private property <bool> detail;
     private property <bool> managing;
     in property <bool> double-click-queues;
@@ -2868,7 +2948,9 @@ export component SettingsDialog inherits Rectangle {
                                             icon-size: 16px; icon: index == 0 ? @image-url("icons/telegram.svg") : index == 1 ? @image-url("icons/discord.svg") : @image-url("icons/github.svg");
                                             clicked => { Settings.open-about-link(index); }
                                         }
-                                        DonateButton {
+                                        SettingButton {
+                                            label: Language.t("Donate"); icon: @image-url("icons/heart.svg");
+                                            clicked => { root.show-donations(); }
                                             height: 38px; horizontal-stretch: 1; corner-radius: 12px;
                                             background: Theme.hover; centered-icon: true; icon-size: 16px; text-color: Theme.foreground;
                                         }

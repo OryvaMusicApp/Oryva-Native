@@ -2727,6 +2727,48 @@ mod menu_tests {
     }
 
     #[test]
+    fn donations_are_modal_and_escape_returns_to_about() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        crate::locale::install(&ui);
+        let settings = ui.global::<crate::Settings>();
+        settings.set_about_links_available(true);
+        settings.set_page(crate::SettingsPage::About);
+        let shell = ui.global::<Shell>();
+        shell.set_settings_open(true);
+        let link = Rc::new(Cell::new(-1));
+        settings.on_open_about_link({ let link = link.clone(); move |id| link.set(id) });
+        ui.show().unwrap();
+        let snapshot = |label: &str| {
+            let frame = clock.settled_frame(&ui);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::RgbaImage::from_raw(frame.width(), frame.height(),
+                    frame.as_slice().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
+                    .unwrap().save(std::path::PathBuf::from(dir).join(format!("{label}.png"))).unwrap();
+            }
+        };
+        snapshot("about");
+        click(ui.window(), 925., 430.);
+        snapshot("donate");
+        click(ui.window(), 600., 414.);
+        snapshot("networks");
+        assert_eq!(link.get(), -1);
+        let escape = || ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        escape();
+        clock.settled_frame(&ui);
+        click(ui.window(), 600., 355.);
+        assert_eq!(link.get(), 5);
+        clock.settled_frame(&ui);
+        click(ui.window(), 925., 430.);
+        clock.settled_frame(&ui);
+        escape();
+        assert!(shell.get_settings_open());
+        assert_eq!(settings.get_page(), crate::SettingsPage::About);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn account_dialogs_open_and_escape_keeps_settings_open() {
         use crate::{AccountDialog, Settings, SettingsPage};
         let clock = SnapshotClock::install();

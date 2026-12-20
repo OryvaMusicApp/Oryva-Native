@@ -1,4 +1,14 @@
 fn main() {
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=ui/icons/oryva.ico");
+        winresource::WindowsResource::new()
+            .set_icon("ui/icons/oryva.ico")
+            .set("ProductName", "Oryva Native")
+            .set("FileDescription", "Oryva Native")
+            .compile()
+            .expect("embed Oryva Windows resources");
+    }
     // Worktrees have their own HEAD but usually share the branch refs.
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git").args(args).output().ok()?;
