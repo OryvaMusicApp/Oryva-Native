@@ -14,6 +14,7 @@ on:
       - 'native/**'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
+    # Every dispatch tests release binaries. Select both previews for all formats.
     inputs:
       desktop_previews:
         description: Build desktop preview packages for seven days
@@ -30,37 +31,180 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-rust-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Pending runs in the same group can be replaced even with cancellation off.
+  group: native-rust-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  NDK_VERSION: '28.2.13676358'
+  ANDROID_CARGO_NDK_VERSION: '3.5.4'
 jobs:
   android-platform:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
-      - name: Install Android cross-build tools
+      - &detect-ndk
+        name: Detect Android NDK
+        id: ndk
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          cargo install cargo-ndk --version 3.5.4 --locked
+          root="$ANDROID_HOME/ndk/$NDK_VERSION"
+          {
+            echo "ANDROID_NDK_HOME=$root"
+            echo "ANDROID_NDK=$root"
+            echo "ANDROID_NDK_ROOT=$root"
+          } >> "$GITHUB_ENV"
+          if [[ ! -x "$root/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
+            echo 'missing=true' >> "$GITHUB_OUTPUT"
+          fi
+      - &ndk-cache
+        name: Restore missing NDK
+        if: steps.ndk.outputs.missing == 'true'
+        id: ndk_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: ndk-${{ runner.os }}-${{ runner.arch }}-${{ env.NDK_VERSION }}
+      - &install-ndk
+        name: Install missing NDK
+        run: |
+          clang="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          if [[ ! -x "$clang" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          fi
+          "$clang" --version
+      - name: Save missing NDK
+        if: github.ref == 'refs/heads/main' && steps.ndk.outputs.missing == 'true' && steps.ndk_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: ${{ steps.ndk_cache.outputs.cache-primary-key }}
+      - &cargo-ndk-cache
+        name: Restore cargo-ndk
+        id: cargo_ndk
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-${{ runner.arch }}-${{ env.ANDROID_CARGO_NDK_VERSION }}
+      - &install-cargo-ndk
+        name: Install missing cargo-ndk
+        run: |
+          if [[ "$(cargo ndk --version 2>/dev/null || true)" != "cargo-ndk $ANDROID_CARGO_NDK_VERSION" ]]; then
+            cargo install cargo-ndk --version "=$ANDROID_CARGO_NDK_VERSION" --locked --force
+          fi
+      - name: Save cargo-ndk
+        if: github.ref == 'refs/heads/main' && steps.cargo_ndk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: ${{ steps.cargo_ndk.outputs.cache-primary-key }}
+      - name: Restore Rust check
+        id: rust_check
+        uses: &rust-cache Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        # rust-cache fingerprints rustc, Cargo env, lockfiles and member manifests.
+        # Also cover inherited features/profiles in the virtual workspace root.
+        env: &workspace-hash
+          CARGO_WORKSPACE_HASH: ${{ hashFiles('oryva-prototype/Cargo.toml') }}
+        with:
+          workspaces: oryva-prototype
+          cache-bin: false
+          shared-key: check-aarch64-linux-android-armv7-linux-androideabi-api24-${{ env.NDK_VERSION }}-${{ env.ANDROID_CARGO_NDK_VERSION }}
+          save-if: &save-main ${{ github.ref == 'refs/heads/main' && !inputs.authenticated_smoke }}
+      - name: Rust check exact hit
+        if: steps.rust_check.outputs.cache-hit == 'true'
+        run: echo 'Rust check cache hit' >> "$GITHUB_STEP_SUMMARY"
       - name: Check platform adapters including Opus and TLS (not APK or device tests)
         working-directory: oryva-prototype
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 check --locked -p oryva-platform -j 2
-      - if: inputs.android_preview && !inputs.authenticated_smoke
-        name: Build Android preview with disposable debug certificate
+  android-lib:
+    if: inputs.android_preview && !inputs.authenticated_smoke
+    # The check primes the shared tools on main before the two ABI jobs fan out.
+    needs: android-platform
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            triple: aarch64-linux-android
+          - abi: armeabi-v7a
+            triple: armv7-linux-androideabi
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - *detect-ndk
+      - *ndk-cache
+      - *install-ndk
+      - *cargo-ndk-cache
+      - *install-cargo-ndk
+      - name: Restore Rust release
+        id: rust_release
+        uses: *rust-cache
+        env: *workspace-hash
+        with:
+          workspaces: oryva-prototype
+          cache-bin: false
+          shared-key: release-${{ matrix.triple }}-api26-skia-${{ env.NDK_VERSION }}-${{ env.ANDROID_CARGO_NDK_VERSION }}
+          save-if: *save-main
+      - &release-hit
+        name: Rust release exact hit
+        if: steps.rust_release.outputs.cache-hit == 'true'
+        shell: bash
+        run: echo 'Rust release cache hit' >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile Android release library
         working-directory: oryva-prototype
         env:
           ORYVA_PREVIEW_RELEASE: '1'
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-35"
-          bash scripts/android-preview.sh
-          cd target/android-preview
-          sha256sum *.apk > SHA256SUMS
-      - if: inputs.android_preview && !inputs.authenticated_smoke
+        run: bash scripts/android-preview.sh --build-only "${{ matrix.abi }}"
+      - name: Upload Android library
         uses: actions/upload-artifact@v4
         with:
+          name: lib-${{ matrix.abi }}
+          path: oryva-prototype/target/${{ matrix.triple }}/release/liboryva_ui.so
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+  android-apk:
+    needs: android-lib
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - name: Install missing Android SDK tools
+        run: |
+          missing=()
+          for tool in d8 aapt2 zipalign apksigner; do
+            if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/$tool" ]]; then
+              missing+=("build-tools;35.0.0")
+              break
+            fi
+          done
+          if [[ ! -s "$ANDROID_HOME/platforms/android-35/android.jar" ]]; then
+            missing+=("platforms;android-35")
+          fi
+          if (( ${#missing[@]} )); then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "${missing[@]}"
+          fi
+      - name: Download Android libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lib-*
+          path: oryva-prototype/target/android-libs
+      - name: Package Android preview with disposable debug certificate
+        working-directory: oryva-prototype
+        run: |
+          bash scripts/android-preview.sh --package-only
+          cd target/android-preview
+          sha256sum -- *.apk > SHA256SUMS
+      - name: Upload Android preview
+        uses: actions/upload-artifact@v4
+        with:
+          compression-level: 0
           name: Oryva-Native-dev-Android-${{ github.sha }}
           path: |
             oryva-prototype/target/android-preview/*.apk
@@ -68,6 +212,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   rust:
+    env:
+      # Use the packaged entry point in both modes. Keep test and release targets disjoint.
+      CLIENT: ${{ github.event_name == 'workflow_dispatch' && './target/release/oryva-native' || './ci/target/debug/oryva-native' }}
     strategy:
       fail-fast: false
       matrix:
@@ -77,55 +224,135 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: ${{ runner.os == 'Linux' && 'wasm32-unknown-unknown' || '' }}
+      - name: Identify Rust host
+        id: host
+        shell: bash
+        run: |
+          triple=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          test -n "$triple"
+          echo "triple=$triple" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust test
+        id: rust_test
+        uses: *rust-cache
+        env: *workspace-hash
+        with:
+          workspaces: |
+            oryva-prototype -> ci/target
+            native/oryva-queue
+            native/oryva-desktop
+          cache-bin: false
+          shared-key: ${{ matrix.os }}-dev-test-${{ steps.host.outputs.triple }}${{ runner.os == 'Linux' && '-wasm32-unknown-unknown-release' || '' }}
+          save-if: *save-main
+      - name: Rust test exact hit
+        if: steps.rust_test.outputs.cache-hit == 'true'
+        shell: bash
+        run: echo 'Rust test cache hit' >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore Rust release
+        if: github.event_name == 'workflow_dispatch'
+        id: rust_release
+        uses: *rust-cache
+        env: *workspace-hash
+        with:
+          workspaces: oryva-prototype
+          cache-bin: false
+          shared-key: ${{ matrix.os }}-release-${{ steps.host.outputs.triple }}
+          save-if: *save-main
+      - *release-hit
       - if: runner.os == 'Linux'
         name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev desktop-file-utils
+          packages=(libwebkit2gtk-4.1-dev desktop-file-utils pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev xvfb xauth xdotool x11-utils dbus-x11)
+          if [[ "$ACCOUNT_SMOKE" == true ]]; then packages+=(gnome-keyring); fi
+          sudo apt-get install -y "${packages[@]}"
           desktop-file-validate oryva-prototype/scripts/oryva-native.desktop
-          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev xvfb xauth xdotool x11-utils gnome-keyring dbus-x11
-      - if: runner.os == 'Windows'
-        name: Install static SQLite for native Rust storage
+        env:
+          ACCOUNT_SMOKE: ${{ inputs.authenticated_smoke }}
+      - name: Identify Windows SQLite port
+        if: runner.os == 'Windows'
+        id: sqlite
         shell: pwsh
         run: |
-          vcpkg install sqlite3:x64-windows-static-md
-          if ($LASTEXITCODE -ne 0) { throw "SQLite installation failed" }
           $root = $env:VCPKG_INSTALLATION_ROOT
           if (-not $root) { $root = Split-Path (Get-Command vcpkg).Source }
-          $sqlite = Join-Path $root "installed/x64-windows-static-md"
-          if (!(Test-Path (Join-Path $sqlite "lib/sqlite3.lib"))) { throw "SQLite static library missing at $sqlite" }
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          $manifest = Join-Path $root "ports/sqlite3/vcpkg.json"
+          if (Test-Path $manifest) {
+            $port = (Get-FileHash $manifest).Hash
+            $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationVersion
+            "key=sqlite-x64-windows-static-md-$vs-$port" >> $env:GITHUB_OUTPUT
+          }
+      - name: Restore SQLite binary cache
+        if: runner.os == 'Windows' && steps.sqlite.outputs.key != ''
+        id: sqlite_cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.sqlite.outputs.key }}
+          path: ${{ runner.temp }}/vcpkg-archives
+      - if: runner.os == 'Windows'
+        name: Install static SQLite for native Rust storage
+        id: sqlite_install
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
+        run: |
+          $sqlite = Join-Path $env:VCPKG_ROOT "installed/x64-windows-static-md"
+          if (!(Test-Path "$sqlite/lib/sqlite3.lib") -or !(Test-Path "$sqlite/include/sqlite3.h")) {
+            # vcpkg rechecks the full compiler/port ABI even on a cache hit.
+            New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+            vcpkg install sqlite3:x64-windows-static-md
+            if ($LASTEXITCODE -ne 0) { throw "SQLite installation failed" }
+            "installed=true" >> $env:GITHUB_OUTPUT
+          }
+          if (!(Test-Path (Join-Path $sqlite "lib/sqlite3.lib"))) { throw "SQLite static library missing at $sqlite" }
           "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
           "SQLITE3_LIB_DIR=$(Join-Path $sqlite 'lib')" >> $env:GITHUB_ENV
           "SQLITE3_INCLUDE_DIR=$(Join-Path $sqlite 'include')" >> $env:GITHUB_ENV
           "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
+      - name: Save SQLite binary cache
+        if: github.ref == 'refs/heads/main' && steps.sqlite_install.outputs.installed == 'true' && steps.sqlite.outputs.key != '' && steps.sqlite_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.sqlite.outputs.key }}
+          path: ${{ runner.temp }}/vcpkg-archives
       - name: Test native queue
         run: cargo test --locked --manifest-path native/oryva-queue/Cargo.toml
       - name: Build queue WASM
+        if: runner.os == 'Linux'
         run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path native/oryva-queue/Cargo.toml
       - name: Test desktop cache utility
         run: cargo test --locked --manifest-path native/oryva-desktop/Cargo.toml
-      - name: Test Rust workspace
+      - name: Compile Rust workspace tests
+        env: &test-target
+          CARGO_TARGET_DIR: ci/target
+        working-directory: oryva-prototype
+        run: cargo test --locked --workspace -j 2 --no-run
+      - name: Run Rust workspace tests
+        env: *test-target
         working-directory: oryva-prototype
         run: cargo test --locked --workspace -j 2
       - if: runner.os == 'Linux'
         name: Verify desktop media controls on an isolated bus
+        env: *test-target
         working-directory: oryva-prototype
         run: dbus-run-session -- cargo test --locked -p oryva-ui desktop_card_round_trip -j 2 -- --ignored
       - if: runner.os == 'Linux'
         name: Verify native PCM transport using virtual ALSA
+        env: *test-target
         working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
         run: |
           set -euo pipefail
           printf 'pcm.!default { type null }\n' > "$RUNNER_TEMP/oryva-alsa-null.conf"
-          ALSA_CONFIG_PATH="$RUNNER_TEMP/oryva-alsa-null.conf" cargo test --locked -p oryva-platform actual_output_transport -j 2 -- --ignored --nocapture
-      - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke
-        name: Compile debug client for the account smoke
+          # Keep the workspace feature graph so Cargo reuses the tested platform binary.
+          ALSA_CONFIG_PATH="$RUNNER_TEMP/oryva-alsa-null.conf" cargo test --locked --workspace -j 2 actual_output_transport -- --ignored --nocapture
+      - if: github.event_name != 'workflow_dispatch' || (runner.os == 'Linux' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke)
+        name: Compile debug client
+        env: *test-target
         working-directory: oryva-prototype
-        run: cargo build --locked -p oryva-ui -j 2
+        run: cargo build --locked -p oryva-ui --bin oryva-native -j 2
       - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.authenticated_smoke
         name: Verify native Home with test account (read-only)
         working-directory: oryva-prototype
@@ -140,7 +367,8 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-account-home.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR
+          ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-account-home.XXXXXX")"
           # Keep private data and any unexpected application diagnostics off the CI log.
           private_log="$(mktemp "$RUNNER_TEMP/oryva-account-smoke.XXXXXX")"
           trap 'rm -rf -- "$ORYVA_SLINT_DATA_DIR" "$private_log"' EXIT
@@ -151,18 +379,19 @@ jobs:
           status=0
           dbus-run-session -- bash -ec '
             printf "%s" "ephemeral-ci-keyring" | gnome-keyring-daemon --unlock >/dev/null 2>&1
-            xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/oryva-ui
+            xvfb-run -a -s "-screen 0 1280x800x24" ./ci/target/debug/oryva-native
             unset ORYVA_NATIVE_TEST_EMAIL ORYVA_NATIVE_TEST_PASSWORD
             export ORYVA_TEST_RESTORE=1
-            exec xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/oryva-ui
+            exec xvfb-run -a -s "-screen 0 1280x800x24" ./ci/target/debug/oryva-native
           ' >"$private_log" 2>&1 || status=$?
           grep -E '^HOME_ACCOUNT_(STAGE|SMOKE_OK|SMOKE_FAIL) (login=true|empty_session=true|restore=true|timeout login=|sign-in|account sync|empty chart feeds|isolated login state)' "$private_log" || true
           test "$status" -eq 0
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK login=true sync=true likes=true history=true charts=true navigation=true' "$private_log"
           grep -Fq 'HOME_ACCOUNT_SMOKE_OK restore=true same_owner=true sync=true profile=true' "$private_log"
       - name: Compile native client
+        if: github.event_name == 'workflow_dispatch'
         working-directory: oryva-prototype
-        run: cargo build --locked --release -p oryva-ui -j 2
+        run: cargo build --locked --release -p oryva-ui --bin oryva-native -j 2
       - if: runner.os == 'Linux'
         name: Exercise player controls with live PCM output (offline smoke)
         working-directory: oryva-prototype
@@ -176,9 +405,10 @@ jobs:
         run: |
           set -euo pipefail
           export ALSA_CONFIG_PATH="$RUNNER_TEMP/oryva-alsa-null.conf"
-          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-audio.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR
+          ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-audio.XXXXXX")"
           trap 'rm -rf -- "$ORYVA_SLINT_DATA_DIR"' EXIT
-          xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee audio-transport.log
+          xvfb-run -a -s '-screen 0 1280x900x24' "$CLIENT" | tee audio-transport.log
           grep -F 'AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true' audio-transport.log
           grep -F 'CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true' audio-transport.log
       - name: Launch native library window (offline smoke)
@@ -194,11 +424,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee smoke.log
+            xvfb-run -a -s '-screen 0 1280x800x24' "$CLIENT" | tee smoke.log
           elif [[ "$RUNNER_OS" == 'Windows' ]]; then
-            ./target/release/oryva-ui.exe | tee smoke.log
+            "$CLIENT.exe" | tee smoke.log
           else
-            ./target/release/oryva-ui | tee smoke.log
+            "$CLIENT" | tee smoke.log
           fi
           grep -F 'SCENARIO_DEADLINE scenario=library' smoke.log
       - if: runner.os == 'Linux'
@@ -216,12 +446,13 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-nav.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR
+          ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-nav.XXXXXX")"
           trap 'rm -rf -- "$ORYVA_SLINT_DATA_DIR"' EXIT
           for mode in retimed layered; do
             export ORYVA_UI_VIBE_RENDER="$mode"
             log="nav-cycles-$mode.log"
-            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee "$log"
+            xvfb-run -a -s '-screen 0 1280x800x24' "$CLIENT" | tee "$log"
             for page in 1 3 5 0; do grep -F "NAV_SWITCH page=$page " "$log"; done
             grep -F 'VIBE_FRAME render_us=' "$log"
             grep -F 'SCENARIO_DEADLINE scenario=nav-cycles' "$log"
@@ -257,7 +488,7 @@ jobs:
           ORYVA_UI_SCENARIO: window-state-smoke
         run: |
           set -euo pipefail
-          ./target/release/oryva-ui | tee window-state-smoke.log
+          "$CLIENT" | tee window-state-smoke.log
           grep -F 'WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true' window-state-smoke.log
       - name: Exercise My tracks and playlist search (offline smoke)
         working-directory: oryva-prototype
@@ -268,10 +499,10 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          launcher=(./target/release/oryva-ui)
+          launcher=("$CLIENT")
           case "$RUNNER_OS" in
             Linux) launcher=(xvfb-run -a -s '-screen 0 1280x800x24' "${launcher[@]}") ;;
-            Windows) launcher=(./target/release/oryva-ui.exe) ;;
+            Windows) launcher=("$CLIENT.exe") ;;
           esac
           run_smoke() (
             export ORYVA_UI_SCENARIO="$1"
@@ -292,16 +523,17 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR
+          ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings.XXXXXX")"
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee settings-smoke.log
-            export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings-minimum.XXXXXX")"
-            ORYVA_UI_WINDOW_SIZE=1100x705 xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee settings-minimum-smoke.log
+            xvfb-run -a -s '-screen 0 1280x900x24' "$CLIENT" | tee settings-smoke.log
+            ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings-minimum.XXXXXX")"
+            ORYVA_UI_WINDOW_SIZE=1100x705 xvfb-run -a -s '-screen 0 1280x900x24' "$CLIENT" | tee settings-minimum-smoke.log
             grep -F 'SETTINGS_SMOKE_OK' settings-minimum-smoke.log
           elif [[ "$RUNNER_OS" == 'Windows' ]]; then
-            ./target/release/oryva-ui.exe | tee settings-smoke.log
+            "$CLIENT.exe" | tee settings-smoke.log
           else
-            ./target/release/oryva-ui | tee settings-smoke.log
+            "$CLIENT" | tee settings-smoke.log
           fi
           grep -F 'SETTINGS_SMOKE_OK' settings-smoke.log
       - if: runner.os == 'Linux'
@@ -320,9 +552,10 @@ jobs:
           set -euo pipefail
           for mode in legacy fast; do
             export ORYVA_UI_SETTINGS_RENDER="$mode"
-            export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings-profile.XXXXXX")"
+            export ORYVA_SLINT_DATA_DIR
+            ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-settings-profile.XXXXXX")"
             log="settings-profile-$mode.log"
-            xvfb-run -a -s '-screen 0 1280x900x24' ./target/release/oryva-ui | tee "$log"
+            xvfb-run -a -s '-screen 0 1280x900x24' "$CLIENT" | tee "$log"
             grep -F "SETTINGS_PROFILE mode=$mode" "$log"
             grep -F 'SETTINGS_PROFILE_OK nav=true body=true pages=8' "$log"
             for label in settings-nav-scroll settings-body-scroll settings-page-animations; do
@@ -344,11 +577,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
-            xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee home-smoke.log
+            xvfb-run -a -s '-screen 0 1280x800x24' "$CLIENT" | tee home-smoke.log
           elif [[ "$RUNNER_OS" == 'Windows' ]]; then
-            ./target/release/oryva-ui.exe | tee home-smoke.log
+            "$CLIENT.exe" | tee home-smoke.log
           else
-            ./target/release/oryva-ui | tee home-smoke.log
+            "$CLIENT" | tee home-smoke.log
           fi
           grep -F 'HOME_SMOKE_OK library=1850 charts=60 releases=12 popular=24 settings=true language_picker=true navigation=true history=true scroll_restore=true double_click=true mix_double_click=true' home-smoke.log
       - name: Exercise global music search (offline smoke)
@@ -362,11 +595,12 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          export ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-search.XXXXXX")"
+          export ORYVA_SLINT_DATA_DIR
+          ORYVA_SLINT_DATA_DIR="$(mktemp -d "$RUNNER_TEMP/oryva-search.XXXXXX")"
           case "$RUNNER_OS" in
-            Linux) xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui ;;
-            Windows) ./target/release/oryva-ui.exe ;;
-            *) ./target/release/oryva-ui ;;
+            Linux) xvfb-run -a -s '-screen 0 1280x800x24' "$CLIENT" ;;
+            Windows) "$CLIENT.exe" ;;
+            *) "$CLIENT" ;;
           esac | tee global-search-smoke.log
           grep -F 'GLOBAL_SEARCH_SMOKE_OK focus=true submit=true play=true stays_open=true escape=true stale=false' global-search-smoke.log
       - if: runner.os == 'Linux'
@@ -382,7 +616,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui | tee home-native-pointer-smoke.log
+          xvfb-run -a -s '-screen 0 1280x800x24' "$CLIENT" | tee home-native-pointer-smoke.log
           grep -F 'DAILY_MIX_CONTEXT_SMOKE_OK' home-native-pointer-smoke.log
       - if: runner.os == 'Linux'
         name: Exercise lower Home cards (offline click smoke)
@@ -398,14 +632,15 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/oryva-ui | tee home-lower-smoke.log
+          xvfb-run -a -s '-screen 0 2000x1240x24' "$CLIENT" | tee home-lower-smoke.log
           grep -F 'HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true' home-lower-smoke.log
       - if: runner.os == 'Linux'
         name: Verify live public Home feeds (read-only network smoke)
+        env: *test-target
         working-directory: oryva-prototype
         timeout-minutes: 2
         continue-on-error: true
-        run: cargo test --locked -p oryva-platform live_home_catalog_smoke -- --ignored --nocapture
+        run: cargo test --locked --workspace -j 2 live_home_catalog_smoke -- --ignored --nocapture
       - if: runner.os == 'Linux'
         name: Capture the native Home screen
         working-directory: oryva-prototype
@@ -419,7 +654,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui
+          xvfb-run -a -s '-screen 0 1280x800x24' "$CLIENT"
           test -s home.png
       - if: runner.os == 'Linux'
         name: Capture the wide native Home screen for Electron comparison
@@ -436,7 +671,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/oryva-ui | tee home-wide-timing.log
+          xvfb-run -a -s '-screen 0 2000x1240x24' "$CLIENT" | tee home-wide-timing.log
           test -s home-wide.png
       - if: runner.os == 'Linux'
         name: Capture lower Home shelves
@@ -454,7 +689,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 2000x1240x24' ./target/release/oryva-ui | tee home-lower.log
+          xvfb-run -a -s '-screen 0 2000x1240x24' "$CLIENT" | tee home-lower.log
           test -s home-lower.png
           python3 -c 'import json; lines=open("home-lower.log").read().splitlines(); g=json.loads(next(l[9:] for l in lines if l.startswith("GEOMETRY "))); assert g["homeScroll"] >= 600, g'
       - if: runner.os == 'Linux'
@@ -471,11 +706,13 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           set -euo pipefail
-          xvfb-run -a -s '-screen 0 1280x800x24' ./target/release/oryva-ui
+          xvfb-run -a -s '-screen 0 1280x800x24' "$CLIENT"
           test -s history.png
       - if: runner.os == 'Linux'
+        name: Upload screenshots and profiles
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: native-home-screenshot
           path: |
             oryva-prototype/home.png
@@ -506,7 +743,11 @@ jobs:
           chmod +x appimagetool
       - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os == 'Windows'
         name: Install NSIS
-        run: choco install nsis -y --no-progress
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
       - if: inputs.desktop_previews && !inputs.authenticated_smoke
         name: Package Oryva development client (no release or update feed)
         working-directory: oryva-prototype
@@ -518,23 +759,60 @@ jobs:
           else
             python scripts/desktop-preview.py
           fi
+          # Keep the entire staging directory out of the Cargo cache.
+          mv target/preview "$RUNNER_TEMP/desktop-preview"
       - if: inputs.desktop_previews && !inputs.authenticated_smoke
+        name: Upload desktop packages
         uses: actions/upload-artifact@v4
         with:
           name: Oryva-Native-dev-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          path: oryva-prototype/target/preview/*
+          path: ${{ runner.temp }}/desktop-preview/*
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
   windows-snap:
     runs-on: windows-2022
+    env:
+      NODE_GYP_VERSION: '11.5.0'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: '22'
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Restore Node headers and node-gyp
+        id: gyp
+        uses: actions/cache/restore@v4
+        with:
+          key: gyp-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ env.NODE_GYP_VERSION }}
+          path: &gyp-paths |
+            ${{ runner.temp }}/node-headers
+            ${{ runner.temp }}/snap-npm/_npx
       - name: Build Windows N-API add-on
-        run: npx --yes node-gyp@11 rebuild --directory native/snap-preview
+        env:
+          npm_config_cache: ${{ runner.temp }}/snap-npm
+        run: npx --yes node-gyp@${{ env.NODE_GYP_VERSION }} rebuild --directory native/snap-preview --devdir="${{ runner.temp }}/node-headers"
+      - name: Save Node headers and node-gyp
+        if: github.ref == 'refs/heads/main' && steps.gyp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.gyp.outputs.cache-primary-key }}
+          path: *gyp-paths
+  metrics:
+    if: ${{ !cancelled() }}
+    needs: [android-platform, android-lib, android-apk, rust, windows-snap]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 3
+    continue-on-error: true
+    steps:
+      - *checkout
+      - name: Summarize stage durations and cache usage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 oryva-prototype/scripts/ci-metrics.py >> "$GITHUB_STEP_SUMMARY"

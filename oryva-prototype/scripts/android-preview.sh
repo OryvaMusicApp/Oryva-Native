@@ -3,24 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
-export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$sdk/ndk/28.2.13676358"}
-export ANDROID_NDK="$ANDROID_NDK_HOME"
-llvm="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64"
-export LIBCLANG_PATH="$llvm/lib"
-export BINDGEN_EXTRA_CLANG_ARGS="-resource-dir=$("$llvm/bin/clang" -print-resource-dir)"
-# Precompiled Skia may require a newer libc++ than this NDK. A successful
-# link then fails in NativeActivity before android_main can report an error.
-export FORCE_SKIA_BUILD=1
-tools="$sdk/build-tools/35.0.0"
-out=${CARGO_TARGET_DIR:-"$PWD/target"}/android-preview
-mkdir -p "$out"
-out=$(realpath "$out")
-stage=$(mktemp -d "$out/build.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
-jar="$sdk/platforms/android-35/android.jar"
-mkdir "$stage/classes"
-javac --release 8 -classpath "$jar" -d "$stage/classes" android/*.java
-"$tools/d8" --min-api 26 --lib "$jar" --output "$stage" "$stage"/classes/app/oryva/*.class
 export CARGO_PROFILE_DEV_DEBUG=0
 package=app.oryva.nativepreview
 name=oryva-native-preview
@@ -38,14 +20,51 @@ if [[ ${ORYVA_PREVIEW_EMULATOR_ONLY:-0} == 1 ]]; then
     abis=(x86_64)
     name+=-emulator
 fi
-for abi in "${abis[@]}"; do
+if [[ ${1:-} == --build-only ]]; then
+    case ${2:-} in
+        arm64-v8a|armeabi-v7a) abis=("$2") ;;
+        *) echo "Expected an ARM ABI" >&2; exit 2 ;;
+    esac
+elif [[ ${1:-} == --package-only ]]; then
+    # CI must never silently ship a partial APK due to a local ABI override.
+    abis=(arm64-v8a armeabi-v7a)
+    name=oryva-native-preview
+fi
+if [[ ${1:-} != --package-only ]]; then
+    export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$sdk/ndk/28.2.13676358"}
+    export ANDROID_NDK="$ANDROID_NDK_HOME"
+    llvm="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64"
+    export LIBCLANG_PATH="$llvm/lib"
+    # Precompiled Skia may link but fail to load against the NDK's libc++.
+    export FORCE_SKIA_BUILD=1
+    resource_dir=$("$llvm/bin/clang" -print-resource-dir)
+    export BINDGEN_EXTRA_CLANG_ARGS="-resource-dir=$resource_dir"
     # Skia's Android C++ bindings require API 26 (including strtod_l).
     profile=debug
     flags=()
     if [[ ${ORYVA_PREVIEW_RELEASE:-0} == 1 ]]; then profile=release; flags=(--release); fi
-    cargo ndk -t "$abi" -p 26 rustc --locked -p oryva-ui "${flags[@]}" "${features[@]}" --lib --crate-type cdylib -j 2
-    install -Dm755 "${CARGO_TARGET_DIR:-target}/${targets[$abi]}/$profile/liboryva_ui.so" \
-        "$stage/lib/$abi/liboryva_ui.so"
+    for abi in "${abis[@]}"; do
+        cargo ndk -t "$abi" -p 26 rustc --locked -p oryva-ui "${flags[@]}" "${features[@]}" --lib --crate-type cdylib -j 2
+    done
+    if [[ ${1:-} == --build-only ]]; then exit 0; fi
+fi
+tools="$sdk/build-tools/35.0.0"
+jar="$sdk/platforms/android-35/android.jar"
+out=${CARGO_TARGET_DIR:-"$PWD/target"}/android-preview
+mkdir -p "$out"
+out=$(realpath "$out")
+stage=$(mktemp -d "$out/build.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/classes"
+javac --release 8 -classpath "$jar" -d "$stage/classes" android/*.java
+"$tools/d8" --min-api 26 --lib "$jar" --output "$stage" "$stage"/classes/app/oryva/*.class
+for abi in "${abis[@]}"; do
+    if [[ ${1:-} == --package-only ]]; then
+        library="${CARGO_TARGET_DIR:-target}/android-libs/lib-$abi/liboryva_ui.so"
+    else
+        library="${CARGO_TARGET_DIR:-target}/${targets[$abi]}/$profile/liboryva_ui.so"
+    fi
+    install -Dm755 "$library" "$stage/lib/$abi/liboryva_ui.so"
 done
 mkdir -p "$stage/res/drawable"
 cp oryva-ui/ui/icons/oryva.png "$stage/res/drawable/"
