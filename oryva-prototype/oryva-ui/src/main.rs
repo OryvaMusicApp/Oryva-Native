@@ -373,7 +373,6 @@ impl State {
         ui.global::<App>().set_home_download_open(false);
         ui.global::<App>().set_download_title("".into());
         ui.global::<App>().set_download_artist("".into());
-        ui.global::<App>().set_home_share_link("".into());
         self.lyrics_view.reset(ui);
         self.update_backdrop(ui, false);
         self.local_media.invalidate();

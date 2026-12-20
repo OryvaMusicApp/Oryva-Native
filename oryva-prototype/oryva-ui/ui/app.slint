@@ -628,7 +628,6 @@ export global App {
     in property <string> home-download-status;
     callback share-release(string);
     in-out property <bool> home-share-open: false;
-    in property <string> home-share-link;
     callback open-release(int);
     callback save-release(string);
     callback open-chart-artist(int);
@@ -7395,13 +7394,14 @@ component AudioPopover inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    public function copy-profile-link(url: string) {
-        if url != "" {
-            profile-copy.text = url;
-            profile-copy.select-all();
-            profile-copy.copy();
-            profile-copy.text = "";
-            copied.stop(); copied.start();
+    out property <bool> link-copied: copied.running && !Auth.locked;
+    public function copy-share-link(url: string) {
+        if url != "" && !Auth.locked {
+            share-copy.text = url;
+            share-copy.select-all();
+            share-copy.copy();
+            share-copy.text = "";
+            if copied.running { copied.restart(); } else { copied.start(); }
         }
     }
     callback audio-ready();
@@ -8041,9 +8041,16 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    if detail.showing-link: LineEdit {
+                    if detail.showing-link: HorizontalLayout {
                         x: detail.hero-text-left; y: 147px; width: min(380px, parent.width - self.x);
-                        height: 28px; text: root.playlist-share-link; read-only: true;
+                        height: 30px; spacing: 6px;
+                        LineEdit { text: root.playlist-share-link; read-only: true; horizontal-stretch: 1; }
+                        SettingButton {
+                            width: 30px; height: 30px; centered-icon: true;
+                            description: Language.t("Copy"); icon: @image-url("icons/copy.svg");
+                            background: self.hovered ? Theme.active : Theme.hover;
+                            clicked => { root.copy-share-link(root.playlist-share-link); }
+                        }
                     }
                     if detail.confirming-delete: Rectangle {
                         z: 6; background: #0008; backdrop-blur: 4px;
@@ -8180,7 +8187,7 @@ export component MainWindow inherits Window {
                     grid-model: root.grid-model; list-model: root.list-model;
                     card-width: root.card-width;
                 }
-                if App.home-share-open && !Auth.busy && App.home-share-link == "": Rectangle {
+                if App.home-share-open && !Auth.busy: Rectangle {
                     z: 6; background: #0006; backdrop-blur: 4px;
                     TouchArea { clicked => { App.home-share-open = false; } }
                     Rectangle {
@@ -8565,16 +8572,7 @@ export component MainWindow inherits Window {
                 LyricsPanel { x: 15px; y: 52px; width: parent.width - 30px; height: parent.height - 65px; }
             }
         }
-        profile-copy := TextInput { visible: false; read-only: true; }
-        share-copy := TextInput {
-            visible: false; read-only: true; text: App.home-share-link;
-            changed text => {
-                if self.text != "" && App.home-share-open {
-                    self.select-all(); self.copy(); App.home-share-open = false;
-                    copied.stop(); copied.start();
-                }
-            }
-        }
+        share-copy := TextInput { visible: false; read-only: true; }
         copied := Timer { running: false; interval: 2200ms; triggered => { self.stop(); } }
         failed-track := Timer { running: false; interval: 2400ms; triggered => { self.stop(); } }
         if failed-track.running: Rectangle {
@@ -8600,11 +8598,17 @@ export component MainWindow inherits Window {
                 text: App.player-load-progress + "%"; color: Theme.secondary; font-size: 13px; font-weight: 600;
             }
         }
-        if copied.running: Rectangle {
-            z: 9; y: root.player-top - 52px; width: copied-label.preferred-width + 50px; height: 38px;
-            border-radius: 12px; background: Theme.elevated;
-            Image { x: 12px; width: 16px; height: 16px; source: @image-url("icons/check.svg"); colorize: #21c45d; }
-            copied-label := Text { x: 36px; text: Language.t("Link copied"); color: Theme.foreground; font-size: 13px; font-weight: 600; }
+        if root.link-copied: Rectangle {
+            z: 13; x: (parent.width - self.width) / 2;
+            y: max(8px, min(root.player-top - 52px, parent.height - self.height - 18px - root.nav-space));
+            width: min(parent.width - 24px, copied-label.preferred-width + 54px); height: 40px;
+            border-radius: 12px; background: Theme.elevated; border-color: Theme.border; border-width: 1px;
+            drop-shadow-blur: 14px; drop-shadow-color: #0005;
+            Image { x: 12px; y: 10px; width: 20px; height: 20px; source: @image-url("icons/check.svg"); colorize: #00bf87; }
+            copied-label := Text {
+                x: 40px; height: parent.height; vertical-alignment: center;
+                text: Language.t("Link copied"); color: Theme.foreground; font-size: 13px; font-weight: 600;
+            }
         }
         if App.home-download-open: Rectangle {
             z: 8; background: #0006; backdrop-blur: 4px;

@@ -1999,7 +1999,6 @@ pub fn install(
             let state = state.borrow();
             let Some(track) = state.track(index) else { return };
             if ["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| track.id.starts_with(*prefix)) { return; }
-            app.set_home_share_link("".into());
             app.set_home_share_open(true);
             begin(&auth, &commands,
                 Command::ShareCatalog("track".into(), track.id.clone(), track.title.clone(), track.artists.clone(), track.cover_url.clone()),
@@ -2020,7 +2019,6 @@ pub fn install(
                 collections::PLAYLIST => "playlist",
                 _ => return,
             };
-            app.set_home_share_link("".into());
             app.set_home_share_open(true);
             begin(&auth, &commands,
                 Command::ShareCatalog(kind.into(), target.id.to_string(), target.title.to_string(),
@@ -2622,12 +2620,18 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             if let Some(pins) = pins { collections::publish_pins(ui, state, pins); }
         }
         Event::CatalogShared(url) => {
-            if app.get_home_share_open() { app.set_home_share_link(url.into()); }
+            if app.get_home_share_open() && !url.is_empty() {
+                app.set_home_share_open(false);
+                ui.invoke_copy_share_link(url.into());
+            }
             auth.set_busy(false);
             auth.set_message("".into());
         }
         Event::PlaylistShared(id, url) => {
-            if state.playlist_id == id { ui.set_playlist_share_link(url.into()); }
+            if state.playlist_id == id && ui.get_playlist_public() && !auth.get_locked() {
+                if app.get_page() == 8 { ui.invoke_copy_share_link(url.as_str().into()); }
+                ui.set_playlist_share_link(url.into());
+            }
             auth.set_busy(false);
             auth.set_message("".into());
         }
@@ -2746,7 +2750,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         Event::ProfileShared(own, owner, url) => {
             let card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner == owner.as_str() && card.can_share {
-                ui.invoke_copy_profile_link(url.into());
+                ui.invoke_copy_share_link(url.into());
             }
             auth.set_busy(false);
             auth.set_message("".into());

@@ -2733,6 +2733,38 @@ mod menu_tests {
     }
 
     #[test]
+    fn copying_the_same_link_renews_confirmation() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        crate::locale::install(&ui);
+        ui.show().unwrap();
+        let url = "https://example.invalid/track/1";
+        ui.global::<Auth>().set_locked(true);
+        ui.invoke_copy_share_link(url.into());
+        ui.global::<Auth>().set_locked(false);
+        ui.invoke_copy_share_link("".into());
+        assert!(clock.1.borrow().is_empty() && !ui.get_link_copied());
+        for _ in 0..2 {
+            ui.invoke_copy_share_link(url.into());
+            let frame = clock.settled_frame(&ui);
+            assert_eq!(clock.1.take(), url);
+            assert!(ui.get_link_copied());
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join("link-copied.png"),
+                    frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+            }
+            clock.0.set(clock.0.get() + Duration::from_millis(1100));
+            slint::platform::update_timers_and_animations();
+            assert!(ui.get_link_copied());
+        }
+        clock.0.set(clock.0.get() + Duration::from_secs(1));
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.get_link_copied());
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn donations_are_modal_and_escape_returns_to_about() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
