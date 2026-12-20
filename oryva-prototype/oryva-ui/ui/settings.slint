@@ -1166,10 +1166,12 @@ component DonationAddress inherits Rectangle {
     source := TextInput { visible: false; read-only: true; text: root.address; }
     copied := Timer { running: false; interval: 2s; triggered => { self.stop(); } }
     SettingButton {
-        x: root.width - self.width - 8px; y: 6px; width: 128px; height: 26px;
-        label: Language.t(copied.running ? "Copied" : "Copy"); font-size: 12px;
-        description: self.label + " · " + root.network;
-        background: Theme.hover;
+        x: root.width - self.width - 8px; y: 6px; width: 30px; height: 30px;
+        description: Language.t(copied.running ? "Copied" : "Copy") + " · " + root.network;
+        icon: copied.running ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
+        icon-size: 16px; centered-icon: true;
+        text-color: copied.running ? #00bf87 : Theme.foreground;
+        background: self.hovered ? Theme.active : Theme.hover;
         clicked => { source.select-all(); source.copy(); copied.restart(); }
     }
 }

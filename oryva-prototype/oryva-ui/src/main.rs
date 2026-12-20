@@ -23,6 +23,8 @@ mod backdrop;
 mod covers;
 mod desktop;
 mod discord;
+#[cfg(target_os = "linux")]
+mod mpris;
 mod connect;
 mod downloads;
 mod imports;
@@ -1673,6 +1675,10 @@ fn run_ui(
     }
     timers.push(settings::install_storage(&ui, state.clone()));
     timers.push(discord::install(&ui, state.clone()));
+    #[cfg(target_os = "linux")]
+    if options.scenario == "idle" || options.scenario == "audio-transport-smoke" {
+        timers.push(mpris::install(&ui, state.clone()));
+    }
     timers.push(connect::install(&ui, state.clone(), account_enabled && options.scenario == "idle"));
     timers.push(downloads::install(&ui, state.clone()));
     timers.push(imports::install(&ui, state.clone()));

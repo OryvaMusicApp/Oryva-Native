@@ -2430,9 +2430,15 @@ mod menu_tests {
     }
 
     #[derive(Clone, Default)]
-    struct SnapshotClock(Rc<Cell<Duration>>);
+    struct SnapshotClock(Rc<Cell<Duration>>, Rc<std::cell::RefCell<String>>);
 
     impl Platform for SnapshotClock {
+        fn set_clipboard_text(&self, text: &str, clipboard: slint::platform::Clipboard) {
+            if matches!(clipboard, slint::platform::Clipboard::DefaultClipboard) {
+                self.1.replace(text.to_owned());
+            }
+        }
+
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(MinimalSoftwareWindow::new(Default::default()))
         }
@@ -2753,6 +2759,9 @@ mod menu_tests {
         snapshot("donate");
         click(ui.window(), 600., 414.);
         snapshot("networks");
+        click(ui.window(), 809., 302.);
+        snapshot("copied");
+        assert_eq!(clock.1.borrow().as_str(), "TRDoWdRHhc1b7XFjXX2WRKrk6DnyPaJJoC");
         assert_eq!(link.get(), -1);
         let escape = || ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         escape();

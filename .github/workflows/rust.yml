@@ -110,6 +110,10 @@ jobs:
         working-directory: oryva-prototype
         run: cargo test --locked --workspace -j 2
       - if: runner.os == 'Linux'
+        name: Verify desktop media controls on an isolated bus
+        working-directory: oryva-prototype
+        run: dbus-run-session -- cargo test --locked -p oryva-ui desktop_card_round_trip -j 2 -- --ignored
+      - if: runner.os == 'Linux'
         name: Verify native PCM transport using virtual ALSA
         working-directory: oryva-prototype
         timeout-minutes: 2
