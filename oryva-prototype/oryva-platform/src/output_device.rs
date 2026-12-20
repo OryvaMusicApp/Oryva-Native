@@ -60,6 +60,36 @@ impl OutputDeviceMonitor {
     }
 }
 
+/// Enumerate on a worker: opening the system audio host can block.
+pub fn outputs() -> Vec<(String, String)> {
+    let mut rows = vec![(String::new(), "Default".to_owned())];
+    #[cfg(target_os = "linux")]
+    if std::process::Command::new("pw-cat").arg("--version").output().is_ok()
+        && let Ok(dump) = std::process::Command::new("pw-dump").output()
+        && let Ok(nodes) = serde_json::from_slice::<Vec<serde_json::Value>>(&dump.stdout)
+    {
+        for node in nodes {
+            let props = &node["info"]["props"];
+            if props["media.class"] == "Audio/Sink" && let Some(name) = props["node.name"].as_str() {
+                rows.push((format!("pw:{name}"), props["node.description"].as_str().unwrap_or(name).into()));
+            }
+        }
+        if rows.len() > 1 { return rows; }
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        if let Ok(devices) = cpal::default_host().output_devices() {
+            for name in devices.filter_map(|device| device.name().ok()) {
+                if !name.is_empty() && !rows.iter().any(|(_, label)| label == &name) {
+                    rows.push((format!("cpal:{name}"), name));
+                }
+            }
+        }
+    }
+    rows
+}
+
 #[cfg(target_os = "linux")]
 fn default_output() -> Option<String> {
     use std::{

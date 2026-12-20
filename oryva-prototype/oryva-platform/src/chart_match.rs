@@ -141,20 +141,22 @@ fn artist_quality(source: &str, candidate: &Track) -> u32 {
     0
 }
 
-// A suggestion is never an automatic match. Require a shared title and
-// explicit artist evidence, or the exact title with a different credit.
+// A common title alone is insufficient even for a review suggestion.
 pub(crate) fn review_score(title: &str, artist: &str, track: &Track) -> Option<u32> {
-    if !is_playable(track) { return None; }
+    if !is_playable(track) || versions(title) != versions(&track.title) { return None; }
     let a = base_title(title);
     let b = base_title(&track.title);
     if a.is_empty() || b.is_empty() { return None; }
     let quality = artist_quality(artist, track);
+    if quality == 0 {
+        let lead = split_artists(artist).into_iter().next()?;
+        return (a == b && artist_quality(&lead, track) > 0).then_some(65);
+    }
     if a == b { return Some(55 + quality * 8); }
-    if quality == 0 { return None; }
     let left: std::collections::BTreeSet<_> = a.split_whitespace().collect();
     let right: std::collections::BTreeSet<_> = b.split_whitespace().collect();
     let overlap = 100 * left.intersection(&right).count() / left.union(&right).count();
-    (overlap >= 50).then_some((overlap / 2) as u32 + quality * 10)
+    (overlap >= 67).then_some((overlap / 2) as u32 + quality * 10)
 }
 
 fn score(title: &str, artist: &str, track: &Track) -> Option<u32> {
@@ -215,6 +217,13 @@ mod tests {
     use super::*;
     fn track(id: &str, title: &str, artists: &str) -> Track {
         Track { id: id.into(), title: title.into(), artists: artists.into(), duration_ms: 180_000.0, ..Default::default() }
+    }
+
+    #[test]
+    fn import_review_requires_artist_and_version_evidence() {
+        assert_eq!(review_score("Вперёд", "Группа", &track("1", "Вперед", "Другая")), None);
+        assert_eq!(review_score("One Two Three", "A", &track("2", "One Two Three (Live)", "A")), None);
+        assert_eq!(review_score("Вперёд", "Группа, Гость", &track("3", "Вперед", "Группа")), Some(65));
     }
 
     #[test]

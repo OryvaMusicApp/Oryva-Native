@@ -306,7 +306,7 @@ pub(super) fn install_bio_with(
             let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner != owner.as_str() || card.bio != bio.as_str() { continue; }
             if profiles.values().all(Option::is_none) { continue; }
-            let lines = bio_parts(&bio).into_iter().map(|line| {
+            let mut preview = |line: &str| {
                 if let Some(Some(profile)) = bio_token(line).and_then(|id| profiles.get(id)) {
                     let username = &profile.username;
                     let avatar = profile.avatar.as_deref().unwrap_or_default();
@@ -317,11 +317,27 @@ pub(super) fn install_bio_with(
                     return row;
                 }
                 CollectionRow { title: line.into(), ..Default::default() }
+            };
+            let lines = bio_rows(&bio).into_iter().map(|parts| {
+                ModelRc::new(VecModel::from(parts.into_iter().map(&mut preview).collect::<Vec<_>>()))
             }).collect::<Vec<_>>();
             card.bio_lines = ModelRc::new(VecModel::from(lines));
             if own { app.set_account_profile(card); } else { app.set_public_profile(card); }
         }
     });
+}
+
+fn bio_rows(bio: &str) -> Vec<Vec<&str>> {
+    let mut rows = Vec::new();
+    for line in bio.lines() {
+        let parts = bio_parts(line);
+        if parts.is_empty() {
+            rows.push(vec![""]);
+        } else {
+            rows.extend(parts.chunks(4).map(|row| row.to_vec()));
+        }
+    }
+    rows
 }
 
 fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
@@ -407,6 +423,24 @@ fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     });
 }
 
+pub(super) fn follow_row(person: &oryva_platform::catalog::PublicProfile) -> crate::FollowRow {
+    // The follow endpoint can substitute an internal ID for a missing handle.
+    let username = person.social.username.trim();
+    let hidden = username.is_empty() || username == person.social.id;
+    let title = person.display_name.as_deref().map(str::trim)
+        .filter(|name| !name.is_empty() && *name != person.social.id)
+        .unwrap_or(if hidden { "—" } else { username });
+    let (id, subtitle) = if hidden {
+        (String::new(), String::new())
+    } else {
+        (format!("{}:{username}", person.backend), format!("@{username}"))
+    };
+    let profile = collections::row(collections::USER, &id, title, &subtitle,
+        person.avatar_url.as_deref().unwrap_or_default());
+    let initial = title.chars().next().unwrap_or_default().to_uppercase().collect::<String>().into();
+    crate::FollowRow { profile, initial }
+}
+
 fn install_follow_list(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     let dialog = ui.global::<crate::FollowList>();
     let pending = Rc::new(RefCell::new(None));
@@ -467,12 +501,14 @@ fn install_follow_list(ui: &MainWindow, state: &Rc<RefCell<State>>) {
                 let total = count(Some(people.len() as u64));
                 if *following { card.following_count = total; } else { card.followers = total; }
                 app.set_account_profile(card);
-                for person in &mut people {
+                let rows = people.iter_mut().map(|person| {
                     person.avatar_url = person.avatar_url.take().and_then(|url| {
                         state.catalog.as_ref().map(|catalog| catalog.profile_media_url(&url))
                     });
-                }
-                let rows = collections::profile_rows(&mut state, people);
+                    let mut row = follow_row(person);
+                    row.profile.cover_slot = state.register_cover(&row.profile.cover_url);
+                    row
+                }).collect::<Vec<_>>();
                 dialog.set_rows(Rc::new(VecModel::from(rows)).into());
             }
         }
@@ -554,11 +590,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn follower_handles_never_expose_the_internal_id() {
+        let mut person: oryva_platform::catalog::PublicProfile = serde_json::from_value(
+            serde_json::json!({"id":"private-id", "username":"private-id", "displayName":"Скрытый профиль"})
+        ).unwrap();
+        let hidden = follow_row(&person);
+        assert!(hidden.profile.subtitle.is_empty() && hidden.profile.id.is_empty());
+        assert_eq!(hidden.initial, "С");
+        person.social.username = "example".into();
+        person.display_name = None;
+        person.backend = "fixture".into();
+        let public = follow_row(&person);
+        assert_eq!(public.profile.subtitle, "@example");
+        assert_eq!(public.profile.id, "fixture:example");
+        assert_eq!(public.initial, "E");
+    }
+
+    #[test]
     fn inline_and_repeated_oryva_shares_preserve_surrounding_text() {
         let token = "abcdefghijklmnopqrst-_";
         let link = format!("https://lane-app.site/s/{token}");
         assert_eq!(bio_token(&link), Some(token));
         let bio = format!("Друзья: {link} {link} здесь\n{link}/extra");
+        assert_eq!(bio_rows(&format!("{link}\n{link} {link}\n{link} {link} {link}")),
+            vec![vec![link.as_str(); 1], vec![link.as_str(); 2], vec![link.as_str(); 3]]);
         assert_eq!(bio_parts(&bio), ["Друзья:", &link, &link, "здесь", &format!("{link}/extra")]);
         let bio = format!("{link}/extra {link}");
         assert_eq!(bio_parts(&bio), [format!("{link}/extra"), link.clone()]);

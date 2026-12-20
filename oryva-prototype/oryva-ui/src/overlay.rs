@@ -6,13 +6,13 @@ use crate::{App, Auth, Language, MainWindow, OverlayWindow, Settings, ShortcutAc
 
 pub(super) fn minimize(ui: &MainWindow, needs_restore: bool) {
     let settings = ui.global::<Settings>();
-    if (settings.get_overlay_auto_show() || needs_restore) && !settings.get_overlay_open() && unlocked(ui) {
-        settings.invoke_show_overlay();
+    if (settings.get_overlay_auto_show() || needs_restore || settings.get_overlay_open()) && unlocked(ui) {
+        if !settings.get_overlay_open() { settings.invoke_show_overlay(); }
         settings.set_overlay_auto_opened(settings.get_overlay_open());
     }
 }
 
-fn restore(ui: &MainWindow) {
+pub(super) fn restore(ui: &MainWindow) {
     let settings = ui.global::<Settings>();
     if settings.get_overlay_auto_opened() && settings.get_overlay_open() {
         settings.invoke_show_overlay();
@@ -67,7 +67,7 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
-        let now_minimized = ui.window().is_minimized();
+        let now_minimized = !ui.window().is_visible() || ui.window().is_minimized();
         if now_minimized != minimized {
             minimized = now_minimized;
             if minimized { minimize(&ui, false); } else { restore(&ui); }
@@ -145,7 +145,9 @@ pub(super) fn create(ui: &MainWindow) -> Result<OverlayWindow, slint::PlatformEr
                 window.set_minimized(false);
                 window.focus_window();
             });
-            restore(&ui);
+            if ui.global::<Settings>().get_overlay_open() {
+                ui.global::<Settings>().invoke_show_overlay();
+            }
         }
     });
     let weak = overlay.as_weak();
@@ -212,6 +214,7 @@ fn publish(ui: &MainWindow, overlay: &OverlayWindow) {
     overlay.set_topmost(settings.get_overlay_topmost());
     overlay.set_track_title(app.get_now_title());
     overlay.set_artist(app.get_now_artists());
+    overlay.set_track_origin(app.get_now_origin());
     overlay.set_playing(app.get_playing());
     overlay.set_progress(app.get_progress());
     overlay.set_duration_seconds(app.get_duration_seconds());
@@ -229,7 +232,7 @@ fn publish(ui: &MainWindow, overlay: &OverlayWindow) {
             .get_cover_epochs()
             .row_data(slot as usize)
             .unwrap_or_default();
-        app.invoke_cover_for(slot, 32.0, 6.0, false, epoch, app.get_cover_retry_epoch())
+        app.invoke_cover_for(slot, 36.0, 7.0, false, epoch, app.get_cover_retry_epoch())
     } else {
         slint::Image::default()
     });
@@ -246,7 +249,7 @@ fn place(ui: &MainWindow, overlay: &OverlayWindow) {
     };
     let scale = monitor.scale_factor();
     let margin = (24.0 * scale).round() as i32;
-    let available = (monitor.size().width as i32 - (320.0 * scale).round() as i32).max(0);
+    let available = (monitor.size().width as i32 - overlay.window().size().width as i32).max(0);
     let offset = match ui.global::<Settings>().get_overlay_position() {
         0 => margin.min(available),
         2 => (available - margin).max(0),

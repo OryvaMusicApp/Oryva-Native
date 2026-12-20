@@ -45,7 +45,11 @@ pub(crate) enum Command {
     HistoryMore(Option<String>),
     RefreshHistory,
     FlushPlayback,
-    Logout,
+    Logout {
+        owner: String,
+        downloads: Option<oryva_platform::audio_cache::AudioCache>,
+        youtube: bool,
+    },
     Playlist(String, String),
     Preview(String, String, String),
     SetLiked(Box<Track>, bool),
@@ -54,6 +58,12 @@ pub(crate) enum Command {
         owner: String,
         request: oryva_platform::integrations::ProviderRequest,
         result: mpsc::SyncSender<Result<oryva_platform::integrations::ProviderSession, &'static str>>,
+    },
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+    YoutubeSync {
+        owner: String,
+        disconnect: bool,
+        result: mpsc::SyncSender<Result<Option<u64>, oryva_platform::provider_auth::Error>>,
     },
     FollowList {
         owner: String,
@@ -74,7 +84,7 @@ pub(crate) enum Command {
     EditPlaylist(String, String, String, bool),
     DeletePlaylist(String, String),
     CachePlaylist(String, String, mpsc::SyncSender<Vec<Track>>),
-    PlaylistCover(String, Option<std::path::PathBuf>),
+    PlaylistCover(String, String, Option<Vec<u8>>),
     SharePlaylist(String, String),
     ShareCatalog(String, String, String, String, String),
     SavePlaylist(Playlist, bool),
@@ -207,7 +217,7 @@ fn dirs_for_lock() -> Option<std::path::PathBuf> {
     .map(|home| home.join(".oryva-native"))
 }
 
-fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Option<String>) -> Result<(), Error> {
+fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Option<String>, cache: &library_cache::LibraryCache) -> Result<(), Error> {
     use crate::history::PageMode;
     use chrono::{DateTime, Local};
     use std::collections::HashSet;
@@ -217,7 +227,7 @@ fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Op
     let mut seen: HashSet<_> = cursor.iter().cloned().collect();
     // The fourth date marks the end of the first three complete days.
     for batch in 0..40 {
-        let page = client.history_page(cursor.as_deref(), if batch == 0 { 50 } else { 100 })?;
+        let page = client.history_page_with_cache(cursor.as_deref(), if batch == 0 { 50 } else { 100 }, cache.disk.as_ref())?;
         for item in &page.items {
             if let Ok(date) = DateTime::parse_from_rfc3339(&item.listened_at) {
                 days.insert(date.with_timezone(&Local).date_naive());
@@ -407,7 +417,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             },
         };
         let had_session = client.has_session();
-        if matches!(command, Command::Login(..) | Command::Signup(..) | Command::Restore | Command::Logout) {
+        if matches!(command, Command::Login(..) | Command::Signup(..) | Command::Restore | Command::Logout { .. }) {
             pending_deletion = None;
         }
         // The reset endpoint belongs only to the new account service. Resolve the
@@ -506,7 +516,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             Command::RefreshHistory => {
                 if client.has_session() && !account_owner.is_empty() {
                     playback_delivery.deliver(&mut client, &account_owner);
-                    match client.history_page(None, 50) {
+                    match client.history_page_with_cache(None, 50, cache.disk.as_ref()) {
                         Ok(page) => { let _ = events.send(Event::History(page, crate::history::PageMode::Refresh, false)); }
                         Err(error) => { let _ = events.send(Event::HistoryFailed(error.message())); }
                     }
@@ -520,7 +530,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 continue;
             }
             Command::HistoryMore(cursor) => {
-                if let Err(error) = load_history_days(&mut client, &events, cursor) {
+                if let Err(error) = load_history_days(&mut client, &events, cursor, &cache) {
                     let _ = events.send(Event::HistoryFailed(error.message()));
                 }
                 if !client.has_session() {
@@ -587,6 +597,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));
                 } else {
+                    if let Ok(saved) = &result { cache.save("sidebar-pins", saved); }
                     let _ = events.send(Event::PinsSaved(result.map_err(|error| error.message())));
                 }
                 continue;
@@ -615,6 +626,21 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     Err(error) => {
                         let _ = events.send(Event::Failed(error.message(), false));
                     }
+                }
+                continue;
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+            Command::YoutubeSync { owner, disconnect, result } => {
+                use oryva_platform::provider_auth::{Attempt, Provider, Error as AuthError};
+                if owner != account_owner || owner.is_empty() || !client.has_session() {
+                    let _ = result.send(Err(AuthError::Cancelled));
+                    continue;
+                }
+                let job = Attempt::new(Provider::Youtube, &owner);
+                let _ = result.send(job.sync_tv(&mut client, disconnect));
+                if !client.has_session() {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
                 }
                 continue;
             }
@@ -740,19 +766,38 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 }
                 continue;
             }
-            Command::Logout => {
+            Command::Logout { owner, downloads, youtube } => {
+                if !owner.is_empty() && owner != account_owner {
+                    let _ = events.send(Event::Failed(Error::Expired.message(), false));
+                    continue;
+                }
                 batch = None;
                 if client.has_session() && !account_owner.is_empty() { playback_delivery.deliver(&mut client, &account_owner); }
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+                let youtube_sync_failed = youtube && !owner.is_empty() && {
+                    use oryva_platform::provider_auth::{Attempt, Provider};
+                    Attempt::new(Provider::Youtube, &owner).sync_tv(&mut client, true).is_err()
+                };
                 let result = client.logout();
                 if client.has_session() {
                     let _ = events.send(Event::Failed(Error::Vault.message(), true));
                     continue;
                 }
                 library = LikedLibrary::default();
-                let message = result.err().map_or("", |error| match error {
+                let mut message = result.err().map_or("", |error| match error {
                     Error::Vault => Error::Vault.message(),
                     _ => "Signed out on this device. The server could not confirm logout.",
                 });
+                if downloads.is_some_and(|files| files.clear().is_err()) {
+                    message = "Signed out. Could not remove all downloads.";
+                }
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+                if youtube && !owner.is_empty() {
+                    use oryva_platform::provider_auth::{Attempt, Provider};
+                    if Attempt::new(Provider::Youtube, &owner).disconnect().is_err() || youtube_sync_failed {
+                        message = "Signed out of Oryva. Could not sign out of YouTube.";
+                    }
+                }
                 let _ = events.send(Event::SignedOut(message));
                 continue;
             }
@@ -840,16 +885,14 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                         after_playlist_write(&mut client, &account_owner, id, write)
                     }
                     Command::DeletePlaylist(_, id) => {
-                        delete_playlist(&mut client, id, &account_id, &account_owner)
+                        let result = delete_playlist(&mut client, id, &account_id, &account_owner);
+                        if let Ok(Event::PlaylistDeleted(_, Some(pins), _)) = &result {
+                            cache.save("sidebar-pins", pins);
+                        }
+                        result
                     }
-                    Command::PlaylistCover(id, path) => {
-                        let jpeg = match path.as_deref().map(encode_artwork).transpose() {
-                            Ok(jpeg) => jpeg,
-                            Err(message) => {
-                                let _ = events.send(Event::Failed(message, false));
-                                continue;
-                            }
-                        };
+                    Command::PlaylistCover(owner, id, jpeg) => {
+                        if owner.is_empty() || owner != account_owner || !client.has_session() { continue; }
                         let write = client.change_playlist_cover(&id, jpeg.as_deref()).map(drop);
                         after_playlist_write(&mut client, &account_owner, id, write)
                     }
@@ -1029,6 +1072,9 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         if library.owner() != account_owner {
             library.set_owner(account_owner.clone());
             cache = library_cache::LibraryCache::open(&account_owner);
+            if let Some(page) = cache.disk.as_ref().and_then(|disk| client.cached_history(disk)) {
+                let _ = events.send(Event::History(page, crate::history::PageMode::Initial, false));
+            }
             cache.restore(&mut library, &events);
         }
         match client.update_likes(&id, &mut library) {
@@ -1056,7 +1102,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         read_section!("Saved albums", client.saved_collections(DetailKind::Album), |value| cache.saved(DetailKind::Album, value));
         read_section!("Saved artists", client.saved_collections(DetailKind::Artist), |value| cache.saved(DetailKind::Artist, value));
         if issues.is_empty() { cache.synced(); }
-        if let Err(error) = load_history_days(&mut client, &events, None) {
+        if let Err(error) = load_history_days(&mut client, &events, None, &cache) {
             if !client.has_session() {
                 library = LikedLibrary::default();
                 let _ = events.send(Event::SignedOut(error.message()));
@@ -1068,9 +1114,10 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         read_section!("Daily Mixes", client.mixes(), |value| Some(Event::Mixes(
             value
         )));
-        read_section!("Sidebar pins", client.pins(&id), |value| Some(Event::Pins(
-            value
-        )));
+        read_section!("Sidebar pins", client.pins(&id), |value| {
+            cache.save("sidebar-pins", &value);
+            Some(Event::Pins(value))
+        });
         read_section!("Profile", client.profile(&id), |value| Some(
             Event::Profile(value)
         ));
@@ -1159,6 +1206,17 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
 }
 
+pub(super) struct RecentPlaylist {
+    id: String,
+    updated: String,
+    revision: f64,
+    loaded: Instant,
+    items: Vec<OwnedPlaylistItem>,
+    slots: Vec<i32>,
+    duration: i32,
+}
+
+#[derive(Clone)]
 pub(super) struct OwnedPlaylistItem {
     pub(super) track_index: usize,
     id: String,
@@ -1199,9 +1257,11 @@ pub(super) fn artwork_slots<'a>(state: &mut State, tracks: impl Iterator<Item = 
 pub(super) fn request_preview(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<App>();
     let auth = ui.global::<Auth>();
-    if app.get_page() != 3 || state.preview_pending.is_some() || auth.get_busy() || auth.get_locked() { return; }
+    let picking = app.get_picking_selection() || app.get_playlist_picker_track() >= 0;
+    if (!picking && app.get_page() != 3) || state.preview_pending.is_some() || auth.get_busy() || auth.get_locked() { return; }
     let (Some(commands), Some(owner)) = (&state.account_commands, state.desktop.account_owner()) else { return };
-    for row in app.get_library_rows().iter().filter(|row| row.kind == collections::OWNED) {
+    let rows = if picking { ui.get_playlists() } else { app.get_library_rows() };
+    for row in rows.iter().filter(|row| row.kind == collections::OWNED) {
         if state.playlist_previews.get(row.id.as_str()).is_some_and(|p|
             p.retry_at.is_none_or(|deadline| Instant::now() < deadline)) { continue; }
         let Some(p) = state.playlists.get(row.position as usize).filter(|p| p.id == row.id.as_str()) else { continue };
@@ -1284,6 +1344,7 @@ fn selectable_keys(ui: &MainWindow, state: &State, whole: bool) -> Vec<usize> {
         1 => ui.get_list_model(),
         8 => ui.get_playlist_tracks(),
         9 => app.get_detail_tracks(),
+        12 => app.get_artist_saved(),
         10 => app.get_local_tracks(),
         _ => return vec![],
     };
@@ -1315,13 +1376,16 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
         let app = ui.global::<App>();
         let state = select_state.borrow();
         if state.mirror.is_some() { return; }
-        let scope = if ui.get_search_open() { 11 } else { app.get_page() };
+        let scope = if ui.get_search_open() { 11 }
+            else if app.get_page() == 9 && app.get_selecting_saved() { 12 }
+            else { app.get_page() };
         let size = match scope {
             1 => state.track_cover_slots.row_count(),
             8 => state.playlist_items.len(),
             9 => app.get_detail_tracks().row_count(),
             10 => state.track_cover_slots.row_count(),
             11 => ui.get_displayed_results().row_count(),
+            12 => app.get_artist_saved().row_count(),
             _ => return,
         };
         app.set_selection_scope(scope);
@@ -1368,6 +1432,7 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
             1 => ui.get_list_model(),
             8 => ui.get_playlist_tracks(),
             9 => app.get_detail_tracks(),
+            12 => app.get_artist_saved(),
             10 => app.get_local_tracks(),
             11 => ModelRc::default(),
             _ => return,
@@ -1427,6 +1492,9 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 .filter_map(|(_, row)| state.track(row.track.index as usize)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
             9 => state.collections.ordered_indices(|pos| chosen(pos))
                 .filter_map(|i| state.track(i)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
+            12 => app.get_artist_saved().iter().enumerate().filter(|(pos, _)| chosen(*pos))
+                .filter_map(|(_, row)| state.track(row.index as usize))
+                .filter(|t| t.only_on_device.is_none()).cloned().collect(),
             _ => return,
         };
         if tracks.is_empty() { return; }
@@ -1471,7 +1539,21 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
     });
 }
 
+pub(super) fn install_picker_search(ui: &MainWindow) {
+    ui.on_picker_matches(|rows, text, locale| {
+        let query = track_search::Query::new(&text);
+        model(rows.iter().filter_map(|mut row| {
+            let original = query.matches_label(&row.title);
+            if let Some(title) = crate::locale::imported_title(locale as usize, &row.provider, &row.title) {
+                row.title = title.into();
+            }
+            (original || query.matches_label(&row.title)).then_some(row)
+        }).collect())
+    });
+}
+
 pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    install_picker_search(ui);
     install_selection(ui, state.clone());
     let weak = ui.as_weak();
     let search_state = state.clone();
@@ -1574,33 +1656,14 @@ fn playable_playlist<'a, 'b>(
     })
 }
 
-fn encode_artwork(path: &std::path::Path) -> Result<Vec<u8>, &'static str> {
-    let invalid = "Could not read the selected JPEG, PNG or WebP image.";
-    let mut reader = image::ImageReader::open(path).map_err(|_| invalid)?
-        .with_guessed_format().map_err(|_| invalid)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| invalid)?;
-    for side in [512, 384, 256] {
-        let square = image.resize_to_fill(side, side, image::imageops::FilterType::Lanczos3).to_rgb8();
-        let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82)
-            .encode_image(&square).map_err(|_| invalid)?;
-        if bytes.len() <= 180_000 { return Ok(bytes); }
-    }
-    Err("The selected cover is too large.")
-}
-
 pub fn install(
     ui: &MainWindow,
     state: Rc<RefCell<State>>,
     profile_started: Option<Instant>,
 ) -> Timer {
     let (commands, rx) = mpsc::channel();
-    crate::profile_media::install(ui, state.clone(), commands.clone());
+    let draft = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+    crate::profile_media::install(ui, state.clone(), commands.clone(), draft.clone());
     {
         let mut state = state.borrow_mut();
         state.account_commands = Some(commands.clone());
@@ -1697,16 +1760,24 @@ pub fn install(
         let weak = ui.as_weak();
         let commands = commands.clone();
         let state = state.clone();
-        move || {
+        move |delete_downloads| {
             if let Some(ui) = weak.upgrade() {
                 if ui.global::<Auth>().get_busy() { return; }
-                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                 state.borrow().desktop.providers.cancel_sign_ins(&ui);
-                state.borrow_mut().desktop.checkpoint_history(true, false, false);
+                let mut state = state.borrow_mut();
+                let desktop = &mut state.desktop;
+                desktop.checkpoint_history(true, false, false);
+                let owner = desktop.account_owner().unwrap_or_default().to_owned();
+                let scoped = !owner.is_empty() && !ui.global::<Auth>().get_locked();
                 begin(
                     &ui.global::<Auth>(),
                     &commands,
-                    Command::Logout,
+                    Command::Logout {
+                        owner,
+                        downloads: if scoped && delete_downloads { desktop.downloads.clone() } else { None },
+                        youtube: scoped && desktop.player.preferences.logout_youtube,
+                    },
                     "Signing out…",
                 );
             }
@@ -1818,6 +1889,26 @@ pub fn install(
             state.playlist_id.clone_from(&id);
             clear_playlist_tracks(&ui);
             ui.global::<App>().invoke_nav(8);
+            // Reuse stable track indices, never an old copy of like/playback state.
+            if let Some(pos) = state.recent_playlists.iter().position(|p| p.id == id
+                && p.revision == playlist.revision && p.updated == playlist.updated_at
+                && p.items.iter().all(|item| state.track(item.track_index).is_some()))
+            {
+                let cached = state.recent_playlists.remove(pos).unwrap();
+                state.playlist_context = format!("playlist:{id}");
+                state.playlist_revision = cached.revision;
+                state.playlist_items.clone_from(&cached.items);
+                ui.set_playlist_duration(cached.duration);
+                ui.set_playlist_artwork(model(cached.slots.clone()));
+                ui.set_playlist_tracks(model(cached.items.iter().map(|item| state.track_row(item.track_index)).collect()));
+                refresh_playlist_availability(&ui, &state);
+                let fresh = !cached.updated.is_empty() && cached.loaded.elapsed() < Duration::from_secs(60);
+                state.recent_playlists.push_front(cached);
+                if fresh && !auth.get_busy() {
+                    ui.set_playlist_editable(true);
+                    return;
+                }
+            }
             if auth.get_busy() {
                 *pending_open.borrow_mut() = state.desktop.account_owner().map(|owner| (owner.to_owned(), id));
             } else if let Some(owner) = state.desktop.account_owner() {
@@ -1849,50 +1940,9 @@ pub fn install(
             );
         }
     });
-    let draft = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
     ui.on_reset_playlist_draft({
         let draft = draft.clone();
         move || { draft.lock().unwrap().take(); }
-    });
-    ui.on_choose_playlist_art({
-        let weak = ui.as_weak();
-        let draft = draft.clone();
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            if ui.get_choosing_art() || !ui.global::<App>().get_creating_playlist() { return; }
-            let revision = ui.get_draft_revision();
-            let weak = ui.as_weak();
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            {
-                ui.set_choosing_art(true);
-                let draft = draft.clone();
-                std::thread::spawn(move || {
-                    let result = rfd::FileDialog::new()
-                        .add_filter("Cover image", &["png", "jpg", "jpeg", "webp"])
-                        .pick_file().map(|path| {
-                            let jpeg = encode_artwork(&path)?;
-                            let rgba = image::load_from_memory(&jpeg).map_err(|_| "Cannot read cover.")?
-                                .thumbnail(160, 160).to_rgba8();
-                            let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                                rgba.as_raw(), rgba.width(), rgba.height());
-                            Ok::<_, &'static str>((jpeg, pixels))
-                        });
-                    let _ = weak.upgrade_in_event_loop(move |ui| {
-                        ui.set_choosing_art(false);
-                        if ui.get_draft_revision() != revision || !ui.global::<App>().get_creating_playlist() { return; }
-                        match result {
-                            Some(Ok((jpeg, pixels))) => {
-                                *draft.lock().unwrap() = Some(jpeg);
-                                ui.set_draft_art(slint::Image::from_rgba8(pixels));
-                                ui.global::<Auth>().set_message("".into());
-                            }
-                            Some(Err(message)) => ui.global::<Auth>().set_message(message.into()),
-                            None => {}
-                        }
-                    });
-                });
-            }
-        }
     });
     ui.on_save_playlist_title({
         let weak = ui.as_weak();
@@ -2004,40 +2054,6 @@ pub fn install(
             begin(&ui.global::<Auth>(), &commands,
                 Command::SharePlaylist(state.borrow().playlist_id.clone(), ui.get_playlist_title().to_string()),
                 "Creating public link…");
-        }
-    });
-    ui.on_change_playlist_cover({
-        let weak = ui.as_weak();
-        let state = state.clone();
-        let commands = commands.clone();
-        move |reset| {
-            let Some(ui) = weak.upgrade() else { return };
-            let auth = ui.global::<Auth>();
-            if !ui.get_playlist_editable() || auth.get_busy() { return; }
-            let id = state.borrow().playlist_id.clone();
-            if reset {
-                begin(&auth, &commands, Command::PlaylistCover(id, None), "Removing playlist cover…");
-                return;
-            }
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            {
-                let weak = ui.as_weak();
-                let commands = commands.clone();
-                std::thread::spawn(move || {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Cover image", &["png", "jpg", "jpeg", "webp"]).pick_file()
-                    {
-                        // The chooser may outlive the page. Return the path through the event loop.
-                        let _ = weak.upgrade_in_event_loop(move |ui| {
-                            if ui.get_playlist_editable() && ui.get_playlist_identity().as_str() == id {
-                                begin(&ui.global::<Auth>(), &commands, Command::PlaylistCover(id, Some(path)), "Uploading playlist cover…");
-                            }
-                        });
-                    }
-                });
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-            auth.set_message("The cover file picker is unavailable on this platform.".into());
         }
     });
     ui.on_reload_playlist({
@@ -2184,16 +2200,12 @@ pub fn install(
             begin(&auth, &commands, Command::Sync, "Syncing account…");
             next_sync.set(Instant::now() + Duration::from_secs(120));
             next_check = Instant::now() + Duration::from_secs(30);
-        } else if auth.get_can_reset() && !checking.get() && Instant::now() >= next_check {
+        } else if auth.get_can_reset() && !checking.get() && Instant::now() >= next_check
+            && !(account_open && settings.get_account_dialog() == crate::AccountDialog::Closed) {
             next_check = Instant::now() + Duration::from_secs(30);
-            if account_open && settings.get_account_dialog() == crate::AccountDialog::Closed {
-                auth.invoke_manage_sessions("".into());
-            } else {
-                // A background check must not replace the visible form, its
-                // messages or the music library, even on a network timeout.
-                let owner = ui.global::<App>().get_account_profile().owner.to_string();
-                checking.set(commands.send(Command::CheckSession(owner)).is_ok());
-            }
+            // AccountSettings already refreshes the open list every 30s.
+            let owner = ui.global::<App>().get_account_profile().owner.to_string();
+            checking.set(commands.send(Command::CheckSession(owner)).is_ok());
         }
     });
     timer
@@ -2267,8 +2279,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
         Event::User(user, owner, _) => {
             state.covers.disk = crate::desktop::profile_dir().ok()
                 .map(|root| oryva_platform::artwork_cache::ArtworkCache::new(&root, &owner));
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            state.desktop.providers.set_owner(ui, Some(&owner));
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+            state.desktop.providers.set_owner(ui, Some(&owner), state.account_commands.clone());
             let mut card = app.get_account_profile();
             if card.owner != owner.as_str() {
                 security::clear(&auth);
@@ -2295,6 +2307,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 Ok(true) => {
                     state.session_restore_error = false;
                     crate::profile_media::reset(&auth);
+                    ui.set_choosing_art(false);
                     state.youtube_playlists.clear();
                     ui.global::<crate::Settings>().set_youtube_connected(false);
                     let tracks = state
@@ -2416,6 +2429,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let retry_at = count.is_none().then(|| Instant::now() + Duration::from_secs(30));
             let pinned = state.pins.iter().any(|pin| pin.id == id);
             state.playlist_previews.insert(id, PlaylistPreview { updated, revision, slots, count, retry_at });
+            publish_picker_rows(ui, state);
             if pinned { collections::refresh_pin_art(ui, state); }
             collections::library_rows(ui, state);
         }
@@ -2549,6 +2563,17 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             show_playlist_summary(ui, state, &playlist);
             ui.set_playlist_editable(true);
             publish_playlist_tracks(ui, state, tracks);
+            state.recent_playlists.retain(|p| p.id != playlist.id);
+            if local_error.is_none() && state.playlist_items.len() <= 5000
+                && !state.playlist_items.iter().any(|item| state.track(item.track_index).is_some_and(|t| t.id.starts_with("local:")))
+            {
+                state.recent_playlists.push_front(RecentPlaylist {
+                    id: playlist.id.clone(), updated: playlist.updated_at.clone(), revision: playlist.revision,
+                    loaded: Instant::now(), items: state.playlist_items.clone(),
+                    slots: ui.get_playlist_artwork().iter().collect(), duration: ui.get_playlist_duration(),
+                });
+                state.recent_playlists.truncate(6);
+            }
             update_playlist_summary(ui, state, playlist, false);
             auth.set_busy(false);
             auth.set_message(local_error.unwrap_or("").into());
@@ -2578,6 +2603,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
         }
         Event::PlaylistDeleted(id, pins, message) => {
+            state.recent_playlists.retain(|p| p.id != id);
             state.playlists.retain(|playlist| playlist.id != id);
             state.saved_collection_dates.remove(&(collections::PLAYLIST, id.clone()));
             state.saved_playlists.retain(|playlist| playlist.id != id.as_str());
@@ -2613,16 +2639,22 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message(message.into());
         }
         Event::Pins(pins) => {
-            collections::publish_pins(ui, state, pins);
+            if state.collections.previous_pin_order.is_none() {
+                collections::publish_pins(ui, state, pins);
+            }
         }
         Event::PinsSaved(result) => {
             app.set_pin_busy(false);
+            let previous = state.collections.previous_pin_order.take();
             match result {
                 Ok(pins) => {
                     app.set_pin_status("".into());
                     collections::publish_pins(ui, state, pins);
                 }
-                Err(message) => app.set_pin_status(message.into()),
+                Err(message) => {
+                    if let Some(pins) = previous { collections::publish_pins(ui, state, pins); }
+                    app.set_pin_status(message.into());
+                }
             }
         }
         Event::ProfileMedia(owner, response) => {
@@ -2800,6 +2832,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_password_deadline(0);
             auth.set_bio("".into());
             crate::profile_media::reset(&auth);
+            ui.set_choosing_art(false);
             auth.set_privacy(ModelRc::default());
         }
     }
@@ -2912,16 +2945,15 @@ fn publish_playlists(ui: &MainWindow, state: &mut State) {
     {
         state.register_cover(&cover);
     }
-    ui.set_playlists(model(
-        state
-            .playlists
-            .iter()
-            .map(|playlist| playlist.title.as_str().into())
-            .collect(),
-    ));
+    publish_picker_rows(ui, state);
     if !state.pins.is_empty() { collections::refresh_pin_art(ui, state); }
     collections::library_rows(ui, state);
     crate::history::refresh_titles(ui, state);
+}
+
+fn publish_picker_rows(ui: &MainWindow, state: &State) {
+    ui.set_playlists(model(state.playlists.iter().enumerate()
+        .map(|(index, playlist)| collections::owned_playlist(state, playlist, index)).collect()));
 }
 
 fn update_playlist_summary(

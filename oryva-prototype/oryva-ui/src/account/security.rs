@@ -218,11 +218,18 @@ pub(super) fn apply(auth: &Auth, reply: Reply) {
                     return;
                 }
             };
-            // Same-OS installs can run the exact same build. Disambiguate them
+            // Group by visible name, including Native installs on different builds.
+            let client_name = |s: &AccountSession| match s.client_version.as_deref() {
+                _ if s.current => "Oryva Native".to_owned(),
+                Some(v) if v.ends_with("-native") => "Oryva Native".to_owned(),
+                Some(v) if !v.is_empty() => format!("Oryva {v}"),
+                _ => "Oryva".to_owned(),
+            };
+            // Disambiguate identical names
             // without collecting hostnames, hardware identifiers or IP addresses.
             let mut labels = std::collections::HashMap::new();
             for row in &rows {
-                let key = (&row.platform, &row.client_version);
+                let key = (&row.platform, client_name(row));
                 *labels.entry(key).or_insert(0) += 1;
             }
             let model: Vec<_> = rows
@@ -254,19 +261,13 @@ pub(super) fn apply(auth: &Auth, reply: Reply) {
                         "ios" => "iOS",
                         _ => os,
                     };
-                    let version = s
-                        .client_version
-                        .as_deref()
-                        .filter(|v| !v.is_empty())
-                        .or_else(|| s.current.then_some(env!("CARGO_PKG_VERSION")));
+                    let name = client_name(s);
                     let mut title = if platform.is_empty() {
-                        version.map(|v| format!("Oryva {}", v.trim_end_matches("-native"))).unwrap_or_else(|| "Oryva".into())
-                    } else if let Some(v) = version {
-                        format!("{platform} · Oryva {}", v.trim_end_matches("-native"))
+                        name.clone()
                     } else {
-                        platform.to_string()
+                        format!("{platform} · {name}")
                     };
-                    if platform.is_empty() || labels[&(&s.platform, &s.client_version)] > 1 {
+                    if platform.is_empty() || labels[&(&s.platform, name)] > 1 {
                         title.push_str(" · ");
                         title.push_str(&s.id[..8]);
                     }
@@ -350,6 +351,7 @@ fn panel_controls_require_the_current_owner_and_fresh_capabilities() {
         sessions: Ok(vec![row(current, true), row(other, false)]),
     })));
     let sessions = auth.get_sessions();
+    assert!(sessions.iter().all(|row| row.title.starts_with("Linux · Oryva Native") && !row.title.contains("dev")));
     assert_ne!(sessions.row_data(0).unwrap().title, sessions.row_data(1).unwrap().title);
     assert!(!sessions.row_data(1).unwrap().seen_date.is_empty());
     auth.invoke_manage_sessions(current.into());

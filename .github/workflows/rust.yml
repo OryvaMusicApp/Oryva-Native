@@ -16,7 +16,11 @@ on:
   workflow_dispatch:
     inputs:
       desktop_previews:
-        description: Keep unsigned Windows and macOS test archives for seven days
+        description: Build desktop preview packages for seven days
+        type: boolean
+        default: false
+      android_preview:
+        description: Build an isolated ARM Android preview APK
         type: boolean
         default: false
       authenticated_smoke:
@@ -44,11 +48,30 @@ jobs:
       - name: Check platform adapters including Opus and TLS (not APK or device tests)
         working-directory: oryva-prototype
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 check --locked -p oryva-platform -j 2
+      - if: inputs.android_preview && !inputs.authenticated_smoke
+        name: Build Android preview with disposable debug certificate
+        working-directory: oryva-prototype
+        env:
+          ORYVA_PREVIEW_RELEASE: '1'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-35"
+          bash scripts/android-preview.sh
+          cd target/android-preview
+          sha256sum *.apk > SHA256SUMS
+      - if: inputs.android_preview && !inputs.authenticated_smoke
+        uses: actions/upload-artifact@v4
+        with:
+          name: Oryva-Native-dev-Android-${{ github.sha }}
+          path: |
+            oryva-prototype/target/android-preview/*.apk
+            oryva-prototype/target/android-preview/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
   rust:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -460,18 +483,37 @@ jobs:
       - if: always() && runner.os == 'Linux' && steps.home_account.outcome == 'failure'
         name: Require live account smoke when credentials are configured
         run: exit 1
-      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os != 'Linux'
+      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os == 'Linux'
+        name: Install Linux packaging tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o nfpm.tar.gz
+          curl -fsSL --retry 3 https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage -o appimagetool
+          gh api -H 'Accept: application/octet-stream' repos/AppImage/type2-runtime/releases/assets/657374641 > runtime
+          sha256sum -c <<'HASHES'
+          494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  nfpm.tar.gz
+          46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1  appimagetool
+          617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  runtime
+          HASHES
+          tar xzf nfpm.tar.gz nfpm
+          chmod +x appimagetool
+      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os == 'Windows'
+        name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - if: inputs.desktop_previews && !inputs.authenticated_smoke
         name: Package Oryva development client (no release or update feed)
         working-directory: oryva-prototype
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$RUNNER_OS" == macOS ]]; then
+          if [[ "$RUNNER_OS" != Windows ]]; then
             python3 scripts/desktop-preview.py
           else
             python scripts/desktop-preview.py
           fi
-      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os != 'Linux'
+      - if: inputs.desktop_previews && !inputs.authenticated_smoke
         uses: actions/upload-artifact@v4
         with:
           name: Oryva-Native-dev-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}

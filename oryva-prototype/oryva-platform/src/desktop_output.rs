@@ -24,7 +24,12 @@ impl NativeOutput {
     pub(super) fn open(rate: u32, channels: usize, shared: Arc<Shared>) -> Result<Self, String> {
         let started = Instant::now();
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("No default audio output device")?;
+        let device = if let Some(name) = shared.output_id.strip_prefix("cpal:") {
+            host.output_devices().map_err(|error| error.to_string())?
+                .find(|device| device.name().ok().as_deref() == Some(name)).ok_or("Audio output unavailable")?
+        } else {
+            host.default_output_device().ok_or("No default audio output device")?
+        };
         crate::catalog::playback_debug(format_args!("stage=output_device elapsed_s={:.3}", started.elapsed().as_secs_f64()));
         let config_started = Instant::now();
         let supported = device.default_output_config().map_err(|e| format!("Audio device configuration: {e}"))?;

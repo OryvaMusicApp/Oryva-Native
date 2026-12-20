@@ -497,11 +497,17 @@ impl Catalog {
                 .header(reqwest::header::ACCEPT, "application/json")
                 .timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .json(&body);
+            // A proxy can return a clean HTTP 200 with an empty or truncated
+            // JSON body. Avoid reusing that response on the single retry.
+            let request = if retried {
+                request.header(reqwest::header::CACHE_CONTROL, "no-cache")
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            } else { request };
             let response = send(request, "Music release")?;
             match read_json(response) {
                 Ok(value) => return Ok(value),
                 Err(error)
-                    if error.is_io()
+                    if (error.is_io() || error.is_eof())
                         && !retried
                         && deadline.saturating_duration_since(std::time::Instant::now())
                             > Duration::from_millis(500) =>
@@ -529,6 +535,17 @@ impl Catalog {
             request["params"] = params.into();
         }
         self.release_request("browse", request)
+    }
+
+    /// Fetch only the artist header, without expanding songs or release shelves.
+    pub fn artist_image(&self, id: &str) -> Option<String> {
+        if let Some(user) = id.strip_prefix("sc_user_") {
+            return self.soundcloud.artist_image(user.parse().ok()?);
+        }
+        if !id.starts_with("UC") || !valid_id(id) || id.len() > 64 { return None; }
+        let body = self.browse_release(id).ok()?;
+        let (page, _) = artist_page(id, &body)?;
+        Some(self.media_url(&page.artist.cover?.url))
     }
 
     pub(in crate::catalog) fn music_artist(&self, id: &str) -> Result<Details, String> {
@@ -680,7 +697,13 @@ mod tests {
             .parse()
             .unwrap();
         let server = std::thread::spawn(move || {
-            for (status, body) in [(200, "{"), (200, "{}"), (429, "{}")] {
+            let truncated = format!("{{\"data\":\"{}", "x".repeat(131_063));
+            for (status, body, len) in [
+                (200, "{", 2), (200, "{}", 2),
+                (200, "", 0), (200, "{}", 2),
+                (200, truncated.as_str(), truncated.len()), (200, "{}", 2),
+                (200, "!!", 2), (429, "{}", 2),
+            ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&socket);
                 for line in reader.by_ref().lines() {
@@ -689,13 +712,13 @@ mod tests {
                     }
                 }
                 reader.read_exact(&mut [0; 2]).unwrap();
-                write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}").unwrap();
+                write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}").unwrap();
             }
         });
-        assert_eq!(
-            catalog.release_request("browse", json!({})).unwrap(),
-            json!({})
-        );
+        for _ in 0..3 {
+            assert_eq!(catalog.release_request("browse", json!({})).unwrap(), json!({}));
+        }
+        assert_eq!(catalog.release_request("browse", json!({})).unwrap_err(), "Music release: invalid catalog response");
         assert_eq!(
             catalog.release_request("browse", json!({})).unwrap_err(),
             "Music release: HTTP 429"

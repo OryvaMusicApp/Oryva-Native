@@ -35,6 +35,13 @@ pub fn seed_profile(ui: &MainWindow, state: &State, own: bool) {
         app.invoke_nav(4);
         ui.global::<crate::Settings>().invoke_select_page(crate::SettingsPage::Profile);
     } else {
+        let link = crate::CollectionRow {
+            kind: crate::collections::USER, id: "liner:friend".into(),
+            title: "Test friend".into(), cover_slot: card.avatar_slot, ..Default::default()
+        };
+        card.bio_lines = slint::ModelRc::new(slint::VecModel::from([1, 2, 3, 1].map(|count| {
+            slint::ModelRc::new(slint::VecModel::from(vec![link.clone(); count]))
+        }).to_vec()));
         app.set_detail(crate::CollectionRow { kind: crate::collections::USER, ..Default::default() });
         app.set_public_profile(card);
         app.set_detail_ready(true);
@@ -42,7 +49,30 @@ pub fn seed_profile(ui: &MainWindow, state: &State, own: bool) {
     }
 }
 
+pub fn seed_followers(ui: &MainWindow, state: &State) {
+    let rows = (0..7).map(|i| {
+        let person = serde_json::from_value(serde_json::json!({
+            "id": format!("fixture-{i}"),
+            "username": if i == 6 { String::new() } else { format!("listener_{i}") },
+            "displayName": if i == 6 { "Скрытый профиль".to_owned() } else { format!("Listener {i}") },
+            "authBackend": "liner"
+        })).unwrap();
+        let mut row = crate::profile::follow_row(&person);
+        if (1..6).contains(&i) {
+            row.profile.cover_slot = state.track_cover_slots.row_data(i).unwrap_or_default();
+        }
+        row
+    }).collect::<Vec<_>>();
+    let dialog = ui.global::<crate::FollowList>();
+    dialog.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    dialog.set_open(true);
+}
+
 pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::path::PathBuf) -> Timer {
+    #[cfg(target_os = "linux")]
+    if std::env::var("ORYVA_UI_GLOBAL_SHORTCUT_SMOKE").as_deref() == Ok("portal") {
+        return start_portal_smoke(ui);
+    }
     let weak = ui.as_weak();
     let mut step = 0;
     let global_smoke = std::env::var_os("ORYVA_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
@@ -87,14 +117,14 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
                 scroll_backdrop();
                 assert!(settings.get_autoplay());
-                click(window, right - 64.0, top + 124.0);
+                click(window, right - 64.0, top + 182.0);
                 assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
             }
             2 => {
                 assert_eq!(app.get_scroll_offset(), 0.0, "scrolling the backdrop moved Home");
-                click(window, right - 85.0, top + 183.0);
-                assert!(app.get_double_click_queues(), "track click mode did not change");
                 click(window, right - 85.0, top + 241.0);
+                assert!(app.get_double_click_queues(), "track click mode did not change");
+                click(window, right - 85.0, top + 299.0);
                 assert!(!settings.get_resume(), "startup mode did not change");
             }
             3 => {
@@ -129,7 +159,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, left + 222.0, top + 34.0);
                 click(window, left + 102.0, top + 183.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
-                assert_eq!(settings.get_shortcut_counts().iter().collect::<Vec<_>>(), [12, 9, 2]);
+                assert_eq!(settings.get_shortcut_counts().iter().collect::<Vec<_>>(), [12, 9, 11]);
+                settings.invoke_set_logout_downloads(0);
+                settings.invoke_change_option(crate::IntegrationOption::LogoutYoutube, true);
+                settings.invoke_bind_shortcut(ShortcutScope::System, ShortcutAction::Mute, Key::F9.into(), 0);
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::System, Key::F9.into(), 0), ShortcutAction::Mute);
+                settings.invoke_reset_shortcut(ShortcutScope::System, ShortcutAction::Mute);
+                assert_eq!(settings.invoke_find_shortcut(ShortcutScope::System, Key::F9.into(), 0), ShortcutAction::None);
                 click(window, left + 585.0, top + 117.0);
                 assert_eq!(settings.get_shortcut_scope(), ShortcutScope::Overlay);
                 assert_eq!(settings.get_shortcut_rows().iter().map(|row| row.entries.row_count()).sum::<usize>(), 9);
@@ -285,6 +321,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(!prefs.pause_on_device_change);
                 assert_eq!(prefs.audio_quality, oryva_core::player_state::AudioQuality::Low);
                 assert_eq!(prefs.main_shortcuts["toggleMute"].key, "u");
+                assert_eq!(prefs.logout_downloads, oryva_core::player_state::LogoutDownloads::Ask);
+                assert!(prefs.logout_youtube);
                 assert_eq!(prefs.overlay_shortcuts["focusMainWindow"].key, "q");
                 assert!(!prefs.show_liked_collection);
                 assert!(prefs.is_eq_enabled);
@@ -369,9 +407,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_custom_color(), "#1234AB");
                 click(window, right - 94.0, top + 124.0);
                 // Select the second suggested color, then save the draft.
-                click(window, width / 2.0 - 108.0, height / 2.0 - 80.0);
+                click(window, width / 2.0 - 108.0, height / 2.0 - 55.0);
                 assert_eq!(settings.get_custom_color(), "#1234AB");
-                click(window, width / 2.0 + 145.0, height / 2.0 + 168.0);
+                click(window, width / 2.0 + 145.0, height / 2.0 + 243.0);
                 assert_eq!(settings.get_custom_color(), "#567DA4");
                 settings.invoke_search("язык".into());
             }
@@ -415,9 +453,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_change_option(crate::IntegrationOption::Timeline, false);
                 settings.invoke_set_discord_format(4);
                 settings.invoke_rename_device("  Fixture  ".into());
-                assert!(!settings.get_connect_account());
-                settings.invoke_change_option(crate::IntegrationOption::ConnectAccount, true);
-                assert!(settings.get_connect_account());
+                settings.invoke_search("Listen on Oryva".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Discord);
+                assert_eq!(settings.get_discord_buttons().row_count(), 1);
                 settings.invoke_pair("invalid".into());
                 assert!(settings.get_pairing_code().is_empty());
                 assert!(!settings.get_pairing_status().is_empty());
@@ -434,14 +472,28 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(restored.player.preferences.audio_cache_limit_gb, 0);
                 let prefs = &restored.player.preferences;
                 assert!(!prefs.discord.timeline && prefs.discord.artwork);
-                assert!(prefs.connect_account);
                 assert_eq!(prefs.discord.format, 4);
                 assert_eq!(prefs.device_name, "Fixture");
                 assert_eq!(prefs.download_limit_gb, 20);
                 assert!(prefs.yandex_also_like && !prefs.youtube_library);
                 settings.invoke_search("сменить почту".into());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Account);
-                println!("SETTINGS_SMOKE_OK account=true playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true cache_limit=true");
+                settings.invoke_search("скрыто из рекомендаций".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
+                let track = state.borrow().track(0).expect("fixture track").clone();
+                state.borrow_mut().desktop.toggle_recommendation(&track, false);
+                state.borrow_mut().desktop.toggle_recommendation(&track, true);
+                settings.invoke_manage_hidden("".into(), false);
+                let hidden = settings.get_hidden_tracks().row_data(0).unwrap();
+                assert_eq!(hidden.title.as_str(), track.title);
+                assert_eq!(hidden.primary_name.as_str(), crate::vibe_session::primary(&track));
+                settings.invoke_manage_hidden(hidden.key, false);
+                assert_eq!(settings.get_hidden_tracks().row_count(), 0);
+                assert_eq!(settings.get_hidden_artists().row_count(), 1);
+                settings.invoke_manage_hidden(settings.get_hidden_artists().row_data(0).unwrap().key, true);
+                assert!(state.borrow().desktop.player.preferences.can_recommend(&track));
+                settings.invoke_search("".into());
+                println!("SETTINGS_SMOKE_OK account=true exclusions=true playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true cache_limit=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
                     settings.invoke_set_toggle(crate::SettingsToggle::GlobalShortcuts, true);
@@ -450,7 +502,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 }
             }
             23 if global_smoke => {
-                assert_eq!(settings.get_global_status(), "Shortcuts are registered with your operating system.");
+                if matches!(settings.get_global_status().as_str(), "Checking…" | "Allow shortcuts in the system dialog.") { return; }
+                assert_eq!(settings.get_global_status(), "Ready");
                 println!("GLOBAL_SHORTCUT_READY");
                 global_wait = Some(Instant::now());
             }
@@ -463,6 +516,55 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             _ => {}
         }
         step += 1;
+    });
+    timer
+}
+
+/// Interactive acceptance only. Never synthesizes keyboard events or grants consent.
+#[cfg(target_os = "linux")]
+fn start_portal_smoke(ui: &MainWindow) -> Timer {
+    use crate::{Settings, SettingsToggle, ShortcutAction, ShortcutScope};
+    use slint::{Model, winit_030::WinitWindowAccessor};
+    let settings = ui.global::<Settings>();
+    settings.invoke_bind_shortcut(ShortcutScope::System, ShortcutAction::VolumeUp, "u".into(), 7);
+    settings.invoke_set_volume_step(2);
+    settings.invoke_set_toggle(SettingsToggle::VolumeRepeats, true);
+    settings.invoke_set_toggle(SettingsToggle::GlobalShortcuts, true);
+    ui.global::<App>().invoke_set_volume(0.04);
+    let weak = ui.as_weak();
+    let timer = Timer::default();
+    let mut last = String::new();
+    let mut minimized = false;
+    let mut level = 20;
+    let mut changed = Instant::now();
+    let mut changes = 0;
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let settings = ui.global::<Settings>();
+        let status = settings.get_global_status().to_string();
+        if status != last {
+            println!("PORTAL {status} {:?}", settings.get_portal_keys().iter().collect::<Vec<_>>());
+            last = status;
+        }
+        let focused = ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(true);
+        let current = (ui.global::<App>().get_volume().sqrt() * 100.).round() as i32;
+        if current != level {
+            println!("PORTAL volume={current} focused={focused} minimize_requested={minimized}");
+            if !focused && current == level + 2 { changes += 1; }
+            level = current;
+            changed = Instant::now();
+        }
+        if changes >= 3 && changed.elapsed() > Duration::from_secs(1) && level < 100 {
+            if minimized {
+                println!("PORTAL_SMOKE_OK");
+                let _ = slint::quit_event_loop();
+            } else {
+                ui.window().set_minimized(true);
+                minimized = true;
+                println!("PORTAL minimize requested; hold shortcut again");
+                changes = 0;
+            }
+        }
     });
     timer
 }
@@ -500,6 +602,12 @@ pub fn start_likes(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     timer
 }
 
+// The first row starts below the artwork, its margins and the column labels.
+// Aim inside both the list row and the first grid cover, relative to the page.
+fn first_liked_track(ui: &MainWindow) -> (f32, f32) {
+    (ui.get_content_left() + 75.0, ui.get_content_top() + 262.0)
+}
+
 /// Unlike the callback-only layout smoke, this requires submitted PCM from the
 /// actual StreamingPlayer. The CI device is an isolated ALSA null PCM.
 pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
@@ -517,7 +625,7 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
         let app = ui.global::<App>();
         let window = ui.window();
         let width = window.size().width as f32 / window.scale_factor();
-        let main_left = width - ui.get_content_width() - 6.0;
+        let main_left = ui.get_content_left();
         let center = main_left + ui.get_content_width() / 2.0;
         let player_y = ui.get_player_top() + 32.0;
         let (playing, position, submitted, failed) = {
@@ -535,7 +643,8 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
             0 => {
                 assert_eq!(app.get_page(), 1);
                 oryva_platform::catalog::playback_debug(format_args!("stage=fixture_play"));
-                click(window, main_left + 75.0, 250.0);
+                let (x, y) = first_liked_track(&ui);
+                click(window, x, y);
             }
             1 if app.get_now_index() == 0 && app.get_playing() && playing && submitted >= 400 => {
                 click(window, center, player_y);
@@ -708,7 +817,7 @@ fn exercise(ui: &MainWindow, step: i32) -> Result<(), &'static str> {
     let shell = ui.global::<Shell>();
     let window = ui.window();
     let width = window.size().width as f32 / window.scale_factor();
-    let main_left = width - ui.get_content_width() - 6.0;
+    let main_left = ui.get_content_left();
     let center = main_left + ui.get_content_width() / 2.0;
     let player_y = ui.get_player_top() + 32.0;
     match step {
@@ -737,11 +846,13 @@ fn exercise(ui: &MainWindow, step: i32) -> Result<(), &'static str> {
         }
         5 => {
             require(app.get_page() == 3, "Library did not open")?;
-            click(window, main_left + 66.0, 152.0);
+            let x = main_left + 66.0;
+            click(window, x, smoke_target_y(ui, x, 120..400, "likes", -1));
         }
         6 => {
             require(app.get_page() == 1, "Liked Songs did not open")?;
-            click(window, main_left + 75.0, 250.0);
+            let (x, y) = first_liked_track(ui);
+            click(window, x, y);
         }
         7 => {
             require(app.get_now_index() == 0, "first track was not selected")?;
@@ -772,7 +883,7 @@ fn exercise(ui: &MainWindow, step: i32) -> Result<(), &'static str> {
             require((cover[2] - 218.4).abs() < 1.0, "fullscreen cover does not follow viewport height")?;
             click(window, 818.0, 369.0);
             require((app.get_progress() - 0.656).abs() < 0.02, "fullscreen timeline did not seek")?;
-            click(window, 750.0, 489.0);
+            click(window, 733.0, 489.0);
             require((app.get_volume() - 0.25).abs() < 0.02, "fullscreen volume did not update Core")?;
             click(window, 847.0, 429.0);
             require(app.get_repeat() == 2, "fullscreen repeat did not change")?;
@@ -787,10 +898,11 @@ fn exercise(ui: &MainWindow, step: i32) -> Result<(), &'static str> {
         }
         12 => {
             require(ui.get_queue_model().row_data(1).is_some_and(|row| row.current), "queue omitted the active row")?;
-            drag(window, 1114.0, 211.0, 279.0);
+            let second_row = ui.get_content_top() + 205.0;
+            drag(window, 1114.0, second_row, second_row + 68.0);
             require(ui.get_queue_model().row_data(2).is_some_and(|row| row.index == 1 && row.current),
                 "queue reorder did not keep the active occurrence")?;
-            click(window, 820.0, 211.0);
+            click(window, 820.0, second_row);
             require(app.get_now_index() == 2 && app.get_queue_position() == 1, "queue row did not select its track")?;
             app.invoke_remove_queue_row(1);
             require(app.get_now_index() == 1 && ui.get_queue_model().row_data(1).is_some_and(|row| row.current),
@@ -923,7 +1035,7 @@ fn require(condition: bool, message: &'static str) -> Result<(), &'static str> {
 pub(super) fn player_pointer(ui: &MainWindow, scenario: &str) {
     let window = ui.window();
     let width = window.size().to_logical(window.scale_factor()).width;
-    let right = width - if ui.global::<Shell>().get_edge_to_edge() { 0.0 } else { 6.0 };
+    let right = ui.get_content_left() + ui.get_content_width();
     let y = ui.get_player_top() + 32.0;
     match scenario {
         "mini-cover" | "mini-volume" => {
@@ -1462,9 +1574,10 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 app.set_page(8);
             }
             16 => {
-                click(ui.window(), 310.0, 138.0);
+                let top = ui.get_content_top();
+                click(ui.window(), ui.get_content_left() + 240.0, top + 132.0);
                 assert_eq!(playlist_position.get(), 0, "Play must be in the hero toolbar");
-                click(ui.window(), 250.0, 290.0);
+                click(ui.window(), ui.get_content_left() + 180.0, top + 292.0);
             }
             17 => {
                 assert_eq!(playlist_position.get(), 1, "toolbar must not cover the playlist rows");
@@ -1644,8 +1757,8 @@ pub fn start_home(ui: &MainWindow) -> Timer {
                 });
             }
             31 => {
-                let x = ui.window().size().width as f32 / ui.window().scale_factor() - ui.get_content_width() - 6.0 + 75.0;
-                double_click(ui.window(), x, 250.0);
+                let (x, y) = first_liked_track(&ui);
+                double_click(ui.window(), x, y);
             }
             32 => {
                 assert_eq!(queued_search_track.get(), 2, "liked grid must enqueue once");
@@ -1863,6 +1976,11 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
     app.on_enqueue_track({ let action = queue.clone(); move |index, _| action.set(index) });
     let weak = ui.as_weak();
     let mut step = 0;
+    // At the fixed viewport and scroll offset below, the first cover starts at
+    // y=211. Keep menu clicks relative to the same card that opened the menu.
+    let release_y = 211.0 + 80.0;
+    let chart_y = release_y + 304.0;
+    let artist_y = chart_y - 80.0 + 214.0;
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(650), move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -1875,11 +1993,11 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
             }
             1 => {
                 assert!((-app.get_scroll_offset() - 1400.0).abs() < 5.0);
-                click(ui.window(), 170.0, 205.0);
+                click(ui.window(), 170.0, release_y);
             }
             2 => {
                 assert_eq!(release.get(), 0, "release card must open selected release");
-                click(ui.window(), 140.0, 685.0);
+                click(ui.window(), 140.0, artist_y);
             }
             3 => {
                 assert_eq!(artist.get(), chart_index, "artist must open the selected track's artist");
@@ -1887,32 +2005,31 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
                 app.invoke_set_double_click_queues(true);
             }
             4 => {
-                click(ui.window(), 170.0, 515.0);
-                click(ui.window(), 170.0, 515.0);
+                double_click(ui.window(), 170.0, chart_y);
             }
             5 => {
                 assert_eq!(queue.get(), chart_index, "double-click queues selected chart track");
                 assert_eq!(play.get(), -1, "queued track must not replace playback");
                 app.invoke_set_double_click_queues(false);
             }
-            6 => { click(ui.window(), 170.0, 515.0); }
+            6 => { click(ui.window(), 170.0, chart_y); }
             7 => {
                 assert_eq!(play.get(), chart_index, "single click plays selected chart track");
                 play.set(-1);
                 queue.set(-1);
-                right_click(ui.window(), 140.0, 685.0);
+                right_click(ui.window(), 140.0, artist_y);
             }
             8 => {
                 assert_eq!(menu.get(), chart_index, "right click must open the selected chart track menu");
                 assert_eq!(play.get(), -1, "right click must not start playback");
                 assert_eq!(queue.get(), -1, "right click must not enqueue a track");
                 // Third 30 px row, including surface padding and row spacing.
-                click(ui.window(), 185.0, 768.0);
+                click(ui.window(), 185.0, artist_y + 83.0);
             }
             9 => {
                 assert_eq!(queue.get(), chart_index, "menu item must enqueue the chart track that opened the menu");
                 assert_eq!(play.get(), -1, "selecting a menu item must not click the track underneath");
-                right_click(ui.window(), 170.0, 205.0);
+                right_click(ui.window(), 170.0, release_y);
             }
             10 => {
                 // New network results can reorder the shelf while its menu is open.
@@ -1925,7 +2042,7 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
                 app.set_release_model(slint::ModelRc::new(slint::VecModel::from(cards)));
                 app.set_release_targets(slint::ModelRc::new(slint::VecModel::from(targets)));
             }
-            11 => click(ui.window(), 210.0, 228.0),
+            11 => click(ui.window(), 210.0, release_y + 23.0),
             12 => {
                 assert!(album_opened.get(), "the original release menu must survive a shelf refresh");
                 println!("HOME_LOWER_SMOKE_OK release=true artist=true queue=true play=true chart_context_menu=true");
@@ -2249,7 +2366,7 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
                     assert!(current.current && current.online);
                     assert!(!current.time.is_empty() && !current.seen_date.is_empty() && !current.seen_time.is_empty());
                     assert!(current.platform.eq_ignore_ascii_case(std::env::consts::OS));
-                    assert!(current.title.contains(env!("CARGO_PKG_VERSION")));
+                    assert!(current.title.contains("Oryva Native"));
                     assert_eq!(sessions.iter().filter(|row| row.current).count(), 1);
                 } else {
                     assert_eq!(sessions.row_count(), 0);
@@ -2346,10 +2463,273 @@ mod menu_tests {
     }
 
     #[test]
-    fn account_dialogs_open_and_escape_keeps_settings_open() {
-        use crate::{AccountDialog, Settings, SettingsPage};
+    fn overlay_pointer_targets_restore_transport_drag_and_seek() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let overlay = crate::OverlayWindow::new().unwrap();
+        overlay.window().set_size(PhysicalSize::new(380, 64));
+        overlay.set_track_title("Fixture".into());
+        overlay.set_artist("Artist".into());
+        overlay.set_can_like(true);
+        overlay.set_can_seek(true);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let record = |name: &'static str| {
+            let calls = calls.clone();
+            move || calls.borrow_mut().push(name)
+        };
+        overlay.on_restore_main(record("restore"));
+        overlay.on_drag_overlay(record("drag"));
+        overlay.on_like(record("like"));
+        overlay.on_previous(record("prev"));
+        overlay.on_play_pause(record("play"));
+        overlay.on_next(record("next"));
+        overlay.on_close_overlay(record("close"));
+        overlay.on_seek({ let calls = calls.clone(); move |_| calls.borrow_mut().push("seek") });
+        overlay.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        for x in [32., 100., 237., 265., 294., 323., 352.] { click(overlay.window(), x, 32.); }
+        click(overlay.window(), 100., 57.);
+        drag(overlay.window(), 100., 32., 45.);
+        assert_eq!(&*calls.borrow(), &["restore", "restore", "like", "prev", "play", "next", "close", "seek", "drag"]);
+        overlay.hide().unwrap();
+    }
+
+    #[test]
+    fn login_title_bar_preserves_the_background_and_window_actions() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_enabled(true);
+        ui.global::<Auth>().set_locked(true);
+        let shell = ui.global::<Shell>();
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        shell.on_window_action({
+            let actions = actions.clone();
+            move |action| actions.borrow_mut().push(action)
+        });
+        let double_clicked = Rc::new(Cell::new(false));
+        ui.on_drag_window({
+            let double_clicked = double_clicked.clone();
+            move |double| double_clicked.set(double)
+        });
+
+        // Use the same login artwork without desktop chrome as a reference.
+        ui.set_mobile(true);
+        ui.show().unwrap();
+        let artwork = ui.window().take_snapshot().unwrap();
+        ui.set_mobile(false);
+        for (maximized, theme) in [(false, 0), (true, 8)] {
+            shell.set_maximized(maximized);
+            shell.set_edge_to_edge(maximized);
+            ui.global::<crate::Theme>().set_preset(theme);
+            slint::platform::update_timers_and_animations();
+            let frame = ui.window().take_snapshot().unwrap();
+            let width = frame.width() as usize;
+            let bounds: Vec<_> = ui.get_window_controls_bounds().iter().collect();
+            let [x, y, w, h] = bounds[..] else { panic!("missing window controls") };
+            for row in 0..60 {
+                let area = row * width + 32..row * width + x as usize;
+                assert!(frame.as_slice()[area.clone()] == artwork.as_slice()[area],
+                    "login background covered at row {row}, maximized={maximized}");
+            }
+            assert_eq!(frame.as_slice()[0].a == 255, maximized);
+            double_click(ui.window(), 510., y + h / 2.);
+            assert!(double_clicked.take());
+            for center in [x + 15., x + w / 2., x + w - 15.] {
+                let has_white_icon = (y as usize..(y + h) as usize).any(|row| {
+                    let i = row * width + center as usize;
+                    frame.as_slice()[i - 8..i + 8].iter().any(|p| p.r > 150 && p.g > 150 && p.b > 150)
+                });
+                assert!(has_white_icon, "window control at x={center}, theme={theme}");
+                click(ui.window(), center, y + h / 2.);
+            }
+            assert_eq!(actions.take(), [0, 1, 2]);
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn desktop_title_bar_navigates_except_in_fullscreen_player() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        let direction = Rc::new(Cell::new(None));
+        let pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+            &[24u8, 205, 92, 24, 205, 92, 24, 205, 92, 24, 205, 92], 2, 2);
+        app.set_vibe_soft_image(slint::Image::from_rgb8(pixels));
+        app.on_navigate_history({
+            let direction = direction.clone();
+            move |forward| direction.set(Some(forward))
+        });
+        app.set_can_back(true);
+        app.set_can_forward(true);
+        let maximize = Rc::new(Cell::new(false));
+        ui.on_drag_window({
+            let maximize = maximize.clone();
+            move |double| maximize.set(double)
+        });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let frame = ui.window().take_snapshot().unwrap();
+        for y in [26, 60] {
+            let pixel = frame.as_slice()[y * frame.width() as usize + 510];
+            assert!(pixel.g > 180 && pixel.r < 50, "missing wave at y={y}: {pixel:?}");
+        }
+        click(ui.window(), 91., 26.);
+        assert_eq!(direction.take(), Some(false));
+        click(ui.window(), 125., 26.);
+        assert_eq!(direction.take(), Some(true));
+        double_click(ui.window(), 510., 26.);
+        assert!(maximize.get());
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            ui.global::<crate::Theme>().set_preset(8);
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(34., 39.),
+            });
+            for name in ["sidebar", "settings"] {
+                if name == "settings" {
+                    ui.global::<crate::Shell>().set_settings_open(true);
+                    ui.global::<crate::Settings>().set_page(crate::SettingsPage::Youtube);
+                    ui.global::<crate::Settings>().set_local_youtube_available(true);
+                    crate::settings::publish(&ui, &Default::default());
+                }
+                for ms in [0, 250, 320] {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    slint::platform::update_timers_and_animations();
+                    ui.window().take_snapshot().unwrap();
+                }
+                let frame = ui.window().take_snapshot().unwrap();
+                image::RgbaImage::from_raw(frame.width(), frame.height(),
+                    frame.as_slice().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
+                    .unwrap().save(std::path::PathBuf::from(&dir).join(format!("title-{name}.png"))).unwrap();
+            }
+            ui.global::<crate::Shell>().set_settings_open(false);
+        }
+        app.set_fullscreen_player(true);
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 91., 26.);
+        assert_eq!(direction.take(), None);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn youtube_account_switch_tracks_logout_preference() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let settings = ui.global::<crate::Settings>();
+        let mut prefs = oryva_core::player_state::Preferences::default();
+        for checked in [false, true, false] {
+            prefs.logout_youtube = checked;
+            crate::settings::publish(&ui, &prefs);
+            let rows = settings.get_youtube_account_rows();
+            assert_eq!(rows.row_count(), 1);
+            let row = rows.row_data(0).unwrap();
+            assert_eq!(row.option, crate::IntegrationOption::LogoutYoutube);
+            assert_eq!(row.checked, checked);
+            assert_eq!(settings.get_logout_youtube(), checked);
+        }
+    }
+
+    #[test]
+    fn youtube_likes_and_russian_activation_notice() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let shell = ui.global::<crate::Shell>();
+        assert!(shell.get_youtube_liked_cover().size().width > 0);
+        for id in ["LM", "VLLM"] {
+            assert!(shell.invoke_youtube_liked(crate::collections::PLAYLIST, id.into()));
+            assert!(!shell.invoke_youtube_liked(crate::collections::OWNED, id.into()));
+        }
+        assert!(!shell.invoke_youtube_liked(crate::collections::PLAYLIST, "PL_test".into()));
+        let ru = include_str!("../assets/interface.tsv").lines().next().unwrap()
+            .split('\t').position(|code| code == "ru").unwrap();
+        ui.global::<crate::Language>().set_selected(ru as i32);
+        ui.global::<crate::Language>().on_translate(|i, source, _|
+            crate::locale::lookup(i as usize, &source).into());
+        ui.global::<Auth>().set_locked(false);
+        let settings = ui.global::<crate::Settings>();
+        settings.set_youtube_busy(true);
+        settings.set_youtube_notice(true);
+        settings.set_activation_code("ABC-DEF-GHI".into());
+        let opened = Rc::new(std::cell::Cell::new(false));
+        settings.on_open_provider_setup({
+            let opened = opened.clone();
+            move || opened.set(true)
+        });
+        ui.window().set_size(PhysicalSize::new(1000, 720));
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let frame = ui.window().take_snapshot().unwrap();
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::RgbaImage::from_raw(frame.width(), frame.height(),
+                frame.as_slice().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
+                .unwrap().save(std::path::PathBuf::from(dir).join("youtube-ru.png")).unwrap();
+        }
+        // The Russian activation link wraps below the code, aligned to the left.
+        let y = (180..430).find(|&y| {
+            let line = &frame.as_slice()[y * 1000..][..1000];
+            line[280..475].iter().all(|p| p.r > 200 && p.g > 200 && p.b > 200)
+        }).expect("full-width activation button below code");
+        click(ui.window(), 350., y as f32 + 15.);
+        assert!(opened.get());
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn image_editor_drags_zooms_and_cancels_without_upload() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_locked(false);
+        let frame = std::rc::Rc::new(std::cell::Cell::new(None));
+        auth.on_save_crop({
+            let frame = frame.clone();
+            move |x, y, w, h| frame.set(Some([x, y, w, h]))
+        });
+        ui.show().unwrap();
+        for (banner, cover) in [(false, false), (true, false), (false, true)] {
+            auth.set_crop_banner(banner);
+            auth.set_crop_cover(cover);
+            let fixture = image::RgbImage::from_fn(600, 400, |x, y| {
+                image::Rgb([(x * 255 / 600) as u8, (y * 255 / 400) as u8, 145])
+            });
+            auth.set_crop(crate::profile_media::display(&image::DynamicImage::ImageRgb8(fixture)));
+            slint::platform::update_timers_and_animations();
+            ui.window().take_snapshot().unwrap();
+            let point = LogicalPosition::new(560., 360.);
+            let shifted = LogicalPosition::new(590., 390.);
+            let button = PointerEventButton::Left;
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position: point });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position: point, button });
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position: shifted });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position: shifted, button });
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: "+".into() });
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+            let [x,y,w,h] = frame.take().expect("save routed to crop callback");
+            assert!((w/h - if banner { 3. } else { 1. }).abs() < 0.001);
+            assert!(if banner { w < 600. && y + h/2. < 200. } else { w < 400. && x + w/2. < 300. });
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+            slint::platform::update_timers_and_animations();
+            ui.window().take_snapshot().unwrap();
+            assert_eq!(auth.get_crop().size().width, 0);
+            assert!(frame.take().is_none());
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn account_dialogs_open_and_escape_keeps_settings_open() {
+        use crate::{AccountDialog, Settings, SettingsPage};
+        let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
         ui.window().set_size(PhysicalSize::new(1200, 780));
         let auth = ui.global::<Auth>();
@@ -2380,17 +2760,11 @@ mod menu_tests {
         let shell = ui.global::<Shell>();
         shell.set_settings_open(true);
         ui.show().unwrap();
-        ui.window().take_snapshot().unwrap();
-        std::thread::sleep(Duration::from_millis(32));
-        slint::platform::update_timers_and_animations();
-        ui.window().take_snapshot().unwrap();
-        std::thread::sleep(Duration::from_millis(350));
-        slint::platform::update_timers_and_animations();
-        ui.window().take_snapshot().unwrap();
+        clock.settled_frame(&ui);
         assert_eq!(&*requested.borrow(), &[""]);
         assert_eq!(settings.get_page(), SettingsPage::Account);
         for (x, y, dialog) in [(950., 275., AccountDialog::Email), (950., 327., AccountDialog::Password),
-            (710., 563., AccountDialog::Delete)] {
+            (710., 603., AccountDialog::Delete)] {
             click(ui.window(), x, y);
             slint::platform::update_timers_and_animations();
             assert_eq!(settings.get_account_dialog(), dialog);
@@ -2424,7 +2798,7 @@ mod menu_tests {
         auth.set_can_change_email(false);
         auth.set_pending_email("".into());
         settings.on_open_about_link(|_| panic!("account actions must stay in the app"));
-        for (x, y, dialog) in [(710., 563., AccountDialog::Delete), (950., 275., AccountDialog::Email)] {
+        for (x, y, dialog) in [(710., 603., AccountDialog::Delete), (950., 275., AccountDialog::Email)] {
             requested.borrow_mut().clear();
             click(ui.window(), x, y);
             slint::platform::update_timers_and_animations();
@@ -2443,17 +2817,29 @@ mod menu_tests {
         click(ui.window(), 950., 450.);
         click(ui.window(), 950., 450.);
         assert_eq!(&*requested.borrow(), &[""]);
-        click(ui.window(), 950., 508.);
+        click(ui.window(), 990., 545.);
         assert_eq!(&*requested.borrow(), &[""]);
-        click(ui.window(), 950., 508.);
+        click(ui.window(), 990., 545.);
         assert_eq!(&*requested.borrow(), &["", "phone"]);
-        click(ui.window(), 820., 387.);
+        // The header action also requires a second click.
+        click(ui.window(), 960., 490.);
         assert_eq!(&*requested.borrow(), &["", "phone"]);
-        click(ui.window(), 820., 387.);
+        click(ui.window(), 960., 490.);
         assert_eq!(&*requested.borrow(), &["", "phone", "revoke-others"]);
-        click(ui.window(), 970., 387.);
+        let advance = |seconds| {
+            clock.0.set(clock.0.get() + Duration::from_secs(seconds));
+            slint::platform::update_timers_and_animations();
+            ui.window().take_snapshot().unwrap();
+        };
+        advance(29);
+        assert_eq!(requested.borrow().len(), 3);
+        advance(1);
         assert_eq!(&*requested.borrow(), &["", "phone", "revoke-others", ""]);
         assert_eq!(settings.get_page(), SettingsPage::Account);
+        shell.set_settings_open(false);
+        advance(0);
+        advance(30);
+        assert_eq!(requested.borrow().len(), 4);
         ui.hide().unwrap();
     }
 
@@ -2542,7 +2928,7 @@ mod menu_tests {
             app.invoke_bio_ready();
             std::thread::yield_now();
         }
-        assert_eq!(app.get_public_profile().bio_lines.row_data(0).unwrap().title, "fixture");
+        assert_eq!(app.get_public_profile().bio_lines.row_data(0).unwrap().row_data(0).unwrap().title, "fixture");
     }
 
     #[test]
@@ -2721,6 +3107,7 @@ mod menu_tests {
         app.set_now_index(0);
         app.set_queue_position(0);
         ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..100).map(|index| crate::QueueRow {
+            origin: crate::TrackOrigin::SoundCloud,
             index, title: format!("Track {index}").into(), artists: "Fixture".into(), current: index == 0,
         }).collect::<Vec<_>>())));
         let played = Rc::new(Cell::new(-1));
@@ -2873,6 +3260,149 @@ mod menu_tests {
     }
 
     #[test]
+    fn picker_search_preserves_playlist_position_and_accepts_localized_titles() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        crate::account::install_picker_search(&ui);
+        ui.global::<crate::Language>().set_selected(2);
+        ui.global::<crate::Language>().on_translate(|i, source, _| crate::locale::lookup(i as usize, &source).into());
+        let app = ui.global::<App>();
+        app.set_playlist_picker_track(7);
+        ui.set_playlists(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::CollectionRow { title: "Test".into(), ..Default::default() },
+            crate::CollectionRow { title: "Likes Songs | Spotify".into(), position: 1,
+                provider: "spotify".into(), count: 15, has_count: true, ..Default::default() },
+        ])));
+        let added = Rc::new(Cell::new(None));
+        ui.on_add_track_to_playlist({ let added = added.clone(); move |track, list| added.set(Some((track, list))) });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 500., 247.);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: "избранное".into() });
+        slint::platform::update_timers_and_animations();
+        click(ui.window(), 600., 306.);
+        assert_eq!(added.get(), Some((7, 1)));
+        assert_eq!(app.get_playlist_picker_track(), -1);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn cached_and_youtube_grids_align_with_owned_playlists() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(8);
+        app.set_view_mode(0);
+        let tracks = slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            title: "Daybreak".into(), ..Default::default()
+        }; 12]));
+        let positions = slint::ModelRc::new(slint::VecModel::from((0..12).collect::<Vec<i32>>()));
+        ui.set_playlist_tracks(tracks.clone());
+        ui.set_playlist_matches(positions.clone());
+        app.set_detail_tracks(tracks);
+        app.set_detail_matches(positions);
+        ui.show().unwrap();
+        let owned = clock.settled_frame(&ui);
+        // Comparing two frames covered by the same transition would pass even with no tiles.
+        let grid = |y: usize| y * 1200 + 100..y * 1200 + 1100;
+        assert!((250..630).any(|y| owned.as_slice()[grid(y)].iter()
+            .any(|p| p.r > 180 && p.g > 180 && p.b > 180)), "missing reference playlist tiles");
+        app.set_page(9);
+        for (kind, id) in [(1, "LM"), (8, "cached")] {
+            app.set_detail(crate::CollectionRow { kind, id: id.into(), ..Default::default() });
+            let frame = clock.settled_frame(&ui);
+            for y in 250..630 {
+                assert!(frame.as_slice()[grid(y)] == owned.as_slice()[grid(y)], "{id} grid differs at y={y}");
+            }
+            if id == "cached" {
+                let orange = frame.as_slice()[60 * 1200..225 * 1200].iter()
+                    .filter(|p| p.r > 120 && p.g > 48 && p.b < 60 && p.r > p.g.saturating_add(40)).count();
+                assert!(orange > 1000, "missing orange cache artwork");
+            }
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn playlist_grid_drag_keeps_tiles_and_moves_the_selected_occurrence() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter.clone()))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(8);
+        app.set_view_mode(0);
+        ui.set_playlist_editable(true);
+        ui.set_playlist_identity("fixture".into());
+        ui.set_playlist_first_playable(0);
+        ui.set_playlist_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow::default(); 12])));
+        ui.set_playlist_matches(slint::ModelRc::new(slint::VecModel::from((0..12).collect::<Vec<i32>>())));
+        let moved = Rc::new(Cell::new((-1, -1)));
+        ui.on_move_playlist_item({ let moved = moved.clone(); move |a,b| moved.set((a,b)) });
+        ui.show().unwrap();
+        let draw = || {
+            slint::platform::update_timers_and_animations();
+            ui.window().request_redraw();
+            adapter.draw_if_needed(|renderer| {
+                renderer.render(&mut vec![slint::Rgb8Pixel::default(); 1200 * 780], 1200);
+            });
+        };
+        draw();
+        click(ui.window(), 766., 178.);
+        draw();
+        click(ui.window(), 680., 505.);
+        std::thread::sleep(Duration::from_millis(140));
+        draw();
+        drag(ui.window(), 150., 310., 548.);
+        assert_eq!(moved.get(), (0, 6));
+        assert_eq!(app.get_view_mode(), 0);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn playlist_header_edits_only_the_chosen_field() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(8);
+        app.on_has_query(|s| !s.trim().is_empty());
+        ui.set_playlist_editable(true);
+        ui.set_playlist_identity("fixture".into());
+        ui.set_playlist_title("Original".into());
+        ui.set_playlist_description("Bio".into());
+        ui.set_playlist_public(true);
+        let edits = Rc::new(RefCell::new(Vec::new()));
+        ui.on_edit_playlist({
+            let edits = edits.clone();
+            move |title, bio, public| edits.borrow_mut().push((title.to_string(), bio.to_string(), public))
+        });
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let key = |text: slint::SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        click(ui.window(), 325., 84.);
+        key("Discard".into());
+        key(slint::platform::Key::Escape.into());
+        assert!(edits.borrow().is_empty());
+        click(ui.window(), 325., 111.);
+        key("Updated".into());
+        key(Key::Return.into());
+        assert_eq!(*edits.borrow(), vec![("Original".into(), "Updated".into(), true)]);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn sidebar_drag_reorders_without_opening_and_create_button_targets_playlists() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -2896,6 +3426,10 @@ mod menu_tests {
         slint::platform::update_timers_and_animations();
         drag(ui.window(), 34., 307., 399.);
         assert_eq!(moved.get(), (0, 2));
+        assert_eq!(opened.get(), -1);
+        moved.set((-1, -1));
+        drag(ui.window(), 34., 399., 307.);
+        assert_eq!(moved.get(), (2, 0));
         assert_eq!(opened.get(), -1);
         click(ui.window(), 34., 307.);
         assert_eq!(opened.get(), 0);
@@ -2980,6 +3514,10 @@ mod menu_tests {
         assert!(app.get_library_context_open() && !removed.get(), "delete requires confirmation");
         click(ui.window(), 600.0, y);
         assert!(!app.get_library_context_open() && !removed.get());
+        right_click(ui.window(), 145.0, y);
+        click(ui.window(), 205.0, y + 94.0);
+        click(ui.window(), 690., 425.);
+        assert!(!app.get_library_context_open() && removed.get(), "only the confirmation deletes");
         ui.hide().unwrap();
     }
 
@@ -3012,6 +3550,7 @@ mod menu_tests {
         app.set_volume(0.49);
         app.set_queue_position(0);
         ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..3).map(|index| crate::QueueRow {
+            origin: crate::TrackOrigin::Audius,
             index, title: format!("Fixture track {index}").into(), artists: "Fixture artist".into(), current: index == 0,
         }).collect::<Vec<_>>())));
         let artist = Rc::new(RefCell::new(String::new()));
@@ -3046,7 +3585,7 @@ mod menu_tests {
         std::thread::sleep(Duration::from_millis(230));
         slint::platform::update_timers_and_animations();
         let player_y = ui.get_player_top() + 32.0;
-        assert!((player_y - 736.).abs() <= 8., "mini player must settle within the window");
+        assert_eq!(player_y + 32., 780. - ui.get_inset(), "align player and sidebar bottoms");
         app.set_now_index(1);
         slint::platform::update_timers_and_animations();
         assert_eq!(ui.get_player_top() + 32., player_y, "next track replayed the entrance");
@@ -3063,6 +3602,27 @@ mod menu_tests {
         assert_eq!(&*artist.borrow(), "first", "mini artist link");
         click(ui.window(), main_left + 120.0, player_y + 12.0);
         assert_eq!(&*artist.borrow(), "second", "second artist link");
+        // A portrait arrives after the player was painted, without a track change.
+        {
+            use slint::Model;
+            app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0, 0])));
+            app.on_cover_for(|slot, size, radius, _, _, _| {
+                if (slot, size, radius) != (1, 18., 9.) { return Default::default(); }
+                slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+                    &[24u8, 205, 92].repeat(18 * 18), 18, 18))
+            });
+            let rows = app.get_now_credits();
+            let mut first = rows.row_data(0).unwrap();
+            first.cover_slot = 1;
+            rows.set_row_data(0, first.clone());
+            slint::platform::update_timers_and_animations();
+            let frame = ui.window().take_snapshot().unwrap();
+            let pixel = frame.as_slice()[(player_y + 11.) as usize * 1200 + (main_left + 81.) as usize];
+            assert!(pixel.g > 180 && pixel.r < 50, "artist portrait beside credits: {pixel:?}");
+            first.cover_slot = 0;
+            rows.set_row_data(0, first);
+            slint::platform::update_timers_and_animations();
+        }
         assert_eq!(seek.get(), -1.0, "mini controls must not scrub the track");
         click(ui.window(), center - 132.0, player_y);
         assert!((seek.get() - (0.5 - 132.0 / ui.get_content_width())).abs() < 0.001);
@@ -3118,7 +3678,8 @@ mod menu_tests {
         assert!(!app.get_volume_open(), "volume must close without another click");
         click(ui.window(), 1085.0, player_y);
         assert!(app.get_devices_open() && !app.get_volume_open());
-        click(ui.window(), 1050.0, ui.get_player_top() - 62.0);
+        let last_device_y = ui.get_player_top() - 32.0;
+        click(ui.window(), 1050.0, last_device_y);
         assert!(shell.get_settings_open() && !app.get_devices_open(), "unpaired Connect opens settings");
         click(ui.window(), 40.0, 40.0);
         assert!(!shell.get_settings_open(), "dismiss settings and restore player shortcuts");
@@ -3131,13 +3692,13 @@ mod menu_tests {
         let transfer = Rc::new(Cell::new(-1));
         settings.on_transfer({ let transfer = transfer.clone(); move |index| transfer.set(index) });
         click(ui.window(), 1085.0, player_y);
-        click(ui.window(), 1050.0, ui.get_player_top() - 62.0);
+        click(ui.window(), 1050.0, last_device_y);
         assert_eq!(transfer.get(), 0, "linked device uses the existing transfer callback");
         assert!(app.get_devices_open(), "device picker stays open until the target confirms playback");
         settings.set_playing_peer(0);
         app.set_devices_open(false);
         click(ui.window(), 1085.0, player_y);
-        click(ui.window(), 1050.0, ui.get_player_top() - 118.0);
+        click(ui.window(), 1050.0, last_device_y - 59.0);
         assert_eq!(transfer.get(), -1, "local row requests playback back from the peer");
         assert!(!app.get_devices_open());
         click(ui.window(), 1158.0, player_y);
@@ -3164,17 +3725,17 @@ mod menu_tests {
             click(ui.window(), controls_x + 272.0 + offset, top + 125.0);
             assert_eq!(transport.get(), action, "fullscreen transport at offset {offset}");
         }
-        click(ui.window(), controls_x + 122.0, top + 186.0);
+        click(ui.window(), controls_x + 104.0, top + 186.0);
         assert_eq!(calls.get(), 1, "fullscreen mute must be interactive");
+        click(ui.window(), controls_x + 272.0, top + 186.0);
+        assert!((volume.get() - 0.25).abs() < 0.005, "volume midpoint under Play");
         click(ui.window(), controls_x + 272.0, top + 66.0);
         assert!((seek.get() - 0.5).abs() < 0.02, "fullscreen seek");
         click(ui.window(), controls_x + 17.0, top + 186.0);
-        assert!(app.get_speed_open(), "fullscreen speed button");
-        click(ui.window(), 100.0, 100.0);
-        assert!(!app.get_speed_open());
-        // Queue is the second 35px tool from the right, outside the volume strip.
+        assert!(!app.get_speed_open(), "left margin should be inert");
         click(ui.window(), controls_x + 544.0 - 1.5 * 35.0, top + 186.0);
-        assert!(app.get_fullscreen_queue_open(), "fullscreen queue button");
+        assert!(!app.get_fullscreen_queue_open(), "right margin should be inert");
+        app.set_fullscreen_queue_open(true);
         assert!(app.get_fullscreen_player(), "opening queue must not close fullscreen");
         // The drawer slides in from the right over 280 ms.
         slint::platform::update_timers_and_animations();
@@ -3236,6 +3797,7 @@ mod menu_tests {
             move |index| selected_source.set(index)
         });
         app.on_flow_frame(crate::lyrics::flow_frame);
+        app.on_lyrics_active_line(crate::lyrics::active_line_at);
         app.set_progress(0.005);
         app.set_lyrics_synced(true);
         app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(crate::lyrics::flow_rows(

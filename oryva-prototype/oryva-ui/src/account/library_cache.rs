@@ -2,6 +2,7 @@
 use super::{AccountClient, DetailKind, Duration, Error, Event, Events, Instant, LikedLibrary,
     SearchResult, UserPlaylist, UserPlaylistDetails, electron_art};
 use oryva_core::library::LikedSnapshot;
+use oryva_core::account::Pin;
 use oryva_platform::artwork_cache::ArtworkCache;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -15,7 +16,7 @@ pub(super) struct Preview {
 
 #[derive(Default)]
 pub(super) struct LibraryCache {
-    disk: Option<ArtworkCache>,
+    pub(super) disk: Option<ArtworkCache>,
     index: Vec<UserPlaylist>,
     checked: Option<Instant>,
     dirty: bool,
@@ -51,6 +52,9 @@ impl LibraryCache {
         }
         if let Some(rows) = self.load::<Vec<UserPlaylist>>("owned") {
             let _ = events.send(self.playlists_event(library.owner(), rows));
+        }
+        if let Some(pins) = self.load::<Vec<Pin>>("sidebar-pins") {
+            let _ = events.send(Event::Pins(pins));
         }
         for kind in [DetailKind::Playlist, DetailKind::Album, DetailKind::Artist] {
             if let Some(rows) = self.load(kind.endpoint()) {
@@ -136,6 +140,11 @@ mod tests {
         let a = cache("fixture:a");
         a.save("likes", &LikedSnapshot::Record { tracks: vec![], revision: Some("r1".into()) });
         a.save("owned", &vec![row.clone()]);
+        let pin = |id: &str| Pin {
+            kind: oryva_core::account::PinKind::Playlist, id: id.into(),
+            title: id.into(), image_url: None, href: format!("/library/playlist?id={id}"),
+        };
+        a.save("sidebar-pins", &vec![pin("b"), pin("a")]);
         a.save("preview:p", &Preview {
             id: row.id.clone(), updated: row.updated_at.clone(), revision: 1., count: 42, covers: vec![],
         });
@@ -151,6 +160,9 @@ mod tests {
         assert_eq!(library.snapshot().unwrap().revision(), Some("r1"));
         assert!(matches!(rx.try_recv(), Ok(Event::Likes(..))));
         assert!(matches!(rx.try_recv(), Ok(Event::Playlists(_, _, _, p)) if p[0].count == 42));
+        assert!(matches!(rx.try_recv(), Ok(Event::Pins(p)) if p.len() == 2 && p[0].id == "b" && p[1].id == "a"));
+        reopened.save("sidebar-pins", &Vec::<Pin>::new());
+        assert!(cache("fixture:a").load::<Vec<Pin>>("sidebar-pins").unwrap().is_empty());
         assert!(reopened.index(vec![row.clone()], "fixture:a").is_none());
         row.revision += 1.;
         assert!(matches!(reopened.index(vec![row], "fixture:a"),

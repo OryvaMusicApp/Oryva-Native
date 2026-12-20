@@ -71,15 +71,16 @@ export global Auth {
     in property <bool> media-busy;
     in-out property <image> crop;
     in property <bool> crop-banner;
+    in property <bool> crop-cover;
     callback is-media-owner(string) -> bool;
     callback pick-media(bool);
-    callback save-crop(int, int, int, int);
+    callback save-crop(float, float, float, float);
     callback login(string, string);
     callback restore-account(string, string);
     in-out property <string> delete-date;
     in-out property <string> delete-time;
     callback retry();
-    callback logout();
+    callback logout(bool);
     callback set-privacy(int, bool);
     callback update-profile(string, string);
 }
@@ -157,14 +158,16 @@ export component LoginField inherits Rectangle {
     public function activate() { editor.focus(); }
     public function conceal() { root.revealed = false; }
     height: digits ? 56px : verification ? 48px : 44px;
-    background: Shell.settings-open ? #2c2c2e : verification ? #151517 : #111112;
+    background: Shell.settings-open ? (editor.has-focus ? Theme.panel : Theme.elevated) : verification ? #151517 : #111112;
     border-radius: verification || Shell.settings-open ? 10px : 8px;
-    border-width: (verification ? editor.has-focus : root.invalid) ? 2px : 1px;
-    border-color: verification ? (editor.has-focus ? white : #71717a) : root.invalid ? #ff2020 : editor.has-focus ? #ffffff36 : #ffffff26;
+    border-width: Shell.settings-open ? (root.invalid ? 1px : 0px) : (verification ? editor.has-focus : root.invalid) ? 2px : 1px;
+    border-color: Shell.settings-open ? (Theme.light ? #b42330 : #ff6868)
+        : verification ? (editor.has-focus ? white : #71717a) : root.invalid ? #ff2020 : editor.has-focus ? #ffffff36 : #ffffff26;
     animate border-color { duration: 150ms; }
     Text {
         x: 0px; y: root.verification ? -29px : -24px; height: root.verification ? 21px : 18px; text: root.label;
-        color: root.verification ? #f4f4f5 : #ffffffbf; font-size: root.verification ? 14px : 12px; font-weight: 500;
+        color: Shell.settings-open ? Theme.foreground : root.verification ? #f4f4f5 : #ffffffbf;
+        font-size: Shell.settings-open ? 13px : root.verification ? 14px : 12px; font-weight: 500;
         vertical-alignment: center;
     }
     if root.handle: Text { x: 15px; text: "@"; font-size: 14px; color: #ffffff70; vertical-alignment: center; }
@@ -172,7 +175,7 @@ export component LoginField inherits Rectangle {
         x: editor.x;
         text: root.placeholder;
         visible: root.text == "";
-        color: root.digits ? #a1a1aa : #ffffff66;
+        color: Shell.settings-open ? Theme.secondary : root.digits ? #a1a1aa : #ffffff66;
         width: editor.width; font-size: editor.font-size; letter-spacing: editor.letter-spacing;
         horizontal-alignment: editor.horizontal-alignment;
         vertical-alignment: center;
@@ -185,7 +188,7 @@ export component LoginField inherits Rectangle {
         input-type: root.secret && !root.revealed ? InputType.password : InputType.text;
         enabled: root.enabled;
         accessible-label: root.label;
-        color: white;
+        color: Shell.settings-open ? Theme.foreground : white;
         font-size: root.digits ? 24px : root.verification ? 16px : 14px;
         letter-spacing: root.digits ? 8.64px : 0px;
         horizontal-alignment: root.digits ? center : left;
@@ -197,7 +200,7 @@ export component LoginField inherits Rectangle {
         }
     }
     if root.secret && !root.verification: Rectangle {
-        x: parent.width - 43px; y: 8px; width: 28px; height: 28px;
+        x: parent.width - 43px; y: (parent.height - self.height) / 2; width: 28px; height: 28px;
         accessible-role: button;
         accessible-label: Language.t(root.revealed ? "Hide password" : "Show password");
         accessible-enabled: root.enabled;
@@ -205,6 +208,7 @@ export component LoginField inherits Rectangle {
         Image {
             width: 16px; height: 16px; x: 6px; y: 6px;
             source: root.revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+            colorize: Shell.settings-open ? Theme.foreground : transparent;
             opacity: reveal.has-hover || reveal-keys.has-focus ? 1 : 0.45;
             animate opacity { duration: 150ms; }
         }
@@ -572,7 +576,7 @@ export component LoginScreen inherits Rectangle {
             if Auth.recoverable: HorizontalLayout {
                 y: form.button-y; height: 40px; spacing: 8px;
                 AccountButton { label: Language.t("Retry session"); primary: true; enabled: !Auth.busy; clicked => { Auth.retry(); } }
-                AccountButton { label: Language.t("Forget session"); enabled: !Auth.busy; clicked => { Auth.logout(); } }
+                AccountButton { label: Language.t("Forget session"); enabled: !Auth.busy; clicked => { Auth.logout(false); } }
             }
         }
     }

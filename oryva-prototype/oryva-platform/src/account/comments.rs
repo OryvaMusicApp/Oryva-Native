@@ -26,7 +26,10 @@ pub struct Comment {
     pub author: String,
     pub text: String,
     pub mine: bool,
+    #[serde(alias = "avatarUrl")]
     pub avatar: Option<String>,
+    #[serde(default)]
+    pub created_at: serde_json::Value,
     #[serde(default)]
     pub has_photo: bool,
 }

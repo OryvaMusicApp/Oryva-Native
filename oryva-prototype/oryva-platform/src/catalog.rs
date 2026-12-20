@@ -6,7 +6,7 @@ mod music_search;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::{Duration, Instant};
 
 use crate::chart_match;
@@ -23,6 +23,26 @@ const AUDIUS_API: &str = "https://api.audius.co/v1";
 const INVIDIOUS: &str = "https://yt.chocolatemoo53.com";
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
+
+// Playback loading progress is advisory: never let a late fallback step move
+// the indicator backwards, and reserve 100% for audible output.
+pub(crate) fn report_load_progress(progress: Option<&AtomicU8>, percent: u8) {
+    if let Some(progress) = progress {
+        progress.fetch_max(percent.min(99), Ordering::Relaxed);
+    }
+}
+
+fn report_transfer_progress(progress: Option<&AtomicU8>, received: u64, total: Option<u64>) {
+    let Some(progress) = progress else { return };
+    let percent = match total {
+        Some(total) if total > 0 => {
+            let ratio = (received.min(total) as u128 * 100 / total as u128).min(100);
+            15u8.saturating_add((ratio * 70 / 100) as u8)
+        }
+        _ => 15u8.saturating_add((received / (64 * 1024)).min(65) as u8),
+    };
+    report_load_progress(Some(progress), percent);
+}
 
 pub(crate) fn yandex_full_cover(url: &str) -> Option<String> {
     static SIZE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1071,6 +1091,13 @@ impl Catalog {
     pub fn download_liner_audio(
         &self, stream: &crate::account::LinerAudioStream, duration_ms: f64, cancelled: &AtomicBool,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.download_liner_audio_with_progress(stream, duration_ms, cancelled, None)
+    }
+
+    pub fn download_liner_audio_with_progress(
+        &self, stream: &crate::account::LinerAudioStream, duration_ms: f64, cancelled: &AtomicBool,
+        progress: Option<&AtomicU8>,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
         use oryva_core::player_state::AudioQuality;
         let url = Url::parse(&stream.url).ok().filter(liner_media_url)
             .ok_or("Oryva server returned an unsupported media URL")?;
@@ -1088,14 +1115,18 @@ impl Catalog {
             _ => return Err("Oryva server audio codec is not supported by the native decoder".into()),
         };
         if codec.contains("opus") || mime.contains("webm") { return Err("Oryva server audio codec is not supported by the native decoder".into()); }
+        report_load_progress(progress, 15);
         let file = match crate::remote_audio::RemoteAudio::probe_with_timeout(
             self.youtube_direct.clone(), url.clone(), "Oryva/1.8 (native)", Some(stream.size),
             cancelled, Duration::from_secs(5)) {
-            Ok(remote) => AudioFile::streaming(remote, suffix)?,
+            Ok(remote) => {
+                report_load_progress(progress, 86);
+                AudioFile::streaming(remote, suffix)?
+            }
             Err(error) if error == "Remote audio source does not support verified byte ranges"
                 && !cancelled.load(Ordering::Relaxed) => {
                 self.save_audio_with_timeout(self.youtube_direct.get(url), suffix, "Oryva server audio",
-                    Duration::from_secs(45), || cancelled.load(Ordering::Relaxed))?
+                    Duration::from_secs(45), || cancelled.load(Ordering::Relaxed), progress)?
             }
             Err(error) => return Err(error),
         };
@@ -1104,6 +1135,7 @@ impl Catalog {
             _ => std::fs::metadata(file.path()).map_err(|_| "Could not inspect Oryva server audio")?.len(),
         };
         if size != stream.size { return Err("Oryva server audio size mismatch".into()); }
+        report_load_progress(progress, 89);
         let bitrate = if duration_ms.is_finite() && duration_ms > 0.0 { size as f64 * 8_000.0 / duration_ms } else { 128_000.0 };
         let quality = if suffix == ".flac" || suffix == ".wav" || bitrate >= 192_000.0 { AudioQuality::High }
             else if bitrate <= 80_000.0 { AudioQuality::Low } else { AudioQuality::Standard };
@@ -1121,7 +1153,7 @@ impl Catalog {
         &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
         cancelled: &AtomicBool,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
-        self.retrieve_track_audio(track, quality, cancelled, false)
+        self.retrieve_track_audio(track, quality, cancelled, false, None)
     }
 
     /// Interactive playback may use a validated seekable remote media source;
@@ -1130,7 +1162,14 @@ impl Catalog {
         &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
         cancelled: &AtomicBool,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
-        self.retrieve_track_audio(track, quality, cancelled, true)
+        self.retrieve_track_audio(track, quality, cancelled, true, None)
+    }
+
+    pub fn playable_track_audio_with_progress(
+        &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool, progress: &AtomicU8,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.retrieve_track_audio(track, quality, cancelled, true, Some(progress))
     }
 
     /// Look-ahead is opportunistic: resolve only directly playable ranges.
@@ -1139,15 +1178,22 @@ impl Catalog {
     pub fn prefetch_track_audio_with_quality(
         &self, track: &Track, quality: oryva_core::player_state::AudioQuality, cancelled: &AtomicBool,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
-        self.retrieve_audio(&track.id, quality, cancelled, true, true, None)
+        self.retrieve_audio(&track.id, quality, cancelled, true, true, None, None)
+    }
+
+    pub fn prefetch_track_audio_with_progress(
+        &self, track: &Track, quality: oryva_core::player_state::AudioQuality, cancelled: &AtomicBool,
+        progress: &AtomicU8,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.retrieve_audio(&track.id, quality, cancelled, true, true, None, Some(progress))
     }
 
     fn retrieve_track_audio(
         &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
-        cancelled: &AtomicBool, progressive: bool,
+        cancelled: &AtomicBool, progressive: bool, progress: Option<&AtomicU8>,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
         playback_debug(format_args!("stage=resolve track={:?} quality={quality:?}", track.id));
-        let direct = self.retrieve_audio(&track.id, quality, cancelled, progressive, false, None);
+        let direct = self.retrieve_audio(&track.id, quality, cancelled, progressive, false, None, progress);
         let Err(primary_error) = direct else { return direct; };
         playback_debug(format_args!("stage=primary_failed track={:?} error={primary_error}", track.id));
         if cancelled.load(Ordering::Relaxed) || is_rate_limited(&primary_error) {
@@ -1163,7 +1209,7 @@ impl Catalog {
                 let request = self.client.get(format!("{INVIDIOUS}/latest_version"))
                     .query(&[("id", id), ("itag", "140"), ("local", "true")]);
                 return self.save_audio_with_timeout(request, ".m4a", "Invidious audio",
-                    Duration::from_secs(6), || cancelled.load(Ordering::Relaxed))
+                    Duration::from_secs(6), || cancelled.load(Ordering::Relaxed), progress)
                     .map(|audio| (audio, oryva_core::player_state::AudioQuality::Standard))
                     .map_err(|error| format!("{primary_error}; {error}"));
             }
@@ -1174,8 +1220,14 @@ impl Catalog {
             return fallback();
         }
         let alternate_deadline = progressive.then(|| Instant::now() + Duration::from_secs(12));
+        // Leave time for independent releases if SoundCloud stalls.
+        let find_release = progressive && youtube_unplayable(&primary_error)
+            && youtube_video_id(&track.id).is_some() && track.duration_ms.is_finite() && track.duration_ms > 0.;
+        let first_deadline = if find_release {
+            alternate_deadline.map(|end| end - Duration::from_secs(6))
+        } else { alternate_deadline };
         let candidates = match audio_source_id(&track.id) {
-            Some(AudioSourceId::YouTube(_)) => match self.soundcloud.search_until(&query, cancelled, alternate_deadline) {
+            Some(AudioSourceId::YouTube(_)) => match self.soundcloud.search_until(&query, cancelled, first_deadline) {
                 Ok(tracks) => tracks,
                 Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                 Err(error) => {
@@ -1210,12 +1262,47 @@ impl Catalog {
         playback_debug(format_args!("stage=alternate_matches track={:?} count={}", track.id, matches.len()));
         for candidate in matches {
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
-            if alternate_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
+            if first_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
             playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
-            match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, alternate_deadline) {
+            match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, first_deadline, progress) {
                 Ok(audio) => return Ok(audio),
                 Err(error) if is_rate_limited(&error) => return Err(error),
                 Err(error) => playback_debug(format_args!("stage=alternate_failed original={:?} candidate={:?} error={error}", track.id, candidate.id)),
+            }
+        }
+        // A different release may still be playable. Never retry the rejected
+        // video under a different ID prefix, or substitute a title-only match.
+        if find_release && let Some(deadline) = alternate_deadline {
+            let mut tried = std::collections::HashSet::new();
+            for video_search in [false, true] {
+                if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+                let timeout = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
+                if timeout.is_zero() || tried.len() >= 3 { break; }
+                let results = if video_search {
+                    self.youtube_videos_with_timeout(&query, Some(timeout))
+                } else {
+                    self.search_oryva_with_timeout(&query, "track", Some(timeout)).map(|items| {
+                        items.into_iter().filter_map(|item| match item {
+                            catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
+                            _ => None,
+                        }).collect()
+                    })
+                };
+                let tracks = match results {
+                    Ok(tracks) => tracks,
+                    Err(error) if is_rate_limited(&error) => return Err(error),
+                    Err(_) => continue,
+                };
+                for other in youtube_releases(track, tracks, &tried) {
+                    if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+                    if Instant::now() >= deadline || tried.len() >= 3 { break; }
+                    tried.insert(other.id.clone());
+                    match self.retrieve_audio(&other.id, quality, cancelled, true, false, Some(deadline), progress) {
+                        Ok(audio) => return Ok(audio),
+                        Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
+                        Err(_) => (),
+                    }
+                }
             }
         }
         // SoundCloud may contain an independently available upload of the
@@ -1232,7 +1319,7 @@ impl Catalog {
                         if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
                         if alternate_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break; }
                         playback_debug(format_args!("stage=alternate_track original={:?} candidate={:?}", track.id, candidate.id));
-                        match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, alternate_deadline) {
+                        match self.retrieve_audio(&candidate.id, quality, cancelled, progressive, false, alternate_deadline, progress) {
                             Ok(audio) => return Ok(audio),
                             Err(error) if is_rate_limited(&error) => return Err(error),
                             Err(error) => playback_debug(format_args!("stage=alternate_failed original={:?} candidate={:?} error={error}", track.id, candidate.id)),
@@ -1284,57 +1371,85 @@ impl Catalog {
         &self, access: &crate::integrations::Access, id: &str, quality: oryva_core::player_state::AudioQuality,
         cancelled: &AtomicBool,
     ) -> Option<(AudioFile, oryva_core::player_state::AudioQuality)> {
+        self.linked_youtube_audio_with_progress(access, id, quality, cancelled, None)
+    }
+
+    pub fn linked_youtube_audio_with_progress(
+        &self, access: &crate::integrations::Access, id: &str, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool, progress: Option<&AtomicU8>,
+    ) -> Option<(AudioFile, oryva_core::player_state::AudioQuality)> {
+        report_load_progress(progress, 18);
         let video = youtube_video_id(id)?;
         let data = access.youtube("player", serde_json::json!({"videoId":video})).ok()?;
+        report_load_progress(progress, 40);
         let (url, quality, suffix) = direct_audio_format(&data, quality)?;
+        report_load_progress(progress, 55);
         let remote = crate::remote_audio::RemoteAudio::probe_with_timeout(
             self.youtube_direct.clone(), url, "Oryva", None, cancelled, Duration::from_secs(5),
         ).ok()?;
-        Some((AudioFile::streaming(remote, suffix).ok()?, quality))
+        report_load_progress(progress, 86);
+        let audio = AudioFile::streaming(remote, suffix).ok()?;
+        report_load_progress(progress, 89);
+        Some((audio, quality))
     }
 
     /// Only the foreground account profile receives authorization. Never pass
     /// its headers to media probes, downloads, relays or guest profiles.
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     pub fn youtube_account_stream(
         &self, owner: &str, track: &Track, quality: oryva_core::player_state::AudioQuality,
         cancelled: &AtomicBool,
     ) -> Option<AudioFile> {
+        self.youtube_account_stream_with_progress(owner, track, quality, cancelled, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+    pub fn youtube_account_stream_with_progress(
+        &self, owner: &str, track: &Track, quality: oryva_core::player_state::AudioQuality,
+        cancelled: &AtomicBool, progress: Option<&AtomicU8>,
+    ) -> Option<AudioFile> {
         use crate::provider_auth::{Attempt, youtube::{TV_AGENT, TV_VERSION}};
+        report_load_progress(progress, 18);
         let id = youtube_video_id(&track.id)?;
         if cancelled.load(Ordering::Relaxed) || !matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://lane-app.site") {
             return None;
         }
-        let (access, page, _) = Attempt::youtube_access(owner)?;
+        let access = Attempt::youtube_access(owner)?;
         let mut context = serde_json::json!({"client":{
             "clientName":"TVHTML5", "clientVersion":TV_VERSION, "userAgent":TV_AGENT,
             "hl":"ru", "gl":"US"
         }});
-        if let Some(page) = page {
-            context["user"] = serde_json::json!({"onBehalfOfUser":page});
-        }
+        context["user"] = access.youtube_user();
         if cancelled.load(Ordering::Relaxed) { return None; }
         let request = self.youtube_direct.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", TV_AGENT)
             .header("X-YouTube-Client-Name", "7")
             .header("X-YouTube-Client-Version", TV_VERSION)
             .header("Origin", "https://www.youtube.com")
-            .bearer_auth(access.as_str())
+            .header("X-Origin", "https://www.youtube.com")
+            .header("Authorization", access.youtube_authorization().ok()?)
+            .header("Accept", "application/json")
             .timeout(Duration::from_secs(8))
             .json(&serde_json::json!({"videoId":id, "context":context}));
         let body = json::<serde_json::Value>(request, "YouTube account player").ok()?;
+        report_load_progress(progress, 55);
         let (url, _, suffix) = direct_audio_format(&body, quality)?;
         let remote = crate::remote_audio::RemoteAudio::probe(self.youtube_direct.clone(), url,
             TV_AGENT, None, cancelled).ok()?;
-        AudioFile::streaming(remote, suffix).ok()
+        report_load_progress(progress, 86);
+        let audio = AudioFile::streaming(remote, suffix).ok()?;
+        report_load_progress(progress, 89);
+        Some(audio)
     }
 
 
     fn download_direct_youtube(
         &self, id: &str, quality: oryva_core::player_state::AudioQuality,
         cancelled: &AtomicBool, progressive: bool, prefetch: bool, limit: Option<Instant>,
+        progress: Option<&AtomicU8>,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
         let visitor = self.youtube_visitor(cancelled, limit);
+        report_load_progress(progress, 10);
         let deadline = Instant::now() + Duration::from_secs(if prefetch { 8 } else if progressive { 18 } else { 40 });
         let deadline = deadline.min(limit.unwrap_or(deadline));
         let mut last_error = "YouTube direct audio unavailable".to_owned();
@@ -1388,7 +1503,8 @@ impl Catalog {
             }
             let started = Instant::now();
             playback_debug(format_args!("stage=direct_resolve track={id} profile={}", profile.name));
-            let response = json::<serde_json::Value>(request, "YouTube direct player");
+            let response = player_metadata(request, cancelled,
+                deadline.min(started + Duration::from_secs(if prefetch { 3 } else { 8 })));
             playback_debug(format_args!("stage=direct_response track={id} profile={} elapsed_ms={} result={}",
                 profile.name, started.elapsed().as_millis(),
                 match &response { Ok(_) => "ok", Err(error) => error.as_str() }));
@@ -1414,11 +1530,16 @@ impl Catalog {
                     .and_then(|f| f.get("contentLength")).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
                 let probe_timeout = deadline.saturating_duration_since(Instant::now())
                     .min(Duration::from_secs(if prefetch { 3 } else { 8 }));
+                report_load_progress(progress, 18);
                 match crate::remote_audio::RemoteAudio::probe_with_timeout(self.youtube_direct.clone(), url.clone(),
                     profile.user_agent, length_hint, cancelled, probe_timeout) {
                     Ok(remote) => {
-                        playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={}", profile.name, remote.len()));
-                        return AudioFile::streaming(remote, suffix).map(|audio| (audio, actual_quality));
+                        let bytes = remote.len();
+                        report_load_progress(progress, 86);
+                        let audio = AudioFile::streaming(remote, suffix)?;
+                        report_load_progress(progress, 89);
+                        playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={bytes}", profile.name));
+                        return Ok((audio, actual_quality));
                     }
                     Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                     Err(error) => {
@@ -1432,7 +1553,7 @@ impl Catalog {
             }
             let request = self.youtube_direct.get(url).header("User-Agent", profile.user_agent);
             match self.save_audio_with_timeout(request, suffix, "YouTube direct audio",
-                timeout.min(Duration::from_secs(30)), || cancelled.load(Ordering::Relaxed)) {
+                timeout.min(Duration::from_secs(30)), || cancelled.load(Ordering::Relaxed), progress) {
                 Ok(audio) => return Ok((audio, actual_quality)),
                 Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                 Err(error) => { last_error = error; }
@@ -1445,12 +1566,19 @@ impl Catalog {
     pub fn download_audio_with_quality(
         &self, id: &str, quality: oryva_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
-        self.retrieve_audio(id, quality, cancelled_flag, false, false, None)
+        self.retrieve_audio(id, quality, cancelled_flag, false, false, None, None)
+    }
+
+    pub fn download_audio_with_quality_and_progress(
+        &self, id: &str, quality: oryva_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
+        progress: &AtomicU8,
+    ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+        self.retrieve_audio(id, quality, cancelled_flag, false, false, None, Some(progress))
     }
 
     fn retrieve_audio(
         &self, id: &str, quality: oryva_core::player_state::AudioQuality, cancelled_flag: &AtomicBool,
-        progressive: bool, prefetch: bool, alternate_deadline: Option<Instant>,
+        progressive: bool, prefetch: bool, alternate_deadline: Option<Instant>, progress: Option<&AtomicU8>,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
         use oryva_core::player_state::AudioQuality;
         let cancelled = || cancelled_flag.load(Ordering::Relaxed);
@@ -1458,21 +1586,29 @@ impl Catalog {
             return Err("Audio load cancelled".into());
         }
         let source = audio_source_id(id).ok_or("No native playback source for this provider")?;
+        report_load_progress(progress, 8);
         if let AudioSourceId::Audius(raw) = source {
             if prefetch { return Err("Audius deferred to foreground".into()); }
             playback_debug(format_args!("stage=provider track={id} source=Audius"));
             let url = Url::parse(&format!("{AUDIUS_API}/tracks/{raw}/stream?app_name=Oryva"))
                 .map_err(|_| "Invalid Audius stream endpoint")?;
             if progressive {
+                report_load_progress(progress, 15);
                 match crate::remote_audio::RemoteAudio::probe(self.client.clone(), url.clone(),
                     "Oryva/1.8 (native)", None, cancelled_flag) {
-                    Ok(remote) => return AudioFile::streaming(remote, ".mp3").map(|audio| (audio, quality)),
+                    Ok(remote) => {
+                        report_load_progress(progress, 86);
+                        let audio = AudioFile::streaming(remote, ".mp3")?;
+                        report_load_progress(progress, 89);
+                        return Ok((audio, quality));
+                    }
                     Err(error) if error == "Remote audio source does not support verified byte ranges" && !cancelled() => {}
                     Err(error) => return Err(error),
                 }
             }
             let request = self.client.get(url);
-            return self.save_audio(request, ".mp3", "Audius audio", cancelled).map(|audio| (audio, quality));
+            return self.save_audio_with_timeout(request, ".mp3", "Audius audio",
+                Duration::from_secs(35), cancelled, progress).map(|audio| (audio, quality));
         }
         if let AudioSourceId::SoundCloud(raw) = source {
             if prefetch && !self.soundcloud.can_prefetch() {
@@ -1486,9 +1622,10 @@ impl Catalog {
             playback_debug(format_args!("stage=provider track={id} source=SoundCloud"));
             return self.soundcloud.download(raw, cancelled_flag, alternate_deadline, |client, url, suffix, hls| {
                 if hls {
-                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline, progressive);
+                    return crate::soundcloud::save_hls(client, url, suffix, cancelled_flag, alternate_deadline, progressive, progress);
                 }
                 if progressive {
+                    report_load_progress(progress, 15);
                     let probe = if let Some(deadline) = alternate_deadline {
                         crate::remote_audio::RemoteAudio::probe_with_timeout(client.clone(), url.clone(),
                             crate::soundcloud::USER_AGENT, None, cancelled_flag,
@@ -1499,15 +1636,19 @@ impl Catalog {
                     };
                     match probe {
                         Ok(remote) => {
-                            playback_debug(format_args!("stage=sc_stream_ready track={id} bytes={}", remote.len()));
-                            return AudioFile::streaming(remote, suffix);
+                            let bytes = remote.len();
+                            report_load_progress(progress, 86);
+                            let audio = AudioFile::streaming(remote, suffix)?;
+                            report_load_progress(progress, 89);
+                            playback_debug(format_args!("stage=sc_stream_ready track={id} bytes={bytes}"));
+                            return Ok(audio);
                         }
                         Err(error) if error.contains("HTTP ") || cancelled() => return Err(error),
                         Err(error) => playback_debug(format_args!("stage=sc_stream_probe_failed track={id} error={error}")),
                     }
                 }
                 let timeout = alternate_deadline.map_or(Duration::from_secs(35), |deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(35)));
-                self.save_audio_with_timeout(client.get(url), suffix, "SoundCloud audio", timeout, cancelled)
+                self.save_audio_with_timeout(client.get(url), suffix, "SoundCloud audio", timeout, cancelled, progress)
             }).map(|audio| (audio, quality));
         }
         if let AudioSourceId::YouTube(id) = source {
@@ -1515,7 +1656,7 @@ impl Catalog {
             // catalog overrides (including loopback tests) isolated from it.
             let mut direct_error = None;
             if matches!(self.oryva.as_str().trim_end_matches('/'), ORYVA_API | "https://lane-app.site") {
-                match self.download_direct_youtube(id, quality, cancelled_flag, progressive, prefetch, alternate_deadline) {
+                match self.download_direct_youtube(id, quality, cancelled_flag, progressive, prefetch, alternate_deadline, progress) {
                     Ok(audio) => return Ok(audio),
                     Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                     Err(error) => direct_error = Some(error),
@@ -1554,7 +1695,7 @@ impl Catalog {
                     let timeout = Duration::from_secs(if progressive { 6 } else { 12 });
                     let timeout = alternate_deadline.map_or(timeout, |deadline| timeout.min(deadline.saturating_duration_since(Instant::now())));
                     match self.save_audio_with_timeout(request, ".m4a", "Oryva YouTube audio",
-                        timeout, cancelled) {
+                        timeout, cancelled, progress) {
                         Ok(audio) => return Ok((audio, actual_quality)),
                         Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                         Err(error) => relay_error = error,
@@ -1573,7 +1714,7 @@ impl Catalog {
                 .get(format!("{INVIDIOUS}/latest_version"))
                 .query(&[("id", id), ("itag", "140"), ("local", "true")]);
             return self
-                .save_audio_with_timeout(request, ".m4a", "Invidious audio", Duration::from_secs(45), cancelled)
+                .save_audio_with_timeout(request, ".m4a", "Invidious audio", Duration::from_secs(45), cancelled, progress)
                 .map(|audio| (audio, AudioQuality::Standard))
                 .map_err(|fallback| {
                     match direct_error {
@@ -1585,6 +1726,7 @@ impl Catalog {
         Err("No native playback source for this provider".into())
     }
 
+    #[cfg(test)]
     fn save_audio(
         &self,
         request: RequestBuilder,
@@ -1592,17 +1734,18 @@ impl Catalog {
         service: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<AudioFile, String> {
-        self.save_audio_with_timeout(request, suffix, service, Duration::from_secs(35), cancelled)
+        self.save_audio_with_timeout(request, suffix, service, Duration::from_secs(35), cancelled, None)
     }
 
     fn save_audio_with_timeout(
         &self, request: RequestBuilder, suffix: &str, service: &str, timeout: Duration,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool, progress: Option<&AtomicU8>,
     ) -> Result<AudioFile, String> {
         if cancelled() { return Err("Audio load cancelled".into()); }
         if timeout.is_zero() { return Err(format!("{service}: request timed out")); }
         let request = request.timeout(timeout);
         let started = Instant::now();
+        report_load_progress(progress, 12);
         playback_debug(format_args!("stage=http_start source={service:?} timeout_ms={}", timeout.as_millis()));
         let mut response = match send(request, service) {
             Ok(response) => response,
@@ -1632,6 +1775,7 @@ impl Catalog {
         if content_length.is_some_and(|length| length > MAX_AUDIO_BYTES) {
             return Err(format!("{service}: audio exceeds the download limit"));
         }
+        report_load_progress(progress, 20);
         let mut file = tempfile::Builder::new()
             .prefix("oryva-audio-")
             .suffix(suffix)
@@ -1659,6 +1803,7 @@ impl Catalog {
             if total > MAX_AUDIO_BYTES {
                 return Err(format!("{service}: audio exceeds the download limit"));
             }
+            report_transfer_progress(progress, total, content_length);
             file.write_all(&buffer[..read])
                 .map_err(|error| format!("Write temporary audio: {error}"))?;
             if Instant::now() >= next_progress {
@@ -1674,6 +1819,7 @@ impl Catalog {
         crate::streaming::validate_audio_file(file.path())
             .map_err(|error| format!("{service}: invalid audio: {error}"))?;
         if cancelled() { return Err("Audio load cancelled".into()); }
+        report_load_progress(progress, 89);
         playback_debug(format_args!("stage=media_ready source={service:?} bytes={total} elapsed_ms={}", started.elapsed().as_millis()));
         Ok(AudioFile(file, None))
     }
@@ -1766,7 +1912,7 @@ fn liner_media_url(url: &Url) -> bool {
         && url.port_or_known_default() == Some(443)
         && url.host_str().is_some_and(|host| host == "r2.cloudflarestorage.com"
             || host.ends_with(".r2.cloudflarestorage.com") || host == "lane-app.site"
-            || host == "lane-account-api.nidenseekn.workers.dev")
+            || host == "api.oryva.ink" || host == "lane-account-api.nidenseekn.workers.dev")
 }
 
 pub fn youtube_video_id(id: &str) -> Option<&str> {
@@ -1845,6 +1991,22 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+pub fn youtube_unplayable(error: &str) -> bool {
+    error.strip_prefix("YouTube direct player: ").and_then(|s| s.split_whitespace().next()) == Some("UNPLAYABLE")
+}
+
+fn youtube_releases(source: &Track, tracks: Vec<Track>, tried: &std::collections::HashSet<String>) -> Vec<Track> {
+    let original = youtube_video_id(&source.id);
+    chart_match::playback_candidates(source, tracks.into_iter().filter_map(|mut track| {
+        let id = youtube_video_id(&track.id)?;
+        if Some(id) == original { return None; }
+        // Keep numeric video IDs distinct from bare SoundCloud IDs.
+        track.id = format!("yt:{id}");
+        if tried.contains(&track.id) { return None; }
+        Some(track)
+    }))
+}
+
 fn youtube_unavailable(error: &str) -> bool {
     matches!(error.strip_prefix("YouTube direct player: ").and_then(|rest| rest.split_whitespace().next()),
         Some("LOGIN_REQUIRED" | "UNPLAYABLE" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED"))
@@ -1867,6 +2029,29 @@ fn send(request: RequestBuilder, service: &str) -> Result<Response, String> {
         return Err(format!("{service}: HTTP {}", response.status().as_u16()));
     }
     Ok(response)
+}
+
+// The player POST is a read-only metadata lookup. A connection can close
+// after successful headers but before the last JSON bytes arrive.
+fn player_metadata(request: RequestBuilder, cancelled: &AtomicBool, deadline: Instant)
+    -> Result<serde_json::Value, String>
+{
+    const SERVICE: &str = "YouTube direct player";
+    let request = request.header(reqwest::header::ACCEPT, "application/json");
+    let retry = request.try_clone();
+    let response = send(request, SERVICE)?;
+    match read_json(response) {
+        Ok(body) => Ok(body),
+        Err(error) if error.is_io() || error.is_eof() => {
+            if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(request) = retry.filter(|_| !remaining.is_zero()) {
+                return json(request.timeout(remaining), SERVICE);
+            }
+            Err(format!("{SERVICE}: interrupted response"))
+        }
+        Err(_) => Err(format!("{SERVICE}: invalid catalog response")),
+    }
 }
 
 fn json<T: DeserializeOwned>(request: RequestBuilder, service: &str) -> Result<T, String> {
@@ -1996,6 +2181,28 @@ mod audio_transport_tests {
     use std::{io::{BufRead, BufReader}, net::TcpListener};
 
     #[test]
+    fn interrupted_player_metadata_retries_once_but_respects_rate_limits() {
+        use std::io::Write;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/player", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (status, body) in [(200, "{\"ok\":"), (200, "{\"ok\":true}"), (429, "")] {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                write!(socket, "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let load = || player_metadata(client.post(&url), &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(3));
+        assert_eq!(load().unwrap()["ok"], true);
+        assert!(is_rate_limited(&load().unwrap_err()));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn country_results_fill_gaps_without_reordering_the_chart() {
         let track = |id: usize| Track { id: id.to_string(), duration_ms: 180_000.0, ..Default::default() };
         let mut tracks = Vec::new();
@@ -2071,6 +2278,29 @@ mod audio_transport_tests {
     }
 
     #[test]
+    fn unavailable_video_uses_distinct_matching_releases_only() {
+        let song = |id: &str| Track {
+            id: id.into(), title: "Song".into(), artists: "Artist".into(), duration_ms: 180_000.,
+            ..Default::default()
+        };
+        let source = song("yt:abcdefghijk");
+        let candidates = vec![
+            song("abcdefghijk"), song("youtube:abcdefghijk"), song("sc:123"),
+            song("yt:abcdefghij1"), song("abcdefghij1"), song("abcdefghij2"),
+            Track { title: "Song (Remix)".into(), ..song("abcdefghij3") },
+        ];
+        let releases = youtube_releases(&source, candidates.clone(), &Default::default());
+        assert_eq!(releases.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["yt:abcdefghij1", "yt:abcdefghij2"]);
+        let tried = [releases[0].id.clone()].into_iter().collect();
+        let rest = youtube_releases(&source, candidates, &tried);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].id, "yt:abcdefghij2");
+        let numeric = youtube_releases(&source, vec![song("youtube:12345678901")], &tried);
+        assert_eq!(youtube_video_id(&numeric[0].id), Some("12345678901"));
+        assert!(!youtube_unplayable("YouTube direct player: LOGIN_REQUIRED"));
+    }
+
+    #[test]
     fn authenticated_media_urls_are_limited_to_known_https_services() {
         for allowed in ["https://bucket.r2.cloudflarestorage.com/audio?fixture=1", "https://lane-app.site/media"] {
             assert!(liner_media_url(&Url::parse(allowed).unwrap()));
@@ -2128,6 +2358,30 @@ mod audio_transport_tests {
         ] {
             assert!(!youtube_media_url(&Url::parse(raw).unwrap()));
         }
+    }
+
+    #[test]
+    fn loading_progress_is_monotonic_and_bounded() {
+        let progress = AtomicU8::new(0);
+        report_load_progress(Some(&progress), 15);
+        report_load_progress(Some(&progress), 8);
+        assert_eq!(progress.load(Ordering::Relaxed), 15);
+        report_load_progress(Some(&progress), 100);
+        assert_eq!(progress.load(Ordering::Relaxed), 99);
+        report_load_progress(None, 50);
+
+        let transfer = AtomicU8::new(0);
+        report_transfer_progress(Some(&transfer), 50, Some(100));
+        assert_eq!(transfer.load(Ordering::Relaxed), 50);
+        report_transfer_progress(Some(&transfer), 100, Some(100));
+        assert_eq!(transfer.load(Ordering::Relaxed), 85);
+        report_transfer_progress(Some(&transfer), 200, Some(100));
+        assert_eq!(transfer.load(Ordering::Relaxed), 85);
+        let unknown = AtomicU8::new(0);
+        report_transfer_progress(Some(&unknown), 0, None);
+        assert_eq!(unknown.load(Ordering::Relaxed), 15);
+        report_transfer_progress(Some(&unknown), 64 * 1024 * 65, None);
+        assert_eq!(unknown.load(Ordering::Relaxed), 80);
     }
 
     #[test]

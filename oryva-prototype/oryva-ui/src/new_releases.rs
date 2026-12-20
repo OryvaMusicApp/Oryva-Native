@@ -175,7 +175,6 @@ pub(crate) struct Controller {
 #[derive(Clone, Copy, Debug, Default)]
 struct Candidate {
     count: f64,
-    single: bool,
     excluded: bool,
 }
 impl Candidate {
@@ -184,12 +183,10 @@ impl Candidate {
         let kind = kind.replace('.', "");
         Self {
             count: release.total_tracks.unwrap_or(0.0).max(release.track_count.unwrap_or(0.0)),
-            single: kind == "single",
             excluded: matches!(kind.as_str(), "ep" | "episode"),
         }
     }
     fn try_play(self) -> bool { !self.excluded && self.count <= 1.0 }
-    fn fallback_to_album(self) -> bool { self.count <= 0.0 && !self.single }
 }
 
 enum OpenResult { Play(Track), Album, Unavailable }
@@ -206,34 +203,25 @@ struct Opening {
 fn normalized(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
-fn decide_release(
-    candidate: Candidate,
-    id: &str,
-    title: &str,
-    artist_name: &str,
-    details: Result<Details, String>,
-    catalog: &Catalog,
-) -> OpenResult {
+fn matches_release(album: &oryva_core::catalog::Album, id: &str, title: &str) -> bool {
+    // The shelf owner can be a collaborator omitted from the album credits.
+    valid_id(id) && album.id == id && !title.trim().is_empty() && normalized(&album.title) == normalized(title)
+}
+
+fn decide_release(id: &str, title: &str, details: Result<Details, String>, catalog: &Catalog) -> OpenResult {
     let Ok(Details::Album(detail)) = details else {
-        return if candidate.fallback_to_album() { OpenResult::Album } else { OpenResult::Unavailable };
+        return OpenResult::Album;
     };
-    let artist = normalized(artist_name);
-    let verified = detail.album.id == id
-        && normalized(&detail.album.title) == normalized(title)
-        && (artist.is_empty() || detail.album.artists.iter().chain(detail.tracks.iter().flat_map(|track| &track.track.artists))
-            .any(|credit| normalized(&credit.name) == artist));
-    if !verified {
-        return if candidate.fallback_to_album() { OpenResult::Album } else { OpenResult::Unavailable };
-    }
-    if detail.track_count.unwrap_or(0.0).max(detail.tracks.len() as f64) > 1.0 {
+    if !matches_release(&detail.album, id, title) || detail.track_count.unwrap_or(0.0) > 1.0 {
         return OpenResult::Album;
     }
-    match detail.tracks.into_iter().next() {
-        Some(track) if track.track.catalog_unavailable != Some(true) && !track.track.id.is_empty() => {
-            OpenResult::Play(catalog.oryva_track(track.track))
-        }
-        _ => OpenResult::Unavailable,
+    let Ok([entry]) = <[_; 1]>::try_from(detail.tracks) else { return OpenResult::Album };
+    let track = entry.track;
+    if !valid_id(track.id.trim()) || track.album.as_ref().is_some_and(|album| valid_id(&album.id) && album.id != id) {
+        return OpenResult::Album;
     }
+    if track.catalog_unavailable == Some(true) { return OpenResult::Unavailable; }
+    OpenResult::Play(catalog.oryva_track(track))
 }
 
 fn open(ui: &MainWindow, state: &mut State, index: i32) {
@@ -254,10 +242,10 @@ fn open(ui: &MainWindow, state: &mut State, index: i32) {
     }
     let Some(catalog) = state.catalog.clone() else { return };
     let (sender, receiver) = mpsc::sync_channel(1);
-    let (id, title, artist) = (target.id.to_string(), target.title.to_string(), target.subtitle.to_string());
+    let (id, title) = (target.id.to_string(), target.title.to_string());
     std::thread::spawn(move || {
         let details = catalog.details(DetailKind::Album, &id);
-        let _ = sender.send(decide_release(candidate, &id, &title, &artist, details, &catalog));
+        let _ = sender.send(decide_release(&id, &title, details, &catalog));
     });
     state.releases.opening = Some(Opening { target, session: state.desktop.player.queue().session(), receiver });
     app.set_release_opening(index as i32);
@@ -273,7 +261,7 @@ fn poll_open(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
     }
     let result = match opening.receiver.try_recv() {
         Ok(result) => result,
-        Err(TryRecvError::Disconnected) => OpenResult::Unavailable,
+        Err(TryRecvError::Disconnected) => OpenResult::Album,
         Err(TryRecvError::Empty) => return,
     };
     let target = controller.opening.take().unwrap().target;
@@ -335,7 +323,7 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let (sender, receiver) = mpsc::sync_channel(1);
             std::thread::spawn(move || {
                 let result = match catalog.details(DetailKind::Album, &id) {
-                    Ok(Details::Album(detail)) if detail.album.id == id && normalized(&detail.album.title) == normalized(&title) => Ok(detail.album),
+                    Ok(Details::Album(detail)) if matches_release(&detail.album, &id, &title) => Ok(detail.album),
                     _ => Err("Album verification failed".to_owned()),
                 };
                 let _ = sender.send(result);
@@ -386,6 +374,7 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, toda
         let index = cards.len() as i32;
         let cover_slot = state.register_cover(&release.cover);
         cards.push(ShelfRow { title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
+            origin: Default::default(),
             metadata: release.date.as_str().into(),
             play_count: Default::default(),
             cover_slot, explicit: release.item.explicit.unwrap_or(false), index });
@@ -516,11 +505,25 @@ mod tests {
     }
     #[test]
     fn single_candidate_never_autoplays_known_multi_track_or_ep() {
-        assert!(Candidate { count: 1.0, single: true, excluded: false }.try_play());
-        assert!(!Candidate { count: 2.0, single: false, excluded: false }.try_play());
-        assert!(!Candidate { count: 1.0, single: false, excluded: true }.try_play());
-        assert!(Candidate::default().fallback_to_album());
-        assert!(!Candidate { count: 1.0, single: true, excluded: false }.fallback_to_album());
+        assert!(Candidate { count: 1.0, excluded: false }.try_play());
+        assert!(!Candidate { count: 2.0, excluded: false }.try_play());
+        assert!(!Candidate { count: 1.0, excluded: true }.try_play());
+    }
+    #[test]
+    fn single_uses_release_identity_and_respects_availability() {
+        let catalog = Catalog::new().unwrap();
+        let mut detail: oryva_core::catalog::AlbumDetails = serde_json::from_value(serde_json::json!({
+            "id":"release", "title":"Duet", "artists":[{"id":"a","name":"Lead"}],
+            "tracks":[{"id":"song","title":"Duet","artists":[],"durationMs":1000}]
+        })).unwrap();
+        let decide = |id, title, detail| decide_release(id, title, Ok(Details::Album(detail)), &catalog);
+        assert!(matches!(decide("release", " duet ", detail.clone()), OpenResult::Play(_)));
+        assert!(matches!(decide("other", "Duet", detail.clone()), OpenResult::Album));
+        assert!(matches!(decide("release", "Other", detail.clone()), OpenResult::Album));
+        detail.tracks[0].track.catalog_unavailable = Some(true);
+        assert!(matches!(decide("release", "Duet", detail.clone()), OpenResult::Unavailable));
+        detail.tracks.clear();
+        assert!(matches!(decide("release", "Duet", detail), OpenResult::Album));
     }
     #[test]
     fn names_with_ids_are_not_queried_twice() {

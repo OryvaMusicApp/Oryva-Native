@@ -1,4 +1,14 @@
 use crate::{App, CommentRow, Comments, MainWindow, State, account::Command};
+
+fn comment_time(value: &serde_json::Value) -> String {
+    let text = value.as_str().unwrap_or_default();
+    let date = chrono::DateTime::parse_from_rfc3339(text).ok().map(|t| t.to_utc()).or_else(|| {
+        let n = value.as_i64().or_else(|| text.parse().ok())?;
+        if n >= 1_000_000_000_000 { chrono::DateTime::from_timestamp_millis(n) }
+        else { chrono::DateTime::from_timestamp(n, 0) }
+    });
+    date.map(|t| t.with_timezone(&chrono::Local).format("%d. %m. %Y. %H:%M").to_string()).unwrap_or_default()
+}
 use oryva_platform::account::comments::{Action, Comment, Update, supported};
 use slint::{ComponentHandle, VecModel};
 use std::{cell::RefCell, rc::Rc, sync::mpsc};
@@ -159,20 +169,16 @@ impl Discussion {
                                 .map(|c| CommentRow {
                                     id: c.id.to_string().into(),
                                     author: c.author.as_str().into(),
-                                    avatar: c
-                                        .avatar
-                                        .as_deref()
-                                        .map(|url| {
-                                            url.strip_prefix("https://lane-app.site").unwrap_or(url)
-                                        })
-                                        .filter(|path| {
-                                            path.starts_with("/v1/") && !path.contains(['?', '#'])
-                                        })
-                                        .map_or(0, |path| {
-                                            state.register_cover(&format!(
-                                                "https://lane-app.site{path}"
-                                            ))
-                                        }),
+                                    initial: c.author.trim().chars().next().unwrap_or('?').to_uppercase().to_string().into(),
+                                    date: comment_time(&c.created_at).into(),
+                                    avatar: c.avatar.as_deref().and_then(|url| {
+                                        let url = url.trim();
+                                        if url.starts_with("/v1/") {
+                                            Some(format!("https://lane-app.site{url}"))
+                                        } else {
+                                            Some(state.catalog.as_ref()?.profile_media_url(url))
+                                        }
+                                    }).map_or(0, |url| state.register_cover(&url)),
                                     body: c.text.as_str().into(),
                                     mine: c.mine,
                                     photo: c.has_photo,
@@ -329,6 +335,7 @@ fn photo_preview_composites_transparency_and_preserves_aspect_ratio() {
 fn overlapping_comment_pages_keep_order_and_remove_only_acknowledged_id() {
     use oryva_platform::account::comments::Feed;
     let item = |id| Comment {
+        created_at: Default::default(),
         id,
         author: "Test".into(),
         avatar: None,

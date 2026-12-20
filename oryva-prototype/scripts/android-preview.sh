@@ -33,6 +33,11 @@ fi
 declare -A targets=([arm64-v8a]=aarch64-linux-android [armeabi-v7a]=armv7-linux-androideabi)
 abis=(arm64-v8a armeabi-v7a)
 if [[ ${ORYVA_PREVIEW_ARM64_ONLY:-0} == 1 ]]; then abis=(arm64-v8a); fi
+if [[ ${ORYVA_PREVIEW_EMULATOR_ONLY:-0} == 1 ]]; then
+    targets[x86_64]=x86_64-linux-android
+    abis=(x86_64)
+    name+=-emulator
+fi
 for abi in "${abis[@]}"; do
     # Skia's Android C++ bindings require API 26 (including strtod_l).
     profile=debug

@@ -1,4 +1,19 @@
 //! Explicit downloads are separate from the evictable streaming cache.
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub(super) fn encode_mp3(source: &std::path::Path) -> Result<tempfile::NamedTempFile, String> {
+    let output = tempfile::Builder::new().suffix(".mp3").tempfile()
+        .map_err(|_| "Unable to write the download.".to_owned())?;
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"])
+        .arg(source).args(["-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2"])
+        .arg(output.path()).status();
+    if status.is_ok_and(|s| s.success()) && output.as_file().metadata().is_ok_and(|m| m.len() > 0) {
+        Ok(output)
+    } else {
+        Err("MP3 conversion failed. Check FFmpeg.".into())
+    }
+}
 use crate::{MainWindow, Settings, State};
 use oryva_core::player_state::AudioQuality;
 use oryva_platform::{audio_cache::AudioCache, catalog::AudioFile};
@@ -19,7 +34,7 @@ pub(super) fn storage(owner: &str) -> Option<AudioCache> {
     Some(AudioCache::new(&path, owner, u64::MAX))
 }
 
-const QUALITIES: [AudioQuality; 3] = [
+pub(super) const QUALITIES: [AudioQuality; 3] = [
     AudioQuality::High,
     AudioQuality::Standard,
     AudioQuality::Low,
@@ -78,7 +93,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             }
             return;
         }
-        if Instant::now() < next || state.catalog_likes.is_empty() {
+        if ui.global::<crate::Auth>().get_busy() || Instant::now() < next || state.catalog_likes.is_empty() {
             return;
         }
         let (Some(owner), Some(catalog)) = (owner, state.catalog.clone()) else {

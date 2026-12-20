@@ -66,10 +66,14 @@ pub(super) fn matches(source: &str, query: &str) -> bool {
 // common.{songs,tracks}_{one,few,many,other}, including number-last locales.
 const COUNTS: &str = include_str!("../assets/song-counts.tsv");
 fn media_count(language: usize, count: i32, tracks: bool) -> SharedString {
-    let row = COUNTS
+    media_label(COUNTS, language, count, tracks)
+}
+
+fn media_label(table: &str, language: usize, count: i32, tracks: bool) -> SharedString {
+    let row = table
         .lines()
         .nth(language)
-        .unwrap_or_else(|| COUNTS.lines().next().unwrap());
+        .unwrap_or_else(|| table.lines().next().unwrap());
     let mut fields = row.split('\t');
     let code = fields.next().unwrap();
     let locale = if code == "ru-x-flip" { "ru" } else { code }.parse::<Locale>().unwrap();
@@ -123,10 +127,18 @@ fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
 enum Stat { Number, Minutes, Plays }
 
 pub(super) fn artist_plays(language: usize, count: f64) -> SharedString {
-    for (unit, suffix) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] {
+    let units = match COPY.lines().next().unwrap().split('\t').nth(language) {
+        Some("sr") => [" млрд.", " мил.", " хиљ."],
+        Some("ru" | "ru-x-flip") => [" млрд", " млн", " тыс."],
+        Some("uk") => [" млрд", " млн", " тис."],
+        _ => ["B", "M", "K"],
+    };
+    for (unit, suffix) in [1e9, 1e6, 1e3].into_iter().zip(units) {
         if count >= unit {
             let value = (count / unit * 10.).round() / 10.;
             let plays = if language == 0 { "plays" } else { lookup(language, "play many") };
+            let mut value = value.to_string();
+            if suffix.starts_with(' ') { value = value.replace('.', ","); }
             return format!("{value}{suffix} {plays}").into();
         }
     }
@@ -199,6 +211,12 @@ pub(super) fn install(ui: &MainWindow) {
     language.on_play_count(|i, raw| format_stat(i as usize, &raw, Stat::Plays));
     language.on_release_date(|i, raw| release_date(i as usize, &raw));
     language.on_member_since(|i, raw| member_since(i as usize, &raw));
+    language.on_history_count(|i, count| media_label(include_str!("../assets/history-counts.tsv"), i as usize, count, false));
+    language.on_history_duration(|i, minutes| {
+        let template = if minutes >= 60 { "{h} h {m} min" } else { "{m} min" };
+        lookup(i as usize, template).replace("{h}", &(minutes / 60).to_string())
+            .replace("{m}", &(minutes % 60).to_string()).into()
+    });
     language.on_song_count(|i, count| media_count(i as usize, count, false));
     language.on_track_count(|i, count| media_count(i as usize, count, true));
     language.on_match_count(|i, count, total| {
@@ -252,6 +270,30 @@ pub(super) fn install(ui: &MainWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_picker_uses_native_names_and_keeps_first_translation() {
+        let names = COPY.lines().nth(1).unwrap().split('\t').collect::<Vec<_>>();
+        assert_eq!(names.len(), COPY.lines().next().unwrap().split('\t').count());
+        assert_eq!(&names[..3], &["English", "Español", "Русский"]);
+        assert_eq!(lookup(2, "Sign-in is unavailable in this build."), "В этой сборке вход недоступен.");
+    }
+
+    #[test]
+    fn history_uses_localized_counts_and_time_units() {
+        let history = include_str!("../assets/history-counts.tsv");
+        for (i, code) in COPY.lines().next().unwrap().split('\t').enumerate() {
+            let row = history.lines().nth(i).unwrap();
+            assert_eq!(row.split('\t').next(), Some(code));
+            assert_eq!(row.matches("{count}").count(), 4);
+            assert!(lookup(i, "{h} h {m} min").contains("{m}"));
+            assert!(lookup(i, "{h} h {m} min").contains("{h}"));
+        }
+        let sr = index("sr").unwrap();
+        assert_eq!(media_label(history, sr, 2, false), "Преслушане 2 нумере");
+        assert_eq!(media_label(history, sr, 11, false), "Преслушано 11 нумера");
+        assert_eq!(lookup(sr, "Individual tracks"), "Појединачне нумере");
+    }
 
     #[test]
     fn full_release_dates_follow_the_selected_language() {

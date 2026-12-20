@@ -4,7 +4,7 @@
 //! can start with the first fragment; explicit downloads still wait for EOF.
 use std::{
     io::{Read, Write, Seek, SeekFrom},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}},
     time::{Duration, Instant},
 };
 use regex::Regex;
@@ -389,6 +389,13 @@ impl SoundCloud {
         serde_json::from_str(&bounded_text(response, MAX_JSON)?).map_err(|_| "Invalid SoundCloud catalog response".into())
     }
 
+    pub(crate) fn artist_image(&self, user: u64) -> Option<String> {
+        let url = api_url(&format!("/users/{user}"))?;
+        let owner: SearchUser = self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false)).ok()?;
+        let url = owner.avatar_url?;
+        (owner.id == user && allowed(&Url::parse(&url).ok()?)).then(|| url.replace("-large.", "-t500x500."))
+    }
+
     pub(crate) fn artist_tracks(&self, user: u64) -> Result<(String, Vec<oryva_core::client_track::Track>), String> {
         #[derive(Deserialize)]
         struct Results { collection: Vec<serde_json::Value> }
@@ -674,10 +681,11 @@ fn stage_hls_part(mut response: impl Read, expected: Option<u64>, deadline: Inst
     Ok(Some((part, size)))
 }
 
-pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool, limit: Option<Instant>, progressive: bool)
+pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool, limit: Option<Instant>, progressive: bool, progress: Option<&AtomicU8>)
     -> Result<crate::catalog::AudioFile, String> {
     let started = Instant::now();
     let deadline = (started + Duration::from_secs(60)).min(limit.unwrap_or(started + Duration::from_secs(60)));
+    crate::catalog::report_load_progress(progress, 15);
     let mut media = None;
     for _ in 0..3 {
         let response = hls_response(&client, url, deadline, cancelled)?;
@@ -690,6 +698,7 @@ pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &A
     }
     let (mut media, map, duration) = media.ok_or("SoundCloud HLS playlist nests too deep")?;
     crate::catalog::playback_debug(format_args!("stage=sc_hls_playlist segments={}", media.len()));
+    crate::catalog::report_load_progress(progress, 20);
     let mut output = tempfile::Builder::new().prefix("oryva-hls-").suffix(suffix).tempfile()
         .map_err(|_| "Cannot create SoundCloud HLS audio")?;
     // A mapped AAC VOD can be decoded with just init + the first fragment.
@@ -698,9 +707,17 @@ pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &A
         && let Some(duration) = duration {
         Some((media.split_off(2), duration))
     } else { None };
-    let total = append_hls(&client, &media, output.as_file_mut(), 0, deadline, cancelled, |_| Ok(()))?;
+    let segment_count = media.len().max(1);
+    let mut completed = 0usize;
+    let total = append_hls(&client, &media, output.as_file_mut(), 0, deadline, cancelled, |_| {
+        completed += 1;
+        let percent = 20u8.saturating_add((completed.min(segment_count) * 65 / segment_count) as u8);
+        crate::catalog::report_load_progress(progress, percent);
+        Ok(())
+    })?;
     remaining(deadline, cancelled)?;
     crate::streaming::validate_audio_file(output.path()).map_err(|error| format!("SoundCloud HLS unsupported audio: {error}"))?;
+    crate::catalog::report_load_progress(progress, 89);
     let stream = tail.map(|(parts, duration)| crate::catalog::AudioStream::Hls(
         HlsAudio::new(client, parts, duration, total)));
     crate::catalog::playback_debug(format_args!("stage=sc_hls_ready bytes={total} streaming={} elapsed_ms={}", stream.is_some(), started.elapsed().as_millis()));

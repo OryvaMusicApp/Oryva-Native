@@ -55,9 +55,24 @@ pub fn fetch_artwork(
         .redirect(if conditional.is_some() { Policy::none() } else { Policy::default() })
         .build().ok())
     else { return plain(); };
-    let mut request = client.get(url);
-    if let Some(header) = &conditional { request = request.header(header, validator); }
-    let response = request.send().map_err(|_| "Cover request failed")?;
+    let request = || {
+        let mut request = client.get(url);
+        if let Some(header) = &conditional { request = request.header(header, validator); }
+        request
+    };
+    // Recover a dropped connection once, within the original time budget.
+    // Never immediately repeat rate limits, redirects or permanent HTTP errors.
+    let started = std::time::Instant::now();
+    let response = match request().send() {
+        Ok(response) => response,
+        Err(e) if !e.is_timeout() && !e.is_builder() && !e.is_redirect()
+            && started.elapsed() < Duration::from_secs(12) => {
+            std::thread::sleep(Duration::from_millis(180));
+            request().timeout(Duration::from_secs(3)).send().map_err(|_| "Cover request failed after retry")?
+        }
+        Err(e) if e.is_timeout() => return Err("Cover request timed out".into()),
+        Err(_) => return Err("Cover request failed".into()),
+    };
     match response.status() {
         StatusCode::NOT_MODIFIED if conditional.is_some() => return Ok(None),
         StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER |
@@ -253,6 +268,10 @@ fn conditional_get_round_trips_only_owner_scoped_validators() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/image?synthetic=1", server.local_addr().unwrap());
     let worker = std::thread::spawn(move || {
+        let (mut dropped, _) = server.accept().unwrap();
+        dropped.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = dropped.read(&mut [0; 512]).unwrap();
+        drop(dropped);
         for conditional in [false, true] {
             let (mut stream, _) = server.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

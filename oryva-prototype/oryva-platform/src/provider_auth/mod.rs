@@ -1,8 +1,10 @@
-//! Desktop provider accounts. Credentials stay in the OS vault, scoped to
+//! Native provider accounts. Credentials stay in the OS vault, scoped to
 //! both the Oryva backend/user and the provider, never in player snapshots.
 mod callback;
 mod spotify;
 pub(crate) mod youtube;
+mod youtube_config;
+mod youtube_sync;
 
 use crate::{KeyringAdapter, KeyringImpl};
 use reqwest::{StatusCode, blocking::Client, redirect::Policy};
@@ -73,7 +75,7 @@ impl Registration {
     }
 
     pub fn youtube(path: &Path) -> Result<Self, Error> {
-        // Only accept desktop client credentials. In particular, never use
+        // Only accept installed app credentials. In particular, never use
         // endpoints supplied by a downloaded configuration file.
         #[derive(Deserialize)]
         struct Desktop {
@@ -93,6 +95,8 @@ impl Registration {
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct Tokens {
     #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
     scope: Option<String>,
     access_token: String,
     #[serde(default)]
@@ -102,6 +106,12 @@ struct Tokens {
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tv_revision: Option<u64>,
+    #[serde(default)]
+    tv_dirty: bool,
+    #[serde(default)]
+    youtube_tv: bool,
     registration: Registration,
     tokens: Tokens,
     issued: u64,
@@ -243,7 +253,7 @@ fn display_name(user: &Value, fields: &[&str]) -> Option<String> {
 /// One operation per card. Cancellation and the final vault mutation have
 /// a single winner, including when a Oryva account changes mid-request.
 pub struct Attempt {
-    activation: std::sync::Mutex<Option<String>>,
+    activation: std::sync::Mutex<Option<(String, String)>>,
     provider: Provider,
     entry: String,
     vault: Box<dyn KeyringAdapter>,
@@ -318,6 +328,20 @@ impl Attempt {
     pub fn disconnect(&self) -> Result<(), Error> {
         let gate = self.gate();
         let _guard = gate.lock().map_err(|_| Error::Vault)?;
+        let revoke = if self.provider == Provider::Youtube {
+            self.load().ok().flatten().filter(|s| s.youtube_tv)
+        } else {
+            None
+        };
+        self.delete_locked()?;
+        drop(_guard);
+        if let Some(session) = revoke {
+            session.revoke_tv();
+        }
+        Ok(())
+    }
+
+    fn delete_locked(&self) -> Result<(), Error> {
         self.finish()?;
         self.vault
             .delete_password(SERVICE, &self.entry)
@@ -336,6 +360,9 @@ impl Attempt {
         let tokens = exchange(&http, self.provider, &registration, Some(&grant), "")?;
         self.check()?;
         let session = Session {
+            tv_revision: None,
+            tv_dirty: false,
+            youtube_tv: false,
             registration,
             tokens,
             issued: now(),
@@ -367,9 +394,15 @@ impl Attempt {
         let Some(mut session) = self.load()? else {
             return Ok(None);
         };
+        if session.youtube_tv && session.tokens.access_token.is_empty() {
+            return Ok(None);
+        }
         self.check()?;
         let http = http()?;
         if session.issued.saturating_add(session.tokens.expires_in) > now() + 60 {
+            if self.provider == Provider::Youtube && session.youtube_tv {
+                return Ok(Some("YouTube".into()));
+            }
             match self.account_name(&http, &session) {
                 Err(Error::Expired) => {}
                 result => return result.map(Some),
@@ -381,16 +414,12 @@ impl Attempt {
             return Err(Error::Expired);
         }
         self.check()?;
-        session.tokens = exchange(
-            &http,
-            self.provider,
-            &session.registration,
-            None,
-            &session.tokens.refresh_token,
-        )?;
-        session.issued = now();
+        self.refresh_locked(&http, &mut session)?;
         // Preserve rotated refresh tokens even on subsequent profile failure.
         self.store_locked(&session)?;
+        if self.provider == Provider::Youtube && session.youtube_tv {
+            return Ok(Some("YouTube".into()));
+        }
         self.account_name(&http, &session).map(Some)
     }
 }
@@ -421,6 +450,31 @@ mod tests {
     }
 
     #[test]
+    fn youtube_mode_survives_restart_and_old_grants_default_to_google() {
+        let vault = Vault::default();
+        let job = || Attempt {
+            vault: Box::new(vault.clone()),
+            ..Attempt::new(Provider::Youtube, "liner:fixture")
+        };
+        let legacy = r#"{"registration":{"client_id":"fixture"},"tokens":{"access_token":"synthetic","expires_in":3600},"issued":1}"#;
+        vault.set_password(SERVICE, &job().entry, legacy).unwrap();
+        let mut session = job().load().unwrap().unwrap();
+        assert!(!session.youtube_tv);
+        session.youtube_tv = true;
+        session.issued = now();
+        session.tokens.refresh_token = "synthetic-refresh".into();
+        job().save(&session).unwrap();
+        assert!(job().load().unwrap().unwrap().youtube_tv);
+        assert_eq!(job().restore(), Ok(Some("YouTube".into())));
+        session.tokens.access_token.clear();
+        session.tokens.refresh_token.clear();
+        session.tv_revision = Some(7);
+        session.tv_dirty = true;
+        job().save(&session).unwrap();
+        assert_eq!(job().restore(), Ok(None));
+    }
+
+    #[test]
     fn youtube_page_and_disconnect_are_scoped_to_the_current_owner() {
         let vault = Vault::default();
         let job = |owner| Attempt {
@@ -430,11 +484,15 @@ mod tests {
         let first = job("liner:first");
         let second = job("liner:second");
         let mut session = Session {
+            tv_revision: None,
+            tv_dirty: false,
+            youtube_tv: false,
             registration: Registration {
                 client_id: "fixture".into(),
                 client_secret: String::new(),
             },
             tokens: Tokens {
+                token_type: None,
                 scope: None,
                 access_token: "fixture".into(),
                 refresh_token: String::new(),
@@ -464,8 +522,12 @@ mod tests {
             ..Attempt::new(provider, owner)
         };
         let session = Session {
+            tv_revision: None,
+            tv_dirty: false,
+            youtube_tv: false,
             registration: Registration::yandex("0123456789abcdef0123456789abcdef").unwrap(),
             tokens: Tokens {
+                token_type: None,
                 scope: None,
                 access_token: "fixture".into(),
                 refresh_token: String::new(),

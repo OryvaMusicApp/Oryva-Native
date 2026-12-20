@@ -7,7 +7,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -94,15 +94,39 @@ impl Drop for Card {
 
 #[derive(Default)]
 struct Accounts {
+    commands: Option<mpsc::Sender<crate::account::Command>>,
     retry_session: Option<String>,
     owner: Option<String>,
     cards: HashMap<Provider, Card>,
+}
+
+pub(crate) fn sync_tv(
+    commands: &mpsc::Sender<crate::account::Command>,
+    owner: &str,
+    disconnect: bool,
+) -> Result<Option<u64>, Error> {
+    if !Attempt::shared_tv_enabled() {
+        return Ok(None);
+    }
+    let (result, rx) = mpsc::sync_channel(1);
+    commands
+        .send(crate::account::Command::YoutubeSync {
+            owner: owner.to_owned(),
+            disconnect,
+            result,
+        })
+        .map_err(|_| Error::Cancelled)?;
+    rx.recv().map_err(|_| Error::Cancelled)?
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Controller(Rc<RefCell<Accounts>>);
 
 impl Controller {
+    pub fn check_youtube(&self, ui: &MainWindow) {
+        self.start(ui, Provider::Youtube, Action::Restore, String::new());
+    }
+
     pub fn youtube_connected(&self, owner: Option<&str>) -> bool {
         let accounts = self.0.borrow();
         owner.is_some()
@@ -113,9 +137,15 @@ impl Controller {
                 .is_some_and(|c| c.name.is_some())
     }
 
-    pub fn set_owner(&self, ui: &MainWindow, owner: Option<&str>) {
+    pub fn set_owner(
+        &self,
+        ui: &MainWindow,
+        owner: Option<&str>,
+        commands: Option<mpsc::Sender<crate::account::Command>>,
+    ) {
         if self.0.borrow().owner.as_deref() != owner {
             *self.0.borrow_mut() = Accounts {
+                commands,
                 owner: owner.map(str::to_owned),
                 ..Default::default()
             };
@@ -160,7 +190,7 @@ impl Controller {
                 accounts.retry_session = Some(session.to_string());
                 drop(accounts);
                 ui.global::<Settings>().set_youtube_notice(true);
-                if Attempt::youtube_device_configured() {
+                if Attempt::youtube_device_flow() {
                     this.start(&ui, Provider::Youtube, Action::SignIn, String::new());
                 } else {
                     this.publish(&ui);
@@ -192,20 +222,23 @@ impl Controller {
         });
         settings.on_open_provider_setup({
             let weak = ui.as_weak();
+            let this = self.clone();
             move || {
                 let Some(ui) = weak.upgrade() else { return };
                 let settings = ui.global::<Settings>();
+                let activation = settings.get_activation_code();
                 let url = match selected(&ui) {
-                    _ if settings.get_youtube_notice()
-                        && !settings.get_activation_code().is_empty() =>
-                    {
-                        format!(
-                            "https://www.google.com/device?user_code={}",
-                            settings.get_activation_code()
-                        )
-                    }
-                    Some(Provider::Youtube) => {
-                        "https://console.cloud.google.com/auth/clients".into()
+                    _ if settings.get_youtube_notice() && !activation.is_empty() => {
+                        let accounts = this.0.borrow();
+                        let Some(url) = accounts
+                            .cards
+                            .get(&Provider::Youtube)
+                            .and_then(|card| card.pending.as_ref())
+                            .and_then(|(_, job)| job.activation_url())
+                        else {
+                            return;
+                        };
+                        url
                     }
                     Some(Provider::Yandex) => "https://oauth.yandex.ru/".into(),
                     _ => return,
@@ -214,9 +247,15 @@ impl Controller {
                 let page = selected(&ui);
                 let _ = slint::spawn_local(async move {
                     if blocking::unblock(move || webbrowser::open(&url).is_err()).await {
-                        if let Some(ui) = weak.upgrade().filter(|ui| selected(ui) == page) {
-                            ui.global::<Settings>()
-                                .set_oauth_message(error_text(Error::Browser).into());
+                        if let Some(ui) = weak.upgrade() {
+                            let settings = ui.global::<Settings>();
+                            if !activation.is_empty()
+                                && settings.get_activation_code() == activation
+                            {
+                                settings.set_youtube_error(error_text(Error::Browser).into());
+                            } else if activation.is_empty() && selected(&ui) == page {
+                                settings.set_oauth_message(error_text(Error::Browser).into());
+                            }
                         }
                     }
                 });
@@ -250,6 +289,10 @@ impl Controller {
                 };
                 if card.pending.is_some() {
                     card.cancel();
+                    if provider == Provider::Youtube && card.pending.is_none() {
+                        ui.global::<Settings>().set_youtube_notice(false);
+                        accounts.retry_session = None;
+                    }
                     drop(accounts);
                     this.publish(&ui);
                 } else if !ui.global::<Auth>().get_busy() && !ui.global::<Auth>().get_locked() {
@@ -283,16 +326,19 @@ impl Controller {
         let mut accounts = self.0.borrow_mut();
         let Some(owner) = &accounts.owner else { return };
         let job = Arc::new(Attempt::new(provider, owner));
+        let owner = owner.clone();
+        let commands = accounts.commands.clone();
         let card = accounts.cards.entry(provider).or_default();
         if card.pending.is_some() {
             return;
         }
+        card.error = None;
         card.pending = Some((action, job.clone()));
-        drop(accounts);
-        if provider == Provider::Youtube
+        let device = provider == Provider::Youtube
             && action == Action::SignIn
-            && Attempt::youtube_device_configured()
-        {
+            && Attempt::youtube_device_flow();
+        drop(accounts);
+        if device {
             ui.global::<Settings>().set_youtube_notice(true);
         }
         self.publish(ui);
@@ -301,25 +347,42 @@ impl Controller {
         let _ = slint::spawn_local(async move {
             let worker = job.clone();
             let notify = weak.clone();
-            let result = blocking::unblock(move || match action {
-                Action::Restore => worker.restore(),
-                Action::Disconnect => worker.disconnect().map(|()| None),
-                Action::SignIn
-                    if provider == Provider::Youtube && Attempt::youtube_device_configured() =>
-                {
-                    worker
-                        .sign_in_device(|| {
-                            let _ = notify.upgrade_in_event_loop(|ui| {
-                                ui.global::<Settings>().invoke_refresh_provider()
-                            });
-                        })
-                        .map(Some)
-                }
-                Action::SignIn => {
-                    let registration = registration(provider, &id)?;
-                    worker
-                        .sign_in(registration, |url| webbrowser::open(url).is_ok())
-                        .map(Some)
+            let result = blocking::unblock(move || {
+                let sync = |disconnect| match &commands {
+                    Some(tx) if provider == Provider::Youtube => sync_tv(tx, &owner, disconnect),
+                    _ => Ok(None),
+                };
+                match action {
+                    Action::Restore => {
+                        // A temporarily unavailable Worker must not block local playback.
+                        let _ = sync(false);
+                        worker.restore()
+                    }
+                    Action::Disconnect => {
+                        sync(true)?;
+                        worker.disconnect().map(|()| None)
+                    }
+                    Action::SignIn if device => {
+                        let revision = sync(false)?;
+                        let name = worker.sign_in_device_at(
+                            || {
+                                let _ = notify.upgrade_in_event_loop(|ui| {
+                                    ui.global::<Settings>().invoke_refresh_provider()
+                                });
+                            },
+                            revision,
+                        )?;
+                        if revision.is_some() {
+                            sync(false)?;
+                        }
+                        Ok(Some(name))
+                    }
+                    Action::SignIn => {
+                        let registration = registration(provider, &id)?;
+                        worker
+                            .sign_in(registration, |url| webbrowser::open(url).is_ok())
+                            .map(Some)
+                    }
                 }
             })
             .await;
@@ -355,6 +418,9 @@ impl Controller {
                 }
                 if selected(&ui) == Some(provider) || provider == Provider::Youtube {
                     this.publish(&ui);
+                }
+                if retry.is_some() {
+                    ui.global::<Settings>().set_youtube_declined(true);
                 }
                 resume_blocked(&ui, retry);
             }
@@ -418,9 +484,6 @@ impl Controller {
         settings.set_provider_setup(
             button == "Sign in"
                 && match provider {
-                    Some(Provider::Youtube) => {
-                        !Attempt::youtube_device_configured() && youtube_client_path().is_none()
-                    }
                     Some(Provider::Yandex) => std::env::var_os("ORYVA_YANDEX_CLIENT_ID").is_none(),
                     _ => false,
                 },
@@ -437,32 +500,13 @@ fn resume_blocked(ui: &MainWindow, retry: Option<String>) {
     }
 }
 
-fn youtube_client_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("ORYVA_YOUTUBE_CLIENT_JSON")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            let home = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" })?;
-            let path = std::path::PathBuf::from(home).join(".oryva-native/youtube-client.json");
-            path.is_file().then_some(path)
-        })
-}
-
 fn registration(provider: Provider, id: &str) -> Result<Registration, Error> {
     match provider {
         Provider::Spotify => Ok(Registration::spotify()),
         Provider::Yandex => Registration::yandex(
             &std::env::var("ORYVA_YANDEX_CLIENT_ID").unwrap_or_else(|_| id.to_owned()),
         ),
-        Provider::Youtube => {
-            let path = youtube_client_path()
-                .or_else(|| {
-                    rfd::FileDialog::new()
-                        .add_filter("Google OAuth Desktop", &["json"])
-                        .pick_file()
-                })
-                .ok_or(Error::Cancelled)?;
-            Registration::youtube(&path)
-        }
+        Provider::Youtube => Registration::youtube_desktop(),
     }
 }
 
@@ -471,7 +515,7 @@ fn error_text(error: Error) -> &'static str {
         Error::Browser => "Could not open the browser.",
         Error::Port => "The sign-in port is busy.",
         Error::Timeout | Error::Expired => "Session expired. Sign in again.",
-        Error::Configuration => "Check the OAuth client settings.",
+        Error::Configuration => "Sign-in is unavailable in this build.",
         Error::Network => "Unable to reach the server. Please check your connection.",
         Error::Vault => "Check your system keyring.",
         Error::Forbidden => "Access denied. Check app permissions.",

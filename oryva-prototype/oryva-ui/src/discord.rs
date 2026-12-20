@@ -140,11 +140,12 @@ fn sample(at_ms: u64, device: DeviceInput, prefs: &DiscordPreferences) -> Option
             let state = match local.status {
                 Status::Playing => PresenceState::Playing,
                 Status::Paused => PresenceState::Paused,
+                Status::Loading if !local.track.id.is_empty() => PresenceState::Loading,
                 _ => return None,
             };
             let presence = Presence {
                 device: "local".into(),
-                duration_secs: (local.duration_ms.max(local.track.duration_ms).max(0.0) / 1000.) as u64,
+                duration_secs: (if local.duration_ms > 0. { local.duration_ms } else { local.track.duration_ms } / 1000.) as u64,
                 track: local.track,
                 state,
                 prefs: prefs.clone(),
@@ -212,19 +213,61 @@ fn enrich(state: &State, mut track: Track) -> Track {
     track
 }
 
+fn primary_artist(track: &Track) -> Option<&str> {
+    track.artist_id.as_deref().filter(|id| !id.is_empty() && *id != "unknown")
+        .or_else(|| track.artist_list.as_ref()?.first()?.id.as_deref())
+        .filter(|id| !id.is_empty() && *id != "unknown")
+}
+
+fn badge_id<'a>(state: &'a State, track: &'a Track) -> Option<&'a str> {
+    primary_artist(track).or_else(|| primary_artist(state.track(state.desktop.index_of(&track.id)?)?))
+}
+
 fn artist_badge(state: &State, track: &Track) -> String {
-    let artist_id = track.artist_id.as_deref().or_else(|| {
-        state
-            .desktop
-            .index_of(&track.id)
-            .and_then(|index| state.track(index))
-            .and_then(|local| local.artist_id.as_deref())
-    });
+    let artist_id = badge_id(state, track);
     state
         .saved_artists
         .iter()
         .find(|row| Some(row.id.as_str()) == artist_id)
         .map_or(String::new(), |row| row.cover_url.to_string())
+}
+
+// One public lookup at a time. Cache misses as well as images and never
+// apply a late result to a different artist or account.
+#[derive(Default)]
+struct BadgeCache {
+    entries: std::collections::VecDeque<(String, String)>,
+    pending: Option<Receiver<(String, String)>>,
+}
+
+impl BadgeCache {
+    fn update(&mut self, state: &State, presence: &mut Presence) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(entry) => {
+                    if self.entries.len() >= 128 { self.entries.pop_front(); }
+                    self.entries.push_back(entry);
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !presence.prefs.artist_badge || !presence.badge.is_empty()
+            || presence.track.id.starts_with("local:") || presence.track.only_on_device.is_some()
+            || (presence.state == PresenceState::Paused && !presence.prefs.paused) { return; }
+        let Some(id) = badge_id(state, &presence.track) else { return };
+        if let Some((_, url)) = self.entries.iter().find(|(key, _)| key == id) {
+            presence.badge.clone_from(url);
+        } else if self.pending.is_none() && let Some(catalog) = state.catalog.clone() {
+            let id = id.to_owned();
+            let (send, receive) = mpsc::sync_channel(1);
+            if std::thread::Builder::new().name("oryva-discord-badge".into()).spawn(move || {
+                let url = catalog.artist_image(&id).unwrap_or_default();
+                let _ = send.send((id, url));
+            }).is_ok() { self.pending = Some(receive); }
+        }
+    }
 }
 
 /// What integrations see right now: (device, track id, transport state).
@@ -274,13 +317,30 @@ fn activity(
     duration: u64,
     badge: &str,
 ) -> Value {
-    if track.id.starts_with("local:")
-        || track.only_on_device.is_some()
+    if track.only_on_device.is_some()
         || (state == PresenceState::Paused && !p.paused)
     {
         return Value::Null;
     }
-    let (artist, title) = (text(&track.artists), text(&track.title));
+    let local = track.id.starts_with("local:");
+    let metadata = |value: &str| {
+        let value = text(value);
+        if local && (value.starts_with(['/', '\\']) || value.contains(":\\")
+            || value.contains(":/") || value.starts_with("~/") || value.starts_with("../"))
+        {
+            String::new()
+        } else {
+            value
+        }
+    };
+    let mut artist = metadata(&track.artists);
+    if artist.is_empty() {
+        artist = text(&track.artist_list.iter().flatten().map(|a| metadata(&a.name))
+            .filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", "));
+    }
+    if artist.is_empty() { artist = "Unknown Artist".into(); }
+    let mut title = metadata(&track.title);
+    if title.is_empty() { title = "Unknown Title".into(); }
     let (name, mode) = match p.format {
         1 => (artist.clone(), 1),
         2 => (title.clone(), 2),
@@ -302,31 +362,40 @@ fn activity(
         let field = if mode == 2 { &mut details } else { &mut state_text };
         *field = paused_text(field);
     }
-    let mut a = json!({"type":2, "name":text(&name), "details":text(&details),
-        "state":text(&state_text), "status_display_type":mode});
+    let field = |s: &str| {
+        let mut value = text(s);
+        if value.chars().count() == 1 { value.push(' '); }
+        value
+    };
+    let mut a = json!({"type":2, "name":field(&name), "details":field(&details),
+        "state":field(&state_text), "status_display_type":mode});
     if p.timeline && state == PresenceState::Playing && duration > 0 {
         a["timestamps"] = json!({"start":start,"end":start.saturating_add(duration)});
     }
     // Never pass local paths, signed URLs or account-specific query strings to Discord.
-    let public = |url: &str| url.starts_with("https://") && !url.contains(['?', '#', '@']);
-    if p.artwork && public(&track.cover_url) {
+    let public = |url: &str| url.len() <= 256 && url.starts_with("https://")
+        && !url.contains(['?', '#', '@']) && url::Url::parse(url).is_ok();
+    if local && p.artwork {
+        a["assets"]["large_image"] = json!("https://avatars.githubusercontent.com/u/368020446");
+        a["assets"]["large_text"] = json!("Oryva");
+    } else if !local && p.artwork && public(&track.cover_url) {
         a["assets"]["large_image"] = json!(track.cover_url);
         a["assets"]["large_text"] = json!(
             track
                 .album
                 .as_ref()
-                .map(|album| text(&album.title))
-                .unwrap_or(title)
+                .map(|album| field(&album.title)).filter(|s| !s.is_empty())
+                .unwrap_or_else(|| field(&title))
         );
     }
-    if p.artist_badge && public(badge) {
+    if !local && p.artist_badge && public(badge) {
         a["assets"]["small_image"] = json!(badge);
-        a["assets"]["small_text"] = json!(artist);
+        a["assets"]["small_text"] = json!(field(&artist));
     }
     let mut buttons = vec![];
-    if p.listen_button {
+    if p.listen_button && !track.id.is_empty() {
         buttons.push(
-            json!({"label":"Oryva on GitHub","url":"https://github.com/OryvaMusicApp/oryvas-app"}),
+            json!({"label":"Oryva on GitHub","url":"https://github.com/OryvaMusicApp/oryva-app"}),
         );
     }
     if p.download_button {
@@ -459,15 +528,18 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let mut previous: Option<Sample> = None;
     let mut avatar_slot = 0;
     let mut avatar_loaded = false;
+    let mut badges = BadgeCache::default();
     timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
         let mut borrowed = state.borrow_mut();
         let state = &mut *borrowed;
-        let enabled = state.desktop.player.preferences.discord.enabled;
+        let enabled = state.desktop.player.preferences.discord.enabled
+            && !state.session_restore_error && !ui.global::<crate::Auth>().get_locked();
         let current_owner = state.desktop.account_owner();
         if !enabled || owner.as_deref() != current_owner {
             worker = None;
+            badges = BadgeCache::default();
             previous = None;
             start = 0;
             owner = current_owner.map(str::to_owned);
@@ -511,11 +583,14 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 avatar_loaded = true;
             }
         }
-        let next = active_sample(state);
+        let mut next = active_sample(state);
+        if !settings.get_discord_user().is_empty() && let Some(sample) = &mut next {
+            badges.update(state, &mut sample.presence);
+        }
         let changed = should_send(previous.as_ref(), next.as_ref());
         if changed {
             start = next.as_ref().map_or(0, |next| {
-                (next.at_ms / 1000).saturating_sub((next.position_ms / 1000.) as u64)
+                (next.at_ms / 1000).saturating_sub(((next.position_ms / 1000.) as u64).min(next.presence.duration_secs))
             });
         }
         let value = match &next {
@@ -591,6 +666,26 @@ mod tests {
     }
 
     #[test]
+    fn loading_card_uses_artist_credits_and_electron_buttons_without_timeline() {
+        let track = Track {
+            id: "fixture".into(), title: "X".into(),
+            artist_list: Some(vec![oryva_core::client_track::ArtistCredit {
+                id: Some("UCfixture".into()), name: "Guest".into(),
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(primary_artist(&track), Some("UCfixture"));
+        let prefs = DiscordPreferences::default();
+        let next = sample(0, DeviceInput::Local(local(Status::Loading, track, 0., 120_000.)), &prefs).unwrap();
+        let card = activity(&next.presence.track, &prefs, next.presence.state, 10, 120, "");
+        assert!(card.get("timestamps").is_none());
+        assert_eq!(card["state"], "Guest");
+        assert_eq!(card["details"], "X ");
+        assert_eq!(card["buttons"][0]["url"], "https://github.com/OryvaMusicApp/oryva-app");
+        assert_eq!(card["buttons"][1]["label"], "Get Oryva");
+    }
+
+    #[test]
     fn pause_marker_is_preserved_in_all_formats() {
         let track = Track { title: "x".repeat(160), artists: "y".repeat(160), ..Default::default() };
         for format in 0..5 {
@@ -605,7 +700,7 @@ mod tests {
 
     #[test]
     fn paused_format_and_private_artwork() {
-        let mut track = Track {
+        let track = Track {
             title: "Test".into(),
             artists: "Example".into(),
             cover_url: "https://example.invalid/a?signature=private".into(),
@@ -624,7 +719,27 @@ mod tests {
             activity(&track, &prefs, PresenceState::Playing, 10, 90, "")["timestamps"]["end"],
             100
         );
-        track.id = "local:test".into();
+    }
+
+    #[test]
+    fn local_tracks_publish_metadata_without_file_references() {
+        let mut track = track("local:test", "Test", "Example", 90_000.);
+        track.cover_url = "local-cover:local:test".into();
+        let prefs = DiscordPreferences { format: 0, timeline: true, paused: true, artist_badge: true, ..Default::default() };
+        let card = activity(&track, &prefs, PresenceState::Playing, 10, 90, "https://example.invalid/avatar");
+        assert_eq!(card["details"], "Test");
+        assert_eq!(card["state"], "Example");
+        assert_eq!(card["timestamps"]["end"], 100);
+        assert_eq!(card["assets"], json!({"large_image":"https://avatars.githubusercontent.com/u/368020446","large_text":"Oryva"}));
+        assert!(!card.to_string().contains("local:test"));
+        let hidden = DiscordPreferences { artwork: false, ..prefs.clone() };
+        assert!(activity(&track, &hidden, PresenceState::Playing, 10, 90, "").get("assets").is_none());
+        let paused = activity(&track, &prefs, PresenceState::Paused, 10, 90, "");
+        assert!(paused.get("timestamps").is_none() && !paused.is_null());
+        track.title = "/private/fixture.flac".into();
+        track.artists = r"C:\private\fixture".into();
+        assert!(!activity(&track, &prefs, PresenceState::Playing, 10, 90, "").to_string().contains("private"));
+        track.only_on_device = Some("Other device".into());
         assert!(activity(&track, &prefs, PresenceState::Playing, 10, 90, "").is_null());
     }
 

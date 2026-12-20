@@ -91,9 +91,22 @@ export component PlayerFrame inherits Rectangle {
     }
     for side in [false, true]: Rectangle {
         x: side ? parent.width - self.width : 0px; y: 48px;
-        width: 6px; height: parent.height - 54px; background: root.shade;
+        width: 6px; height: parent.height - 72px; background: root.shade;
     }
-    Rectangle { y: parent.height - 6px; height: 6px; background: root.shade; }
+    // The inner curve follows the 24px window corner, inset by the 6px rim.
+    Path {
+        x: 0px; y: parent.height - 24px; width: root.width; height: 24px;
+        viewbox-width: root.w; viewbox-height: 24; fill: root.shade;
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: 6; y: 0; }
+        CubicTo { control-1-x: 6; control-1-y: 9.94; control-2-x: 14.06; control-2-y: 18; x: 24; y: 18; }
+        LineTo { x: root.w - 24; y: 18; }
+        CubicTo { control-1-x: root.w - 14.06; control-1-y: 18; control-2-x: root.w - 6; control-2-y: 9.94; x: root.w - 6; y: 0; }
+        LineTo { x: root.w; y: 0; }
+        LineTo { x: root.w; y: 24; }
+        LineTo { x: 0; y: 24; }
+        Close {}
+    }
 }
 
 export component QualityMenu inherits Rectangle {

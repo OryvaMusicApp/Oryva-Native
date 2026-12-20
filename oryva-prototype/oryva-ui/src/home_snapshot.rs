@@ -123,6 +123,7 @@ impl HomeSnapshot {
                         Some(format!("{base}/300x300bb.{extension}"))
                     }).unwrap_or_else(|| song.artwork_url100.clone());
                     TrendRow {
+                        origin: recording.map(|r| crate::track_origin(&r.id)).unwrap_or_default(),
                         rank: position as i32 + 1,
                         title: song.name.as_str().into(),
                         artist: song.artist_name.as_str().into(),
@@ -138,6 +139,7 @@ impl HomeSnapshot {
             ModelRc::new(VecModel::from(rows))
         };
         let releases = snapshot.releases.iter().map(|release| ShelfRow {
+            origin: Default::default(),
             title: release.title.as_str().into(),
             subtitle: release.artist.as_str().into(),
             metadata: release.release_date.as_str().into(),
@@ -151,6 +153,7 @@ impl HomeSnapshot {
                 .flat_map(|feed| &feed.items).collect();
             items.sort_by_key(|item| std::cmp::Reverse(item.play_count));
             let rows = items.into_iter().map(|item| ShelfRow {
+                origin: crate::track_origin(&item.track.id),
                 title: item.track.title.as_str().into(),
                 subtitle: item.track.artists.iter().map(|artist| artist.name.as_str())
                     .collect::<Vec<_>>().join(", ").into(),

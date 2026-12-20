@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Oryva Native 2.0.0 (Dev)
+Name=Oryva Native
 Comment=Oryva music player
 Comment[ru]=Музыкальный плеер Oryva
 Exec=oryva-native

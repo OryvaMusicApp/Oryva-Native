@@ -60,7 +60,7 @@ pub struct Exclusions {
     artists: HashSet<String>,
 }
 
-fn name_key(name: &str) -> String {
+pub(super) fn name_key(name: &str) -> String {
     let normalized = icu_normalizer::ComposingNormalizer::new_nfc().normalize(name);
     oryva_core::player_state::Preferences::recommendation_artist_key(&normalized)
 }

@@ -1,4 +1,4 @@
-import { LineEdit, ScrollView, Slider, ListView } from "std-widgets.slint";
+import { ScrollView, ListView } from "std-widgets.slint";
 import { ChromeButton, Shell, Theme } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption, LoginField } from "login.slint";
 import { OryvaMenu, MenuItem } from "menu.slint";
@@ -7,21 +7,38 @@ import { AppearancePicker } from "appearance-picker.slint";
 
 export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Account, Storage, About }
 export enum AccountDialog { Closed, Email, Password, Delete }
+import { TrackOrigin, SourceLine } from "source-badge.slint";
+export struct HiddenItem {
+    origin: TrackOrigin,
+    key: string, title: string, artists: string, primary-name: string, artist-id: string,
+    album-id: string, album-title: string, cover-slot: int, cover-url: string,
+}
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
-export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, ConnectAccount }
+export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
-export enum SettingId { Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
+export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
-export struct ShortcutEntry { action: ShortcutAction, scope: ShortcutScope, title: string, keys: [string], customized: bool, card-width: length }
+export struct ShortcutEntry { action: ShortcutAction, scope: ShortcutScope, title: string, keys: [string], customized: bool, card-width: length, failed: bool }
 export struct ShortcutRow { entries: [ShortcutEntry] }
 export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 
 export struct ImportChoice { original: string, candidate: string, detail: string, accepted: bool }
+export struct ImportPreview { title: string, artist: string, cover-slot: int, origin: TrackOrigin }
 export global Settings {
+    in property <[ImportPreview]> import-preview;
+    in property <[int]> import-artwork;
+    in property <int> import-total;
+    in property <int> import-selected;
+    in property <string> import-title;
+    in property <bool> import-single;
+    in property <int> import-cover;
+    in property <bool> import-complete;
+    in-out property <bool> import-also-like;
+    in property <float> import-fraction;
     in-out property <AccountDialog> account-dialog;
     in property <[ImportChoice]> import-choices;
     callback choose-match(int, bool);
@@ -37,6 +54,7 @@ export global Settings {
     in property <[SettingEntry]> overlay-entries;
     in property <[SettingEntry]> storage-entries;
     in property <[ShortcutRow]> shortcut-rows;
+    in property <[ShortcutAction]> global-failed;
     in property <[int]> shortcut-counts;
     in property <string> ui-font: "Inter";
     out property <string> shortcut-font: ui-font;
@@ -48,7 +66,10 @@ export global Settings {
     in property <bool> show-volume-keys: true;
     in property <bool> global-available;
     in property <bool> global-enabled;
-    in property <string> global-status: "System-wide shortcuts are unavailable on this platform.";
+    in property <string> global-status: "Shortcut unavailable";
+    in property <[{ action: ShortcutAction, label: string }]> portal-keys;
+    in property <bool> portal-configurable;
+    callback configure-portal();
     in property <string> query;
     in property <ShortcutAction> recording;
     in property <ShortcutScope> recording-scope;
@@ -77,6 +98,17 @@ export global Settings {
     in property <string> about-message;
     in property <bool> autoplay;
     in property <bool> resume;
+    in property <[HiddenItem]> hidden-tracks;
+    in property <[HiddenItem]> hidden-artists;
+    callback open-hidden(HiddenItem, bool);
+    in property <[string]> output-labels;
+    in property <[string]> output-ids;
+    in property <string> output-id;
+    in property <int> output-index;
+    callback refresh-outputs();
+    callback update-output();
+    callback choose-output(int);
+    callback manage-hidden(string, bool);
     in property <bool> pause-on-device-change;
     in property <bool> show-liked;
     in property <bool> show-local;
@@ -112,6 +144,7 @@ export global Settings {
     in property <int> cached-count;
     in property <string> freed-size;
     in property <[IntegrationRow]> youtube-rows;
+    in property <[IntegrationRow]> youtube-account-rows;
     in property <[IntegrationRow]> discord-display;
     in property <[IntegrationRow]> discord-buttons;
     in property <bool> show-presence;
@@ -122,7 +155,6 @@ export global Settings {
     in property <int> discord-format;
     in property <bool> also-like;
     in property <bool> sync-theme;
-    in property <bool> connect-account;
     in property <string> device-name;
     in property <string> pairing-code;
     in property <string> pairing-status;
@@ -167,6 +199,10 @@ export global Settings {
     in property <string> download-size;
     in property <string> download-status;
     in property <bool> download-likes;
+    in property <int> logout-downloads;
+    in property <bool> logout-youtube;
+    in property <bool> local-youtube-available;
+    callback set-logout-downloads(int);
     in property <int> download-limit;
     in property <float> music-fraction;
     callback change-option(IntegrationOption, bool);
@@ -224,6 +260,8 @@ export global Settings {
 }
 
 export component SettingButton inherits Rectangle {
+    in property <bool> wrap-label;
+    out property <length> label-height: caption.preferred-height;
     in property <string> label;
     in property <string> description: root.label;
     in property <bool> selected;
@@ -273,6 +311,7 @@ export component SettingButton inherits Rectangle {
         color: root.text-color;
         horizontal-alignment: root.left-aligned ? left : center;
         vertical-alignment: center; overflow: elide;
+        wrap: root.wrap-label ? word-wrap : no-wrap;
     }
     keys := FocusScope {
         enabled: root.enabled;
@@ -318,7 +357,8 @@ export component SettingSwitch inherits Rectangle {
     Rectangle {
         x: 1.5px + (root.width - root.height) * root.progress;
         width: 19px; height: 19px;
-        border-radius: 9.5px; background: white;
+        border-radius: 9.5px;
+        background: white;
 
         // Move both diagonals from a shared centre to the two arms of the tick.
         Rectangle {
@@ -391,6 +431,59 @@ component SettingCard inherits Rectangle {
     }
 }
 
+component HiddenCard inherits SettingCard {
+    in property <HiddenItem> entry;
+    in property <bool> artist;
+    in property <image> artwork;
+    callback navigate(bool);
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 12px; height: 56px;
+        cross-axis-alignment: center; spacing: 10px;
+        Rectangle {
+            width: 40px; height: 40px; border-radius: root.artist ? 20px : 8px;
+            background: Theme.hover; clip: true;
+            if root.artwork.width > 0: Image {
+                width: 100%; height: 100%; source: root.artwork; image-fit: cover;
+            }
+            if root.artwork.width == 0: Image {
+                width: 21px; height: 21px; colorize: Theme.secondary;
+                source: root.artist ? @image-url("icons/artists.svg") : @image-url("icons/music.svg");
+            }
+            TouchArea { mouse-cursor: pointer; clicked => { root.navigate(root.artist); } }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; min-width: 0px;
+            TouchArea {
+                height: 22px; mouse-cursor: pointer;
+                accessible-role: button; accessible-label: root.entry.title;
+                clicked => { root.navigate(root.artist); }
+                Text {
+                    width: 100%; height: 100%; horizontal-alignment: left;
+                    text: root.entry.title; color: Theme.foreground; font-size: 14px; font-weight: 500;
+                    overflow: elide; vertical-alignment: center; opacity: parent.has-hover ? 0.8 : 1;
+                }
+            }
+            if !root.artist && root.entry.artists != "": TouchArea {
+                height: 19px; mouse-cursor: pointer;
+                accessible-role: button; accessible-label: root.entry.primary-name;
+                clicked => { root.navigate(true); }
+                hidden-artist-line := SourceLine {
+                    origin: root.entry.origin;
+                    property <bool> hovered: parent.has-hover;
+                    Text {
+                        text: root.entry.artists; color: hidden-artist-line.hovered ? Theme.foreground : Theme.secondary;
+                        font-size: 12px; overflow: elide; vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        AccountButton {
+            width: Shell.mobile ? 110px : 144px; height: 32px; label: Language.t("Restore");
+            clicked => { Settings.manage-hidden(root.entry.key, root.artist); }
+        }
+    }
+}
+
 component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
@@ -420,6 +513,7 @@ component SettingRow inherits HorizontalLayout {
 }
 
 component SettingSelect inherits Rectangle {
+    in property <bool> audio-output;
     in property <string> label;
     in property <[string]> options;
     in property <int> selected;
@@ -430,7 +524,9 @@ component SettingSelect inherits Rectangle {
     border-radius: 10px; background: Theme.ink.transparentize(0.94);
     SettingButton {
         enabled: root.enabled;
-        label: root.selected >= 0 && root.options.length > root.selected ? Language.t(root.options[root.selected]) : "";
+        label: root.selected >= 0 && root.options.length > root.selected ?
+            (root.audio-output && root.selected > 0 ? root.options[root.selected] : Language.t(root.options[root.selected])) :
+            root.audio-output && Settings.output-id == "" ? Language.t("Default") : "—";
         description: root.label + ": " + self.label;
         icon: @image-url("icons/down.svg");
         trailing-icon: true;
@@ -440,11 +536,12 @@ component SettingSelect inherits Rectangle {
         clicked => { choices.show(); }
     }
     choices := OryvaMenu {
-        width: root.width;
+        scrollable: root.audio-output;
+        width: root.audio-output ? min(340px, Shell.window-width - 16px) : root.width;
         origin: root.absolute-position; anchor-x: 0px;
         anchor-y: root.height + 5px; trigger-height: root.height;
         for label[index] in root.options: MenuItem {
-            text: Language.t(label);
+            text: root.audio-output && index > 0 ? label : Language.t(label);
             icon: index == root.selected ? @image-url("icons/check.svg") : root.empty-icon;
             clicked => { root.chosen(index); choices.close(); }
         }
@@ -472,12 +569,18 @@ component ServiceCard inherits Rectangle {
     in property <string> subtitle;
     in property <bool> link;
     in property <bool> yandex;
-    height: 92px; border-radius: 16px; background: Theme.ink.transparentize(0.91);
+    in property <bool> youtube;
+    private property <bool> stacked: root.yandex ? self.width - 28px < 480px
+        : root.youtube && self.width - 28px < 210px + 16px + actions.preferred-width;
+    height: 92px + (self.stacked ? 16px + actions.height : 0px);
+    border-radius: 16px; background: root.youtube ? Theme.foreground.transparentize(0.93) : Theme.ink.transparentize(0.91);
     HorizontalLayout {
-        padding: 14px; spacing: 16px;
+        x: 14px; y: 14px; height: 64px; spacing: 16px;
+        width: max(0px, parent.width - 28px - (root.stacked || actions.width == 0px ? 0px : actions.width + 16px));
         Rectangle {
             width: 64px; height: 64px; border-radius: 14px;
-            background: root.yandex ? #171717 : Theme.ink.transparentize(0.92);
+            clip: true;
+            background: root.yandex ? (Theme.light ? white : #171717) : Theme.ink.transparentize(0.92);
             if root.avatar.width > 0: Image {
                 width: parent.width; height: parent.height; source: root.avatar; image-fit: cover;
             }
@@ -493,7 +596,14 @@ component ServiceCard inherits Rectangle {
                 if root.link: TouchArea { width: 92px; x: 0px; mouse-cursor: pointer; clicked => { Settings.open-about-link(3); } }
             }
         }
-        VerticalLayout { alignment: center; @children }
+    }
+    actions := HorizontalLayout {
+        width: root.stacked && root.yandex ? parent.width - 28px : self.preferred-width;
+        height: self.preferred-height;
+        x: parent.width - self.width - 14px;
+        y: root.stacked ? 94px : (92px - self.height) / 2;
+        spacing: 8px; cross-axis-alignment: center;
+        @children
     }
 }
 
@@ -504,6 +614,7 @@ component IntegrationRows inherits SettingCard {
         title: Language.t(row.title); description: Language.t(row.description);
         font-family: Settings.shortcut-font;
         glyph: !root.youtube ? @image-url("") :
+            row.option == IntegrationOption.LogoutYoutube ? @image-url("icons/logout.svg") :
             row.option == IntegrationOption.AccountPlayback ? @image-url("icons/play-circle.svg") :
             row.option == IntegrationOption.Prompt ? @image-url("icons/user-question.svg") : @image-url("icons/playlists.svg");
         if row.option == IntegrationOption.Format: SettingSelect {
@@ -530,7 +641,7 @@ component YoutubeAccount inherits VerticalLayout {
     private property <string> error: Settings.youtube-error != "" ? Settings.youtube-error : Settings.provider-message;
     spacing: 8px;
     ServiceCard {
-        logo: @image-url("icons/youtube.svg"); logo-size: 26px;
+        youtube: true; logo: @image-url("icons/youtube.svg"); logo-size: 26px;
         avatar: root.connected ? Settings.youtube-avatar : @image-url("");
         title: !root.connected ? Language.t("Not signed in") :
             Settings.youtube-name != "" ? Settings.youtube-name :
@@ -566,25 +677,19 @@ component YoutubeAccount inherits VerticalLayout {
         text: Language.t(root.error); color: Theme.secondary; font-family: Settings.shortcut-font;
         font-size: 13px; wrap: word-wrap;
     }
-    if Settings.provider-setup && !root.shared: SettingRow {
-        title: "Google Cloud · YouTube Data API v3";
-        description: Language.t("Choose the Desktop app OAuth JSON file when signing in.");
-        AccountButton {
-            width: 124px; height: 32px; label: "Google Cloud ↗";
-            clicked => { Settings.open-provider-setup(); }
-        }
-    }
 }
 
 export component ImportReview inherits VerticalLayout {
     spacing: 6px;
     Text { text: Language.t("Review Import") + " · " + Settings.import-choices.length; color: Theme.foreground; font-size: 15px; font-weight: 600; }
     HorizontalLayout {
-        height: 32px; spacing: 6px;
+        height: 40px; spacing: 6px;
         AccountButton { label: Language.t("Select all"); clicked => { Settings.choose-match(-1, true); } }
         AccountButton { label: Language.t("Deselect all"); clicked => { Settings.choose-match(-1, false); } }
     }
-    ListView {
+    Rectangle {
+        clip: true; vertical-stretch: 1;
+        ListView {
         for item[i] in Settings.import-choices: Rectangle {
             height: 134px;
             Rectangle {
@@ -593,9 +698,94 @@ export component ImportReview inherits VerticalLayout {
                 Text { x: parent.width - 102px; width: 92px; y: 14px; horizontal-alignment: right; text: item.detail; color: Theme.secondary; font-size: 12px; }
                 Text { x: 10px; y: 42px; width: parent.width - 20px; height: 36px; text: item.candidate; color: Theme.foreground; font-size: 13px; wrap: word-wrap; overflow: elide; }
                 HorizontalLayout {
-                    x: 10px; y: 84px; width: parent.width - 20px; height: 32px; spacing: 8px;
+                    x: 10px; y: 80px; width: parent.width - 20px; height: 40px; spacing: 8px;
                     AccountButton { primary: item.accepted; label: Language.t("Add"); clicked => { Settings.choose-match(i, true); } }
                     AccountButton { primary: !item.accepted; label: Language.t("Skip"); clicked => { Settings.choose-match(i, false); } }
+                }
+            }
+        }
+        }
+    }
+}
+
+component YandexAction inherits ActionButton {
+    in property <bool> secondary;
+    in property <length> column-width;
+    font-weight: 500; font-family: "Inter";
+    wrap-label: column-width > 0px;
+    width: self.wrap-label ? column-width : measure.preferred-width + 34px;
+    height: self.wrap-label ? max(42px, self.label-height + 20px) : 42px;
+    opacity: self.enabled ? 1 : 0.5;
+    background: self.secondary ? Theme.panel : Theme.light ? #18181b
+        : Theme.preset >= 2 && Theme.preset <= 7 ? Theme.heading-accent : #f4f4f4;
+    text-color: self.secondary ? Theme.foreground : Theme.light ? white : #0a0a0a;
+    measure := Text {
+        visible: false; text: root.label;
+        font-family: root.font-family; font-size: root.font-size; font-weight: root.font-weight;
+    }
+}
+
+component YandexAccount inherits Rectangle {
+    private property <ProviderAccount> account: Settings.yandex-account;
+    private property <bool> own-import: Settings.import-yandex && !Settings.import-from-link;
+    private property <bool> importing: self.own-import && Settings.import-busy;
+    private property <bool> matching: self.importing && !Settings.import-saving && Settings.import-fraction >= 0;
+    private property <bool> busy: self.account.busy || Settings.import-ready || Settings.import-busy;
+    private property <length> column: self.width - 28px >= 480px ? 0px :
+        self.account.connected ? (self.width - 36px) / 2 : self.width - 28px;
+    border-radius: 16px; background: Theme.foreground.transparentize(0.93);
+    height: body.preferred-height;
+    body := VerticalLayout {
+        ServiceCard {
+            yandex: true; background: transparent;
+            logo: @image-url("icons/settings-yandex.svg"); logo-size: 28px; tint: #ffde00;
+            avatar: root.account.connected ? root.account.avatar : @image-url("");
+            title: root.account.connected && root.account.name != "" ? root.account.name : Language.t("Yandex Music");
+            subtitle: Language.t(root.account.connecting ? "Waiting for Yandex sign-in…" : root.account.connected ? "Connected" : "Not signed in");
+            if root.account.connected: YandexAction {
+                column-width: root.column; label: Language.t("Import");
+                enabled: !root.busy;
+                clicked => { Settings.import-tracks(true, ""); }
+            }
+            YandexAction {
+                column-width: root.column; secondary: root.account.connected;
+                label: Language.t(root.importing ? "Cancel" : root.account.connected ? "Sign out" : "Sign in");
+                enabled: root.importing || (Settings.provider-ready && !Auth.locked && !Auth.busy && !root.busy);
+                clicked => { if root.importing { Settings.cancel-import(); } else { Settings.yandex-link(); } }
+            }
+        }
+        if root.account.message != "" || (root.own-import && (Settings.import-message != "" || root.importing)): VerticalLayout {
+            padding-left: 14px; padding-right: 14px; padding-bottom: 14px; spacing: 8px;
+            if root.account.message != "": Text {
+                text: Language.t(root.account.message); color: #ef4444; font-size: 13px; wrap: word-wrap;
+            }
+            if root.own-import && Settings.import-message != "": HorizontalLayout {
+                spacing: 8px; cross-axis-alignment: center;
+                Text {
+                    text: Language.t(Settings.import-message); color: Theme.secondary;
+                    font-size: 13px; wrap: word-wrap; horizontal-stretch: 1;
+                }
+                if root.matching: Text {
+                    text: floor(Settings.import-fraction * 100) + "%"; font-size: 13px; font-weight: 500; color: Theme.foreground;
+                }
+                if Settings.import-open: ActionButton {
+                    width: 160px; height: 32px; label: Language.t("Open playlist");
+                    background: Theme.panel; text-color: Theme.foreground; clicked => { Settings.open-import(); }
+                }
+            }
+            if root.matching: Rectangle {
+                height: 6px; border-radius: 3px; background: Theme.ink.transparentize(0.86);
+                Rectangle {
+                    x: 0px; width: parent.width * Settings.import-fraction; border-radius: 3px; background: Theme.foreground;
+                    animate width { duration: 300ms; easing: ease-out; }
+                }
+            }
+            if root.own-import && Settings.import-ready: HorizontalLayout {
+                spacing: 8px; alignment: end;
+                AccountButton { width: 94px; height: 34px; label: Language.t("Cancel"); clicked => { Settings.cancel-import(); } }
+                AccountButton {
+                    primary: true; width: 100px; height: 34px; label: Language.t(Settings.import-retry ? "Retry" : "Import");
+                    clicked => { Settings.confirm-import(); }
                 }
             }
         }
@@ -608,16 +798,14 @@ component ProviderSettings inherits VerticalLayout {
     private property <bool> youtube: Settings.page == SettingsPage.Youtube;
     spacing: 28px;
     if root.youtube && Settings.query == "": YoutubeAccount {}
-    private property <ProviderAccount> account: root.spotify ? Settings.spotify-account : Settings.yandex-account;
-    if !root.youtube: ServiceCard {
-        logo: root.yandex ? @image-url("icons/settings-yandex.svg") : @image-url("icons/spotify.svg");
-        yandex: root.yandex; tint: root.yandex ? #ffde00 : #1ed760;
+    if root.yandex: YandexAccount {}
+    private property <ProviderAccount> account: Settings.spotify-account;
+    if root.spotify: ServiceCard {
+        logo: @image-url("icons/spotify.svg"); tint: #1ed760;
         avatar: root.account.avatar;
-        title: root.account.name != "" ? root.account.name : root.yandex ? Language.t("Yandex Music")
-            : root.account.connected ? "Spotify" : Language.t("Not signed in");
+        title: root.account.name != "" ? root.account.name : root.account.connected ? "Spotify" : Language.t("Not signed in");
         subtitle: root.account.connected && !root.account.busy && root.account.subtitle != "" ? root.account.subtitle :
-            Language.t(root.spotify && root.account.busy ? "Checking Spotify sign-in…" : root.account.connecting ? "Waiting for Yandex sign-in…"
-            : root.account.connected ? "Connected" : root.yandex ? "Not signed in" : "Sign in to import personal playlists.");
+            Language.t(root.account.busy ? "Checking Spotify sign-in…" : root.account.connected ? "Connected" : "Sign in to import personal playlists.");
         HorizontalLayout {
             spacing: 8px;
             if root.spotify && root.account.connected: ActionButton {
@@ -625,25 +813,16 @@ component ProviderSettings inherits VerticalLayout {
                 enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
                 clicked => { Settings.import-tracks(false, "spotify-likes"); }
             }
-            if root.yandex && (root.account.connected || Settings.yandex-import-id != ""): ActionButton {
-                width: Settings.yandex-import-id != "" ? 172px : 88px;
-                label: Language.t(Settings.yandex-import-id != "" ? "Add to Liked Songs" : "Import");
-                enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
-                clicked => { Settings.import-tracks(true, ""); }
-            }
             ActionButton {
-                private property <bool> outline: root.yandex && root.account.connected;
-                background: self.outline ? (self.hovered ? Theme.hover : transparent) : Theme.foreground.with-alpha(self.hovered ? 0.88 : 1);
-                text-color: self.outline ? Theme.foreground : Theme.surface;
-                border-width: self.outline || self.focused ? 1px : 0px;
-                width: root.spotify && !root.account.connected ? 176px : 100px;
-                label: Language.t(root.account.connected ? "Sign out" : root.spotify ? "Sign in to Spotify" : "Sign in");
+                background: Theme.foreground.with-alpha(self.hovered ? 0.88 : 1);
+                width: !root.account.connected ? 176px : 100px;
+                label: Language.t(root.account.connected ? "Sign out" : "Sign in to Spotify");
                 enabled: Settings.provider-ready && !Auth.locked && !Auth.busy && !root.account.busy && !Settings.import-busy && !Settings.import-ready;
-                clicked => { if root.yandex { Settings.yandex-link(); } else { Settings.spotify-link(); } }
+                clicked => { Settings.spotify-link(); }
             }
         }
     }
-    if !root.youtube && root.account.message != "": Text {
+    if root.spotify && root.account.message != "": Text {
         text: Language.t(root.account.message); color: #ef4444; font-size: 13px; wrap: word-wrap;
     }
     if root.spotify: ServiceCard {
@@ -658,7 +837,7 @@ component ProviderSettings inherits VerticalLayout {
     if !Settings.import-from-link && !root.youtube && root.yandex == Settings.import-yandex && Settings.import-choices.length > 0: ImportReview {
         height: 320px;
     }
-    if !Settings.import-from-link && !root.youtube && root.yandex == Settings.import-yandex && (Settings.import-message != "" || Settings.import-busy): SettingCard {
+    if !Settings.import-from-link && root.spotify && !Settings.import-yandex && (Settings.import-message != "" || Settings.import-busy): SettingCard {
         SettingRow {
             title: Language.t(Settings.import-message);
             HorizontalLayout {
@@ -677,12 +856,26 @@ component ProviderSettings inherits VerticalLayout {
     }
     if root.youtube && Settings.youtube-rows.length > 0: VerticalLayout {
         spacing: 8px;
-        SectionHeading { text: Language.t("Playback"); }
+        HorizontalLayout {
+            padding-left: 2px; padding-right: 2px;
+            SectionHeading { height: 20px; letter-spacing: -0.07px; text: Language.t("Playback"); }
+        }
         IntegrationRows { entries: Settings.youtube-rows; youtube: true; }
+    }
+    if root.youtube && Settings.local-youtube-available && Settings.youtube-account-rows.length > 0: VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            padding-left: 2px; padding-right: 2px;
+            SectionHeading { height: 20px; letter-spacing: -0.07px; text: Language.t("Account"); }
+        }
+        IntegrationRows { entries: Settings.youtube-account-rows; youtube: true; }
     }
     if !root.youtube: VerticalLayout {
         spacing: 8px;
-        SectionHeading { text: Language.t("Import"); }
+        HorizontalLayout {
+            padding-left: 2px; padding-right: 2px;
+            SectionHeading { height: 20px; letter-spacing: -0.07px; text: Language.t("Import"); }
+        }
         SettingCard {
             if root.yandex: SettingRow {
                 glyph: @image-url("icons/heart.svg"); font-family: Settings.shortcut-font;
@@ -690,6 +883,7 @@ component ProviderSettings inherits VerticalLayout {
                 description: Language.t("Save matched tracks to the playlist and to your Liked Songs in Oryva.");
                 SettingSwitch {
                     label: Language.t("Also add to Liked Songs"); checked: Settings.also-like;
+                    enabled: !Settings.yandex-account.busy && !Settings.import-busy && !Settings.import-ready;
                     toggled(value) => { Settings.change-option(IntegrationOption.AlsoLike, value); }
                 }
             }
@@ -766,7 +960,7 @@ component ConnectDeviceRow inherits Rectangle {
         color: Theme.foreground; overflow: elide;
     }
     badge := Rectangle {
-        x: parent.width - self.width - 8px; height: 26px; border-radius: 13px;
+        x: parent.width - self.width - 8px; height: 26px; border-radius: 8px;
         width: root.active || root.local ? min(parent.width * 0.45, label.preferred-width + (root.active ? 30px : 18px)) : 0px;
         visible: root.active || root.local;
         background: Theme.ink.transparentize(root.active ? 0.92 : 0.95);
@@ -790,15 +984,6 @@ component ConnectDeviceRow inherits Rectangle {
 component ConnectSettings inherits VerticalLayout {
     spacing: 16px;
     SettingCard {
-        SettingRow {
-            title: Language.t("Connect account devices automatically");
-            description: Language.t("Sign in to the same account on your devices to switch playback between them.");
-            font-family: Settings.shortcut-font;
-            SettingSwitch {
-                checked: Settings.connect-account; label: Language.t("Connect account devices automatically");
-                toggled(value) => { Settings.change-option(IntegrationOption.ConnectAccount, value); }
-            }
-        }
         SettingRow {
             title: Language.t("Sync theme across all devices"); font-family: Settings.shortcut-font;
             description: Language.t("Theme changes smoothly appear on linked Oryva Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");
@@ -827,7 +1012,7 @@ component ConnectSettings inherits VerticalLayout {
     VerticalLayout {
         spacing: 8px;
         SectionHeading { text: Language.t("Online now"); }
-        VerticalLayout {
+        SettingCard {
             VerticalLayout {
                 padding: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 3px;
                 if Settings.connect-channel != "": ConnectDeviceRow { device-name: Settings.device-name; }
@@ -846,9 +1031,12 @@ component ConnectSettings inherits VerticalLayout {
                         color: Theme.tertiary; font-size: 11px; font-family: Settings.shortcut-font;
                     }
                 }
-                if Settings.peers.length == 0 || (Settings.pairing-status != "" && Settings.pairing-status != "Connected"): Text {
-                    text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status : "Sign in to the same account on your devices to switch playback between them.");
-                    wrap: word-wrap; color: Theme.tertiary; font-size: 12px; min-height: 28px;
+                if Settings.peers.length == 0 || (Settings.pairing-status != "" && Settings.pairing-status != "Connected"): VerticalLayout {
+                    padding: 6px;
+                    Text {
+                        text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status : "Sign in to the same account on your devices to switch playback between them.");
+                        wrap: word-wrap; color: Theme.tertiary; font-size: 12.5px; line-height-factor: 1.5;
+                    }
                 }
             }
         }
@@ -879,7 +1067,7 @@ component ConnectSettings inherits VerticalLayout {
                         }
                     }
                     SettingButton {
-                        width: 38px; height: 38px; background: Theme.hover; icon: @image-url("icons/share.svg");
+                        width: 38px; height: 38px; background: Theme.hover; icon: @image-url("icons/link.svg");
                         description: Language.t("Link"); enabled: code.text != "";
                         clicked => { Settings.pair(code.text); }
                     }
@@ -888,7 +1076,12 @@ component ConnectSettings inherits VerticalLayout {
                     spacing: 8px;
                     saved := TextInput { text: Settings.pairing-code; read-only: true; color: Theme.foreground; horizontal-stretch: 1; font-size: 14px; vertical-alignment: center; }
                     SettingButton { width: 86px; background: Theme.hover; label: Language.t("Copy"); clicked => { saved.select-all(); saved.copy(); } }
-                    SettingButton { width: 46px; background: Theme.hover; label: "×"; description: Language.t("Unlink this device"); clicked => { Settings.pair(""); } }
+                    SettingButton {
+                        width: min(250px, measure.preferred-width + 24px); background: Theme.hover;
+                        label: Language.t("Use the account instead");
+                        measure := Text { visible: false; text: parent.label; font-size: 13px; }
+                        clicked => { Settings.pair(""); }
+                    }
                 }
             }
         }
@@ -907,18 +1100,18 @@ component Quota inherits Rectangle {
     pure function span(gb: int) -> length { return gb == 255 ? root.last : gb == 0 ? 46px + root.extra : 46px; }
     width: root.start(root.choices.length - 1) + root.last; height: 27px;
     for gb[i] in root.choices: Rectangle {
-        x: root.start(i); width: root.span(gb); border-radius: 14px; background: Theme.hover;
+        x: root.start(i); width: root.span(gb); border-radius: 8px; background: Theme.hover;
     }
     Rectangle {
         x: root.limit == 255 ? parent.width - self.width : root.limit == root.choices[0] ? 0px
             : root.limit == root.choices[1] ? root.start(1) : root.limit == root.choices[2] ? root.start(2) : root.start(3);
-        width: root.span(root.limit); border-radius: 14px; background: Theme.foreground;
+        width: root.span(root.limit); border-radius: 8px; background: Theme.foreground;
         opacity: Settings.cache-available && !Settings.cache-busy ? 1 : 0.4;
         animate x, width { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     }
     for gb[i] in root.choices: SettingButton {
         x: root.start(i);
-        width: root.span(gb); height: 27px; corner-radius: 14px;
+        width: root.span(gb); height: 27px;
         label: gb == 255 ? Language.t("No limit") : gb == 0 ? Language.t("Off") : gb + " GB";
         selected: gb == root.limit; draw-selection: false;
         text-color: self.selected ? Theme.surface : Theme.secondary;
@@ -953,13 +1146,69 @@ component UsageSummary inherits VerticalLayout {
     }
 }
 
+component DonationAddress inherits Rectangle {
+    in property <string> network;
+    in property <image> logo;
+    in property <string> address;
+    height: max(56px, address-label.preferred-height + 36px);
+    Image { x: 6px; y: 5px; width: 24px; height: 24px; source: root.logo; }
+    Text {
+        x: 34px; y: 6px; height: 22px;
+        text: root.network; font-size: 13px; font-weight: 600; color: Theme.foreground;
+        vertical-alignment: center;
+    }
+    address-label := Text {
+        x: 10px; y: 29px; width: root.width - 20px;
+        text: root.address; font-size: 12px; color: Theme.secondary; wrap: char-wrap;
+    }
+    source := TextInput { visible: false; read-only: true; text: root.address; }
+    copied := Timer { running: false; interval: 2s; triggered => { self.stop(); } }
+    SettingButton {
+        x: root.width - self.width - 6px; y: 4px; width: 112px; height: 24px;
+        label: Language.t(copied.running ? "Copied" : "Copy"); font-size: 12px;
+        description: self.label + " · " + root.network;
+        background: Theme.hover;
+        clicked => { source.select-all(); source.copy(); copied.restart(); }
+    }
+}
+
+component DonateButton inherits SettingButton {
+    label: Language.t("Donate"); icon: @image-url("icons/heart.svg");
+    clicked => { donations.show(); }
+    donations := OryvaMenu {
+        width: min(420px, Shell.window-width - 16px); scrollable: true;
+        origin: root.absolute-position; anchor-x: root.width - self.width;
+        anchor-y: root.height + 4px; trigger-height: root.height;
+        MenuItem {
+            text: "DonationAlerts"; icon: @image-url("icons/donationalerts.png"); icon-color: transparent;
+            clicked => { donations.close(); Settings.open-about-link(5); }
+        }
+        DonationAddress {
+            network: "TRON"; logo: @image-url("icons/web3-tron.svg");
+            address: "TRDoWdRHhc1b7XFjXX2WRKrk6DnyPaJJoC";
+        }
+        DonationAddress {
+            network: "TON"; logo: @image-url("icons/web3-ton.svg");
+            address: "EQBXsnU3ddsrdatuWvHAeqxqJHOSjGkL185Wc7MPdYi7PRrT";
+        }
+        DonationAddress {
+            network: "Polygon"; logo: @image-url("icons/web3-polygon.svg");
+            address: "0x34c1eded4d75b014f4c1e2bc57d8883e9b300a6a";
+        }
+        DonationAddress {
+            network: "Ethereum"; logo: @image-url("icons/web3-eth.svg");
+            address: "0x765d65c78792b40bd4163d2ecc50b56459652fc9";
+        }
+    }
+}
+
 component StorageAction inherits SettingButton {
     in property <bool> downloads;
     in-out property <string> pending;
     private property <string> action: root.downloads ? "Remove" : "Clear";
     private property <string> amount: root.downloads ? Settings.download-size : Settings.cache-size;
     private property <bool> armed: root.pending == root.action;
-    width: 88px; height: 26px; corner-radius: 13px; font-size: 11px;
+    width: 88px; height: 26px; font-size: 11px;
     enabled: !Settings.cache-busy && (root.downloads ? root.amount != "" && root.amount != "0 B" : Settings.cache-has-files);
     background: root.armed ? #ef4444 : Theme.hover;
     text-color: root.armed ? white : Theme.secondary;
@@ -1015,6 +1264,18 @@ component DownloadSettings inherits VerticalLayout {
             description: Settings.download-limit == 255 ? Language.t("Downloads use the available space on your device.") :
                 Language.format("About {count} songs. Downloads pause when full.", "" + Settings.download-limit * 256);
             Quota { downloads: true; }
+        }
+        if Settings.query == "": SettingRow {
+            title: Language.t("Downloads on sign-out"); font-family: Settings.shortcut-font;
+            HorizontalLayout {
+                spacing: 4px;
+                for choice[i] in ["Ask", "Delete", "Keep"]: SettingButton {
+                    label: Language.t(choice); selected: Settings.logout-downloads == i;
+                    width: 94px; height: 27px; font-size: 11px;
+                    enabled: Settings.cache-available && !Auth.busy;
+                    clicked => { Settings.set-logout-downloads(i); }
+                }
+            }
         }
     }
 }
@@ -1091,10 +1352,66 @@ component AudioQualitySelect inherits Rectangle {
     }
 }
 
+component ColorScale inherits VerticalLayout {
+    in property <string> label;
+    in property <string> unit: "%";
+    in property <brush> gradient;
+    in property <float> maximum: 100;
+    in-out property <float> value;
+    callback changed();
+    function update(v: float) {
+        root.value = clamp(round(v), 0, root.maximum);
+        root.changed();
+    }
+    height: 46px;
+    HorizontalLayout {
+        Text { text: root.label; font-size: 13px; color: Theme.secondary; }
+        Text {
+            text: round(root.value) + root.unit; horizontal-alignment: right;
+            font-size: 12px; font-family: "Geist Mono"; color: Theme.secondary;
+        }
+    }
+    keys := FocusScope {
+        height: 26px;
+        accessible-role: slider; accessible-label: root.label;
+        accessible-value: root.value; accessible-value-minimum: 0; accessible-value-maximum: root.maximum;
+        accessible-value-step: 1; accessible-orientation: horizontal;
+        accessible-action-set-value(v) => { if v.is-float() { root.update(v.to-float()); } }
+        accessible-action-increment => { root.update(root.value + 1); }
+        accessible-action-decrement => { root.update(root.value - 1); }
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow { root.update(root.value - 1); return accept; }
+            if event.text == Key.RightArrow { root.update(root.value + 1); return accept; }
+            if event.text == Key.Home { root.update(0); return accept; }
+            if event.text == Key.End { root.update(root.maximum); return accept; }
+            return reject;
+        }
+        Rectangle { height: 9px; border-radius: 4.5px; background: root.gradient; }
+        Rectangle {
+            x: (parent.width - self.width) * root.value / root.maximum;
+            width: 6px; height: hit.pressed || keys.has-focus ? 26px : 22px;
+            background: white; border-radius: 3px;
+            drop-shadow-color: #0008; drop-shadow-blur: 4px; drop-shadow-offset-y: 1px;
+        }
+        hit := TouchArea {
+            mouse-cursor: pointer;
+            function pick() { root.update((self.mouse-x - 3px) / (self.width - 6px) * root.maximum); }
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    keys.focus(); self.pick();
+                }
+            }
+            moved => { if self.pressed { self.pick(); } }
+        }
+    }
+}
+
 component ThemeColorPicker inherits Rectangle {
     callback dismiss();
     private property <color> parsed: Settings.parse-theme-color(hex.text);
     private property <color> preview: Colors.hsv(hue.value, saturation.value / 100, brightness.value / 100);
+    private property <color> accent: root.preview.mix(#bfc0c9, 0.25);
+    private property <color> outline: root.accent.with-alpha(0.25);
     function sync-sliders() {
         if root.parsed.alpha > 0 {
             let hsv = root.parsed.to-hsv();
@@ -1108,8 +1425,8 @@ component ThemeColorPicker inherits Rectangle {
         if Settings.set-custom-color(hex.text) { root.dismiss(); }
     }
     init => { hex.text = Settings.custom-color; root.sync-sliders(); hex.focus(); }
-    width: 410px; height: 410px; background: Theme.surface; border-radius: 16px;
-    border-color: Theme.hover; border-width: 1px;
+    width: 410px; background: Theme.surface; border-radius: 12px;
+    border-color: root.outline; border-width: 1px;
     accessible-role: groupbox; accessible-label: Language.t("Theme color");
     FocusScope {
         key-pressed(event) => {
@@ -1117,54 +1434,86 @@ component ThemeColorPicker inherits Rectangle {
             return reject;
         }
         VerticalLayout {
-            padding: 20px; spacing: 8px;
-            Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
+            padding: 21px; spacing: 20px;
+            VerticalLayout {
+                spacing: 5px;
+                Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
+                Text {
+                    text: Language.t("Pick a color. Oryva softens it and adapts the rest of the palette.");
+                    color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+                }
+            }
             Rectangle {
-                height: 54px; border-radius: 12px; background: root.preview.mix(#111216, 0.08);
-                Rectangle { x: 12px; width: 32px; height: 32px; border-radius: 8px; background: root.preview.mix(#bfc0c9, 0.25); }
+                height: 78px; border-radius: 14px; background: root.preview.mix(#111216, 0.08);
+                border-width: 1px; border-color: root.outline;
+                Rectangle { x: 13px; width: 36px; height: 36px; border-radius: 12px; background: root.accent; }
+                Rectangle {
+                    x: 61px; width: parent.width - 130px; height: 44px; border-radius: 12px;
+                    background: root.accent.with-alpha(0.13);
+                    Rectangle { x: 12px; y: 12px; width: 64px; height: 6px; border-radius: 3px; background: #f4f4f5; }
+                    Rectangle { x: 12px; y: 26px; width: 40px; height: 6px; border-radius: 3px; background: #a1a1aa; }
+                }
+                Rectangle { x: parent.width - 57px; width: 44px; height: 28px; border-radius: 10px; background: root.accent; }
             }
             HorizontalLayout {
                 spacing: 6px;
                 for swatch in [#9288ad, #567da4, #5d9c8e, #85a278, #bc9b6d, #b77986, #8b8b97]: SettingButton {
                     description: Settings.format-theme-color(swatch);
-                    background: Theme.hover;
-                    border-width: self.focused || root.parsed == swatch ? 1px : 0px;
-                    border-color: Theme.foreground;
+                    height: 32px; corner-radius: 10px;
+                    background: self.hovered ? Theme.hover : Theme.ink.with-alpha(0.04);
+                    border-width: 1px;
+                    border-color: self.focused || root.parsed == swatch ? Theme.foreground : root.outline;
                     Rectangle { width: 16px; height: 16px; border-radius: 8px; background: swatch; }
                     clicked => { hex.text = self.description; root.sync-sliders(); }
                 }
             }
-            HorizontalLayout {
-                alignment: start;
-                Text { text: Language.t("Hue") + " · "; color: Theme.secondary; }
-                Text { text: round(hue.value) + "°"; font-family: "Geist Mono"; color: Theme.secondary; }
+            VerticalLayout {
+                spacing: 12px;
+                hue := ColorScale {
+                    label: Language.t("Hue"); maximum: 360; unit: "°";
+                    gradient: @linear-gradient(90deg, #ef4654, #efc44e, #68cc61, #44c7cb, #597beb, #bf60dc, #ef4654);
+                    changed => { root.sync-hex(); }
+                }
+                saturation := ColorScale {
+                    label: Language.t("Saturation");
+                    gradient: @linear-gradient(90deg, white, Colors.hsv(hue.value, 1, 1));
+                    changed => { root.sync-hex(); }
+                }
+                brightness := ColorScale {
+                    label: Language.t("Brightness");
+                    gradient: @linear-gradient(90deg, black, Colors.hsv(hue.value, saturation.value / 100, 1));
+                    changed => { root.sync-hex(); }
+                }
             }
-            hue := Slider { accessible-label: Language.t("Hue"); maximum: 360; step: 1; changed => { root.sync-hex(); } }
             HorizontalLayout {
-                alignment: start;
-                Text { text: Language.t("Saturation") + " · "; color: Theme.secondary; }
-                Text { text: round(saturation.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
-            }
-            saturation := Slider { accessible-label: Language.t("Saturation"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
-            HorizontalLayout {
-                alignment: start;
-                Text { text: Language.t("Brightness") + " · "; color: Theme.secondary; }
-                Text { text: round(brightness.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
-            }
-            brightness := Slider { accessible-label: Language.t("Brightness"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
-            HorizontalLayout {
-                spacing: 10px;
-                Text { text: "HEX"; color: Theme.secondary; vertical-alignment: center; }
-                hex := LineEdit {
-                    accessible-label: "Custom color in hexadecimal";
-                    edited => { root.sync-sliders(); }
-                    accepted => { root.save(); }
+                spacing: 12px; height: 42px;
+                Text { text: "HEX"; font-size: 15px; color: Theme.secondary; vertical-alignment: center; }
+                Rectangle {
+                    horizontal-stretch: 1; border-radius: 10px; border-width: 1px;
+                    border-color: root.parsed.alpha == 0 ? #ef5353 : hex.has-focus ? root.accent : root.outline;
+                    background: Theme.ink.with-alpha(0.04);
+                    hex := TextInput {
+                        x: 13px; width: parent.width - 26px; single-line: true;
+                        font-family: "Geist Mono"; font-size: 14px; color: Theme.foreground;
+                        vertical-alignment: center; accessible-label: "HEX";
+                        edited => { root.sync-sliders(); }
+                        accepted => { root.save(); }
+                    }
                 }
             }
             HorizontalLayout {
                 alignment: end; spacing: 8px;
-                SettingButton { width: 100px; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
-                SettingButton { width: 100px; label: Language.t("Save"); background: Theme.hover; enabled: root.parsed.alpha > 0; clicked => { root.save(); } }
+                SettingButton {
+                    width: 100px; height: 36px; label: Language.t("Cancel");
+                    background: self.hovered ? Theme.hover : Theme.ink.with-alpha(0.06);
+                    text-color: Theme.foreground; clicked => { root.dismiss(); }
+                }
+                SettingButton {
+                    width: 186px; height: 36px; label: Language.t("Save changes");
+                    background: self.hovered ? root.accent.brighter(0.1) : root.accent;
+                    text-color: #111216; font-weight: 600;
+                    enabled: root.parsed.alpha > 0; clicked => { root.save(); }
+                }
             }
         }
     }
@@ -1262,47 +1611,163 @@ export component ProfileField inherits VerticalLayout {
     }
 }
 
-export component ProfileCrop inherits VerticalLayout {
-    spacing: 10px;
-    private property <float> ratio: Auth.crop-banner ? 4 : 1;
-    private property <int> crop-w: max(1, floor(min(Auth.crop.width, Auth.crop.height * root.ratio) / zoom.value));
-    private property <int> crop-h: max(1, floor(root.crop-w / root.ratio));
-    private property <int> crop-x: round((Auth.crop.width - root.crop-w) * horizontal.value);
-    private property <int> crop-y: round((Auth.crop.height - root.crop-h) * vertical.value);
-    HorizontalLayout {
-        alignment: center;
-        Rectangle {
-            width: Auth.crop-banner ? 500px : 240px; height: Auth.crop-banner ? 125px : 240px;
-            border-radius: Auth.crop-banner ? 16px : 120px; clip: true;
-            Image {
-                source: Auth.crop; source-clip-x: root.crop-x; source-clip-y: root.crop-y;
-                source-clip-width: root.crop-w; source-clip-height: root.crop-h;
-                image-fit: cover; width: 100%; height: 100%;
-            }
+export component ProfileCrop inherits Rectangle {
+    background: #00000099;
+    backdrop-blur: 10px;
+    private property <float> ratio: Auth.crop-banner ? 3 : 1;
+    private property <float> base: min(max(1, Auth.crop.width), max(1, Auth.crop.height) * ratio);
+    private property <float> minimum: base / max(1, Auth.crop.width, Auth.crop.height * ratio);
+    private property <float> zoom: 1;
+    private property <float> span: base / zoom;
+    private property <float> cx: Auth.crop.width / 2;
+    private property <float> cy: Auth.crop.height / 2;
+    private property <float> dx: abs(Auth.crop.width - span) / 2;
+    private property <float> dy: abs(Auth.crop.height - span / ratio) / 2;
+    private property <bool> busy: Auth.media-busy || Auth.busy;
+    function pan(x:float, y:float) {
+        root.cx = clamp(x, Auth.crop.width / 2 - root.dx, Auth.crop.width / 2 + root.dx);
+        root.cy = clamp(y, Auth.crop.height / 2 - root.dy, Auth.crop.height / 2 + root.dy);
+    }
+    function scale(value:float, x:float, y:float) {
+        if !root.busy {
+            let before = root.span;
+            root.zoom = clamp(value, root.minimum, 4);
+            root.pan(root.cx + x * (before - root.span), root.cy + y * (before - root.span));
         }
     }
-    HorizontalLayout {
-        Text { width: 100px; color: Theme.secondary; text: Language.t("Zoom"); }
-        zoom := Slider { minimum: 1; maximum: 4; value: 1; accessible-label: "Zoom"; }
+    function cancel() {
+        if !Auth.media-busy { Auth.crop = @image-url(""); }
     }
-    HorizontalLayout {
-        Text { width: 100px; color: Theme.secondary; text: "X"; }
-        horizontal := Slider { minimum: 0; maximum: 1; value: 0.5; accessible-label: "Horizontal position"; }
+    function save() {
+        if !root.busy {
+            Auth.save-crop(root.cx - root.span / 2, root.cy - root.span / (2 * root.ratio), root.span, root.span / root.ratio);
+        }
     }
-    HorizontalLayout {
-        Text { width: 100px; color: Theme.secondary; text: "Y"; }
-        vertical := Slider { minimum: 0; maximum: 1; value: 0.5; accessible-label: "Vertical position"; }
-    }
-    HorizontalLayout {
-        spacing: 12px; alignment: end;
-        SettingButton { width: 120px; label: Language.t("Cancel"); clicked => { Auth.crop = @image-url(""); } }
-        ActionButton { width: 120px; label: Language.t("Save"); clicked => { Auth.save-crop(root.crop-x, root.crop-y, root.crop-w, root.crop-h); } }
+    TouchArea { clicked => { root.cancel(); } scroll-event => { return accept; } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == Key.Back { root.cancel(); }
+            else if event.text == Key.Return { root.save(); }
+            else if event.text == "+" || event.text == "=" { root.scale(root.zoom * 1.1, 0, 0); }
+            else if event.text == "-" { root.scale(root.zoom / 1.1, 0, 0); }
+            else if !root.busy {
+                let step = root.span / 100;
+                if event.text == Key.LeftArrow { root.pan(root.cx + step, root.cy); }
+                if event.text == Key.RightArrow { root.pan(root.cx - step, root.cy); }
+                if event.text == Key.UpArrow { root.pan(root.cx, root.cy + step); }
+                if event.text == Key.DownArrow { root.pan(root.cx, root.cy - step); }
+            }
+            return accept;
+        }
+        panel := Rectangle {
+            width: min(parent.width - 24px, Auth.crop-banner ? 640px : 400px);
+            height: min(parent.height - 16px, body.preferred-height);
+            background: Theme.light ? #fafafa : #202022; border-radius: 16px;
+            TouchArea {}
+            ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                body := VerticalLayout {
+                    padding: Shell.mobile ? 20px : 24px; spacing: 20px;
+                    Text {
+                        text: Language.t(Auth.crop-banner ? "Change banner" : Auth.crop-cover ? "Change cover" : "Change avatar");
+                        font-weight: 650; color: Theme.foreground; font-size: 18px; wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center; cross-axis-alignment: center; spacing: Shell.mobile ? 12px : 24px;
+                        frame := Rectangle {
+                            width: min(panel.width - 100px, Auth.crop-banner ? 540px : Auth.crop-cover ? 272px : 224px);
+                            height: self.width / root.ratio;
+                            border-radius: Auth.crop-banner || Auth.crop-cover ? 8px : self.width / 2;
+                            background: #0d0d10; clip: true;
+                            Image {
+                                source: Auth.crop;
+                                x: frame.width / 2 - frame.width * (root.cx / root.span);
+                                y: frame.height / 2 - frame.width * (root.cy / root.span);
+                                width: frame.width * (Auth.crop.width / root.span);
+                                height: frame.width * (Auth.crop.height / root.span);
+                                image-fit: ImageFit.fill;
+                            }
+                            Rectangle {
+                                border-radius: frame.border-radius; border-width: 1px; border-color: #ffffff30;
+                                opacity: drag.pressed ? 1 : 0; animate opacity { duration: 150ms; }
+                                for n in [1,2]: Rectangle { x: parent.width * n / 3; width: 1px; background: #ffffff36; }
+                                for n in [1,2]: Rectangle { y: parent.height * n / 3; height: 1px; background: #ffffff36; }
+                            }
+                            drag := TouchArea {
+                                enabled: !root.busy;
+                                mouse-cursor: self.pressed ? grabbing : grab;
+                                private property <float> origin-x;
+                                private property <float> origin-y;
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.down {
+                                        keys.focus(); self.origin-x = root.cx; self.origin-y = root.cy;
+                                    }
+                                }
+                                moved => {
+                                    if self.pressed {
+                                        root.pan(self.origin-x - (self.mouse-x - self.pressed-x) / self.width * root.span,
+                                                 self.origin-y - (self.mouse-y - self.pressed-y) / self.width * root.span);
+                                    }
+                                }
+                                scroll-event(e) => {
+                                    root.scale(root.zoom * (e.delta-y > 0px ? 1.1 : 1 / 1.1),
+                                        self.mouse-x / self.width - 0.5, (self.mouse-y - self.height / 2) / self.width);
+                                    return accept;
+                                }
+                                double-clicked => { root.scale(1,0,0); root.pan(Auth.crop.width / 2, Auth.crop.height / 2); }
+                            }
+                        }
+                        Rectangle {
+                            width: 28px; height: min(frame.height, Auth.crop-banner ? 130px : 200px);
+                            accessible-role: slider; accessible-label: Language.t("Zoom");
+                            accessible-value: "" + round(root.zoom * 100) + "%";
+                            accessible-action-increment => { root.scale(root.zoom * 1.1,0,0); }
+                            accessible-action-decrement => { root.scale(root.zoom / 1.1,0,0); }
+                            Rectangle {
+                                width: 3px; height: parent.height - 16px; background: #77777788; border-radius: 2px;
+                                fill := Rectangle {
+                                    height: parent.height * ((root.zoom - root.minimum) / (4 - root.minimum));
+                                    y: parent.height - self.height; background: Theme.foreground;
+                                }
+                                Rectangle { width: 15px; height: 3px; y: fill.y - 1.5px; background: Theme.foreground; border-radius: 2px; }
+                            }
+                            TouchArea {
+                                enabled: !root.busy; mouse-cursor: ns-resize;
+                                function update() {
+                                    root.scale(4 - clamp((self.mouse-y - 8px) / max(1px, self.height - 16px), 0, 1) * (4 - root.minimum),0,0);
+                                }
+                                pointer-event(e) => { if e.kind == PointerEventKind.down { keys.focus(); self.update(); } }
+                                moved => { if self.pressed { self.update(); } }
+                            }
+                        }
+                    }
+                    Text {
+                        text: Language.t("Drag to move. Zoom with the wheel or slider.");
+                        color: Theme.tertiary; font-size: 12px; horizontal-alignment: center; wrap: word-wrap;
+                    }
+                    if Auth.media-message != "": Text { color: #ee6969; text: Language.t(Auth.media-message); wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingButton {
+                            height: 40px; corner-radius: 10px; background: Theme.ink.transparentize(self.hovered ? 0.86 : 0.92);
+                            label: Language.t("Cancel"); enabled: !Auth.media-busy; clicked => { root.cancel(); }
+                        }
+                        ActionButton {
+                            height: 40px; corner-radius: 10px; font-size: 13px;
+                            label: Language.t(Auth.media-busy ? "Saving…" : "Save"); enabled: !root.busy;
+                            clicked => { root.save(); }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 export component ProfilePrivacy inherits Rectangle {
     in property <PrivacyOption> option;
-    background: Theme.ink.transparentize(0.93); border-radius: 16px;
+    background: Theme.elevated; border-radius: 16px;
     VerticalLayout {
         padding: 4px; padding-top: 10px; padding-bottom: 10px;
         SettingRow {
@@ -1319,22 +1784,62 @@ export component ProfilePrivacy inherits Rectangle {
 }
 
 export component ProfileSettings inherits VerticalLayout {
+    private property <bool> ask-downloads;
     spacing: 16px;
     if !Auth.enabled: SettingCard {
         SettingRow { title: Language.t("Offline session"); description: Language.t("Sign in to Oryva to manage your profile and account settings."); }
     }
-    if Auth.enabled: HorizontalLayout {
+    if Auth.enabled && root.ask-downloads: SettingCard {
+        SettingRow {
+            title: Language.t("Downloads on sign-out");
+            HorizontalLayout {
+                spacing: 4px;
+                for choice[i] in ["Cancel", "Delete", "Keep"]: SettingButton {
+                    label: Language.t(choice); enabled: !Auth.busy; width: 94px;
+                    clicked => {
+                        root.ask-downloads = false;
+                        if i != 0 { Auth.logout(i == 1); }
+                    }
+                }
+            }
+        }
+    }
+    if Auth.enabled && !root.ask-downloads: HorizontalLayout {
         alignment: center; padding-top: 8px;
         SettingButton {
             width: 208px; label: Language.t("Sign out"); enabled: !Auth.busy;
             text-color: self.hovered ? Theme.foreground : Theme.tertiary;
-            clicked => { Auth.logout(); }
+            clicked => {
+                if Settings.logout-downloads == 0 { root.ask-downloads = true; }
+                else { Auth.logout(Settings.logout-downloads == 1); }
+            }
         }
+    }
+}
+
+component PromptButton inherits SettingButton {
+    in property <bool> primary;
+    in property <bool> link;
+    height: link ? 24px : 40px;
+    corner-radius: 10px;
+    font-weight: primary ? 600 : 500;
+    background: link ? transparent : primary ? Theme.accent : self.hovered ? Theme.hover : Theme.ink.with-alpha(0.06);
+    text-color: primary ? Theme.surface : link && !self.hovered ? Theme.secondary : Theme.foreground;
+}
+
+component PromptBackButton inherits PromptButton {
+    width: self.height;
+    description: Language.t("Back");
+    Image {
+        width: 18px; height: 18px;
+        source: @image-url("icons/arrow-left.svg");
+        colorize: Theme.foreground;
     }
 }
 
 component AccountPrompt inherits Rectangle {
     callback dismiss();
+    private property <color> error-color: Theme.light ? #b42330 : #ff6868;
     private property <bool> password: Settings.account-dialog == AccountDialog.Password;
     private property <bool> email: Settings.account-dialog == AccountDialog.Email;
     private property <bool> deletion: Settings.account-dialog == AccountDialog.Delete;
@@ -1361,40 +1866,44 @@ component AccountPrompt inherits Rectangle {
             return accept;
         }
         Rectangle {
-            width: min(root.deletion ? 420px : 400px, parent.width - 24px);
+            width: min(420px, parent.width - 24px);
             height: min(content.preferred-height, parent.height - 24px);
-            border-radius: 20px; background: #1e1e20;
+            border-radius: 12px; background: Theme.surface;
+            border-width: 1px; border-color: Theme.border;
             drop-shadow-color: #00000066; drop-shadow-blur: 32px; drop-shadow-offset-y: 10px;
             TouchArea {}
             ScrollView {
                 horizontal-scrollbar-policy: always-off;
                 content := VerticalLayout {
-                    spacing: 12px; padding: 20px;
-                    Text {
-                        text: Language.t(root.deletion ? "Delete account" : root.email ? "Change email" : "Reset password");
-                        font-weight: 600; font-size: 17px; color: white; wrap: word-wrap;
-                    }
-                    if !root.deletion && Auth.email != "": Text {
-                        text: Auth.email; font-size: 13px; color: #ceced2; wrap: char-wrap;
+                    spacing: 18px; padding: 21px;
+                    VerticalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: Language.t(root.deletion ? "Delete account" : root.email ? "Change email" : "Reset password");
+                            font-weight: 600; font-size: 20px; color: Theme.foreground; wrap: word-wrap;
+                        }
+                        if !root.deletion && Auth.email != "": Text {
+                            text: Auth.email; font-size: 14px; color: Theme.secondary; wrap: char-wrap;
+                        }
                     }
                     if root.change && Auth.pending-email == "": VerticalLayout {
                         padding-top: 24px; spacing: 12px;
                         target := LoginField {
                             label: Language.t("New email"); placeholder: "name@example.com";
-                            height: 36px; enabled: !Auth.busy;
+                            height: 40px; enabled: !Auth.busy;
                             init => { self.activate(); }
                             accepted => { current.activate(); }
                         }
                         Rectangle { height: 14px; }
                         current := LoginField {
-                            label: Language.t("Current password"); secret: true; height: 36px; enabled: !Auth.busy;
+                            label: Language.t("Current password"); secret: true; height: 40px; enabled: !Auth.busy;
                             accepted => { Auth.request-email(target.text, self.text); }
                         }
-                        Text { text: Language.t("Changing email signs out other devices."); color: #bcbcc2; wrap: word-wrap; }
+                        Text { text: Language.t("Changing email signs out other devices."); font-size: 13px; color: Theme.secondary; wrap: word-wrap; }
                         HorizontalLayout {
-                            spacing: 8px;
-                            AccountButton { label: Language.t("Cancel"); clicked => { root.dismiss(); } }
-                            AccountButton {
+                            spacing: 8px; padding-top: 6px;
+                            PromptBackButton { clicked => { root.dismiss(); } }
+                            PromptButton {
                                 primary: true; enabled: !Auth.busy && root.wait == 0;
                                 label: root.wait > 0 ? Language.format("Resend in {seconds} s", "" + root.wait) : Language.t("Send codes");
                                 clicked => { Auth.request-email(target.text, current.text); }
@@ -1403,7 +1912,7 @@ component AccountPrompt inherits Rectangle {
                     }
                     if root.change && Auth.pending-email != "": VerticalLayout {
                         spacing: 12px;
-                        Text { text: "→ " + Auth.pending-email; color: white; wrap: char-wrap; }
+                        Text { text: "→ " + Auth.pending-email; font-size: 14px; color: Theme.foreground; wrap: char-wrap; }
                         Rectangle { height: 14px; }
                         old := LoginField {
                             digits: true; label: Language.t("Code from current email"); height: 40px; enabled: !Auth.busy;
@@ -1417,24 +1926,24 @@ component AccountPrompt inherits Rectangle {
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            AccountButton { label: Language.t("Back"); enabled: !Auth.busy; clicked => { Auth.pending-email = ""; Auth.message = ""; } }
-                            AccountButton { primary: true; label: Language.t("Save"); enabled: !Auth.busy; clicked => { Auth.verify-email(old.text, next.text); } }
+                            PromptBackButton { enabled: !Auth.busy; clicked => { Auth.pending-email = ""; Auth.message = ""; } }
+                            PromptButton { primary: true; label: Language.t("Save"); enabled: !Auth.busy; clicked => { Auth.verify-email(old.text, next.text); } }
                         }
                     }
                     if root.change && Auth.message != "": Text {
-                        text: Language.t(Auth.message); color: Auth.busy || Auth.message == "Email updated." ? #ceced2 : #ff6868; wrap: word-wrap;
+                        text: Language.t(Auth.message); font-size: 13px; color: Auth.busy || Auth.message == "Email updated." ? Theme.secondary : root.error-color; wrap: word-wrap;
                     }
                     if root.remove: VerticalLayout {
                         spacing: 12px;
                         Text {
                             text: Language.t("All devices will be signed out. Sign in within 7 days to restore your account. After that your profile, playlists, likes and history will be permanently deleted.");
-                            font-size: 13px; wrap: word-wrap; color: #bcbcc2;
+                            font-size: 13px; wrap: word-wrap; color: Theme.secondary;
                         }
-                        Text { text: Auth.email; font-size: 13px; color: white; wrap: char-wrap; }
+                        Text { text: Auth.email; font-size: 13px; color: Theme.foreground; wrap: char-wrap; }
                         if Auth.deletion-challenge == "": HorizontalLayout {
                             spacing: 8px; padding-top: 6px;
-                            AccountButton { width: 36%; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
-                            AccountButton {
+                            PromptBackButton { clicked => { root.dismiss(); } }
+                            PromptButton {
                                 primary: true; label: Language.t("Send code");
                                 enabled: !Auth.busy && root.wait == 0;
                                 clicked => { Auth.request-deletion(); }
@@ -1449,23 +1958,23 @@ component AccountPrompt inherits Rectangle {
                                 // Deletion requires a separate click on the destructive button.
                                 accepted => {}
                             }
-                            AccountButton {
+                            PromptButton {
                                 link: true; height: 24px; enabled: !Auth.busy && root.wait == 0;
                                 label: root.wait > 0 ? Language.format("Resend in {seconds} s", "" + root.wait) : Language.t("Resend code");
                                 clicked => { proof.text = ""; Auth.request-deletion(); }
                             }
                             HorizontalLayout {
                                 spacing: 8px;
-                                AccountButton { width: 36%; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
-                                AccountButton {
-                                    label: Language.t("Delete account"); background: #d33f43;
+                                PromptBackButton { clicked => { root.dismiss(); } }
+                                PromptButton {
+                                    label: Language.t("Delete account"); background: #c33239; text-color: white;
                                     enabled: !Auth.busy && proof.text.character-count == 6;
                                     clicked => { Auth.confirm-deletion(proof.text); }
                                 }
                             }
                         }
                         if Auth.message != "": Text {
-                            text: Language.t(Auth.message); color: Auth.busy ? #bcbcc2 : #ff6868;
+                            text: Language.t(Auth.message); color: Auth.busy ? Theme.secondary : root.error-color;
                             wrap: word-wrap; font-size: 13px;
                         }
                     }
@@ -1474,11 +1983,11 @@ component AccountPrompt inherits Rectangle {
                             Auth.session-error != "" ? Auth.session-error :
                             root.deletion ? "Account deletion is unavailable on this server." :
                             root.email ? "Email change is unavailable for this account." : "Password reset is unavailable.");
-                        color: #bcbcc2; font-size: 13px; wrap: word-wrap;
+                        color: Theme.secondary; font-size: 13px; wrap: word-wrap;
                     }
                     if root.reset && Auth.password-challenge == "": Text {
                         text: Language.t("Send a code to this email to set a new password.");
-                        color: #bcbcc2; font-size: 13px; wrap: word-wrap;
+                        color: Theme.secondary; font-size: 13px; wrap: word-wrap;
                     }
                     if root.reset && Auth.password-challenge != "": VerticalLayout {
                         spacing: 10px; padding-top: 24px;
@@ -1488,7 +1997,7 @@ component AccountPrompt inherits Rectangle {
                             accepted => { password.activate(); }
                             init => { self.activate(); }
                         }
-                        AccountButton {
+                        PromptButton {
                             link: true; height: 24px; enabled: !Auth.busy && root.wait == 0;
                             label: root.wait > 0 ? Language.format("Resend in {seconds} s", "" + root.wait) : Language.t("Resend code");
                             clicked => { Auth.change-password(true, "", "", ""); }
@@ -1505,28 +2014,28 @@ component AccountPrompt inherits Rectangle {
                             label: Language.t("Confirm password"); placeholder: "••••••••";
                             accepted => { Auth.change-password(false, code.text, password.text, self.text); }
                         }
-                        if Auth.message != "": Text { text: Language.t(Auth.message); color: Auth.busy ? #bcbcc2 : #ff6868; wrap: word-wrap; }
+                        if Auth.message != "": Text { text: Language.t(Auth.message); font-size: 13px; color: Auth.busy ? Theme.secondary : root.error-color; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 8px; padding-top: 8px;
-                            AccountButton { width: 36%; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
-                            AccountButton {
+                            PromptBackButton { clicked => { root.dismiss(); } }
+                            PromptButton {
                                 primary: true; enabled: !Auth.busy; label: Language.t("Reset password");
                                 clicked => { Auth.change-password(false, code.text, password.text, confirm.text); }
                             }
                         }
                     }
                     if root.reset && Auth.password-challenge == "" && Auth.message != "": Text {
-                        text: Language.t(Auth.message); color: Auth.busy ? #bcbcc2 : #ff6868; wrap: word-wrap;
+                        text: Language.t(Auth.message); font-size: 13px; color: Auth.busy ? Theme.secondary : root.error-color; wrap: word-wrap;
                     }
                     if !root.remove && !root.change && (!root.reset || Auth.password-challenge == ""): HorizontalLayout {
                         spacing: 8px; padding-top: 6px;
-                        AccountButton { width: 36%; label: Language.t("Cancel"); clicked => { root.dismiss(); } }
-                        if root.reset: AccountButton {
+                        PromptBackButton { clicked => { root.dismiss(); } }
+                        if root.reset: PromptButton {
                             primary: true; enabled: !Auth.busy && root.wait == 0;
                             label: Language.t("Send code");
                             clicked => { Auth.change-password(true, "", "", ""); }
                         }
-                        if !root.reset && Auth.can-reset: AccountButton {
+                        if !root.reset && Auth.can-reset: PromptButton {
                             primary: true; enabled: !Auth.busy && !Auth.loading-sessions;
                             label: Language.t("Retry");
                             clicked => { Auth.manage-sessions(""); }
@@ -1558,7 +2067,7 @@ component AccountRow inherits HorizontalLayout {
 }
 
 component AccountAction inherits SettingButton {
-    width: 88px; height: 30px; corner-radius: 15px;
+    width: 88px; height: 30px;
     font-weight: 500; font-size: 12px;
     background: Theme.ink.transparentize(self.hovered ? 0.86 : 0.93);
     label: Language.t("Change");
@@ -1573,9 +2082,23 @@ component DeviceEntry inherits AccountRow {
 
 export component AccountSettings inherits VerticalLayout {
     private property <string> revoke;
-    changed revoke => { if self.revoke != "" { confirmation.start(); } }
+    function confirm-revoke(id: string) {
+        if root.revoke == id {
+            root.revoke = "";
+            Auth.manage-sessions(id);
+        } else {
+            root.revoke = id;
+            confirmation.restart();
+        }
+    }
     confirmation := Timer { running: false; interval: 8s; triggered => { root.revoke = ""; self.stop(); } }
     init => { if Auth.enabled && Auth.can-reset { Auth.manage-sessions(""); } }
+    Timer {
+        interval: 30s;
+        running: Auth.enabled && Auth.can-reset && !Auth.locked && !Auth.busy
+            && !Auth.loading-sessions && root.revoke == "" && Settings.account-dialog == AccountDialog.Closed;
+        triggered => { Auth.manage-sessions(""); }
+    }
     if !Auth.enabled: ProfileSettings {}
     if Auth.enabled: VerticalLayout {
         spacing: 8px;
@@ -1603,47 +2126,51 @@ export component AccountSettings inherits VerticalLayout {
             }
         }
         Rectangle { height: 8px; }
-        HorizontalLayout {
-            spacing: 6px; cross-axis-alignment: center;
-            SectionHeading { text: Language.t("Devices"); horizontal-stretch: 1; overflow: elide; }
-            if Auth.sessions.length > 1: SettingButton {
-                min-width: 100px; preferred-width: 202px; max-width: 226px; height: 23px; font-size: 12px;
-                label: Language.t(root.revoke == "revoke-others" ? "Sign out?" : "Sign out other devices");
-                text-color: root.revoke == "revoke-others" ? #ef5252 : Theme.secondary;
-                enabled: !Auth.busy && !Auth.loading-sessions;
-                clicked => {
-                    if root.revoke == "revoke-others" { Auth.manage-sessions("revoke-others"); root.revoke = ""; }
-                    else { root.revoke = "revoke-others"; }
-                }
-            }
-            if Auth.can-reset: SettingButton {
-                width: 78px; height: 23px; font-size: 12px; label: Language.t("Refresh");
-                enabled: !Auth.busy && !Auth.loading-sessions;
-                clicked => { root.revoke = ""; Auth.manage-sessions(""); }
+        SectionHeading { text: Language.t("This device"); }
+        SettingCard {
+            DeviceEntry {
+                height: 52px;
+                platform: Auth.sessions.length > 0 ? Auth.sessions[0].platform : Settings.account-platform;
+                title: Auth.sessions.length > 0 ? Auth.sessions[0].title : self.platform + " · Oryva Native";
+                detail: Auth.sessions.length > 0 && Auth.sessions[0].time != ""
+                    ? Language.t("Signed in") + " " + Language.release-date(Language.selected, Auth.sessions[0].time)
+                    : Language.t("Now");
             }
         }
-        SettingCard {
-            if Auth.sessions.length == 0: DeviceEntry {
-                height: 58px; platform: Settings.account-platform;
-                title: self.platform + " · Oryva " + Settings.version;
-                detail: Language.t("This device");
-                Text { text: Language.t("Now"); font-size: 13px; color: Theme.tertiary; }
+        if Auth.sessions.length > 1: HorizontalLayout {
+            spacing: 6px; cross-axis-alignment: center;
+            SectionHeading {
+                text: Language.t("Other devices") + " · " + (Auth.sessions.length - 1);
+                horizontal-stretch: 1; overflow: elide;
             }
-            for row in Auth.sessions: DeviceEntry {
-                height: 58px; platform: row.platform; title: row.title;
-                detail: (row.current ? Language.t("This device") : row.online ? Language.t("Online now")
+            SettingButton {
+                width: 128px; height: 30px; font-weight: 500;
+                label: Language.t(root.revoke == "revoke-others" ? "Sure?" : "Close all");
+                description: Language.t("Sign out other devices") + " · " + self.label;
+                text-color: Theme.light ? #916100 : #ffda36;
+                background: self.hovered ? Theme.hover : transparent;
+                enabled: !Auth.busy && !Auth.loading-sessions;
+                clicked => { root.confirm-revoke("revoke-others"); }
+            }
+        }
+        if Auth.sessions.length > 1: SettingCard {
+            for row[index] in Auth.sessions: VerticalLayout {
+                if index > 1: Rectangle { height: 1px; background: Theme.hover; }
+                if !row.current: DeviceEntry {
+                    height: 56px; platform: row.platform; title: row.title;
+                    detail: (row.online ? Language.t("Online now")
                         : row.seen-date != "" ? Language.t("Last active") + " " + Language.release-date(Language.selected, row.seen-date) + " " + row.seen-time : "")
-                    + (row.time == "" ? "" : (row.current || row.online || row.seen-date != "" ? " · " : "")
-                        + Language.t("Signed in") + " " + Language.release-date(Language.selected, row.time));
-                if row.current: Text { text: Language.t("Now"); color: Theme.tertiary; font-size: 13px; }
-                if !row.current: AccountAction {
-                    width: 110px;
-                    label: Language.t(root.revoke == row.id ? "Sign out?" : "End session");
-                    description: self.label + " · " + row.title;
-                    enabled: !Auth.busy && !Auth.loading-sessions;
-                    clicked => {
-                        if root.revoke == row.id { Auth.manage-sessions(row.id); root.revoke = ""; }
-                        else { root.revoke = row.id; }
+                        + (row.time == "" ? "" : (row.online || row.seen-date != "" ? " · " : "")
+                            + Language.t("Signed in") + " " + Language.release-date(Language.selected, row.time));
+                    ChromeButton {
+                        width: 36px; height: 36px;
+                        property <bool> confirming: root.revoke == row.id;
+                        icon: self.confirming ? @image-url("icons/check.svg") : @image-url("icons/close.svg");
+                        tint: self.confirming ? (Theme.light ? #008653 : #34d399) : Theme.foreground;
+                        idle-icon-opacity: self.confirming ? 1 : 0.65;
+                        label: Language.t("End session") + " · " + row.title + (self.confirming ? " · " + Language.t("Sure?") : "");
+                        enabled: !Auth.busy && !Auth.loading-sessions;
+                        clicked => { root.confirm-revoke(row.id); }
                     }
                 }
             }
@@ -1671,11 +2198,12 @@ component ShortcutCard inherits Rectangle {
     callback record();
     callback reset();
     private property <bool> recording: Settings.recording-scope == shortcut.scope && Settings.recording == shortcut.action;
-    private property <string> badge: Language.t(shortcut.scope == ShortcutScope.Main ? "Main App" : shortcut.scope == ShortcutScope.Overlay ? "Overlay" : "Global");
+    private property <string> badge: Language.t(shortcut.failed ? "Shortcut unavailable" : shortcut.scope == ShortcutScope.Main ? "Main App" : shortcut.scope == ShortcutScope.Overlay ? "Overlay" : "Global");
     width: shortcut.card-width;
     height: 59px;
     border-radius: 12px;
-    background: Theme.ink.transparentize(0.94);
+    background: Theme.ink.transparentize(hit.has-hover ? 0.89 : 0.94);
+    animate background { duration: 180ms; easing: ease-out; }
     border-width: keys.has-focus ? 1px : 0px;
     border-color: Theme.tertiary;
     accessible-role: button;
@@ -1686,6 +2214,7 @@ component ShortcutCard inherits Rectangle {
     Image {
         x: 13px; width: 18px; height: 18px; source: root.icon;
         colorize: hit.has-hover ? Theme.foreground : Theme.tertiary;
+        animate colorize { duration: 180ms; easing: ease-out; }
     }
     VerticalLayout {
         x: 44px; width: max(0px, chips.x - self.x - 2px);
@@ -1701,7 +2230,7 @@ component ShortcutCard inherits Rectangle {
                 root.shortcut.scope == ShortcutScope.Overlay ? #c084fc1a : #fbbf241a;
             badge-text := Text {
                 text: root.badge; font-size: 10.5px; font-weight: 500; font-family: Settings.shortcut-font; letter-spacing: 0.2625px;
-                color: root.shortcut.scope == ShortcutScope.Main ? Theme.secondary :
+                color: root.shortcut.failed ? #fb7185 : root.shortcut.scope == ShortcutScope.Main ? Theme.secondary :
                     root.shortcut.scope == ShortcutScope.Overlay ? #d8b4fe : #fcd34d;
                 horizontal-alignment: center; vertical-alignment: center;
             }
@@ -1734,7 +2263,7 @@ component ShortcutCard inherits Rectangle {
         x: parent.width - self.width - 12px; y: 48px;
         width: error-text.preferred-width + 20px; height: 25px; border-radius: 8px;
         background: #18181b;
-        error-text := Text { text: Settings.shortcut-message; color: #fb7185; font-size: 11.5px; font-family: Settings.shortcut-font; horizontal-alignment: center; vertical-alignment: center; }
+        error-text := Text { text: Language.t(Settings.shortcut-message); color: #fb7185; font-size: 11.5px; font-family: Settings.shortcut-font; horizontal-alignment: center; vertical-alignment: center; }
     }
     keys := FocusScope {
         key-pressed(event) => {
@@ -1779,10 +2308,12 @@ component ShortcutScopeButton inherits Rectangle {
 
 export component SettingsDialog inherits Rectangle {
     private property <bool> detail;
+    private property <bool> managing;
     in property <bool> double-click-queues;
     callback changed-track-click(bool);
     callback dismiss();
     callback open-local-tracks();
+    pure callback hidden-art(int, bool) -> image;
     private property <bool> confirm-shortcut-reset;
     private property <bool> entering-page;
     function cancel-recording() {
@@ -1813,10 +2344,8 @@ export component SettingsDialog inherits Rectangle {
     }
     border-radius: 24px;
     border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
-    // The full-window backdrop already blurs the scene. Only legacy mode
-    // adds a second blur pass under the dialog itself.
     background: Shell.mobile ? Theme.canvas : Theme.surface.transparentize(0.50);
-    backdrop-blur: Settings.legacy-effects ? 28px : 0px;
+    backdrop-blur: Shell.mobile ? 0px : Settings.legacy-effects ? 28px : 18px;
     drop-shadow-color: #0000007a; drop-shadow-blur: Settings.legacy-effects ? 90px : 32px;
     drop-shadow-offset-y: Settings.legacy-effects ? 28px : 12px;
 
@@ -1984,6 +2513,7 @@ export component SettingsDialog inherits Rectangle {
                     }
                     changed page => {
                         Settings.account-dialog = AccountDialog.Closed;
+                        root.managing = false;
                         if self.page != SettingsPage.Profile { Auth.crop = @image-url(""); }
                         self.content-y = 0px;
                         self.pending-storage = "";
@@ -2002,12 +2532,51 @@ export component SettingsDialog inherits Rectangle {
                     content-width: self.visible-width;
                     rows := VerticalLayout {
                         spacing: 16px; alignment: start; padding-bottom: 16px;
-                        if Settings.page == SettingsPage.Playback && Settings.playback-entries.length > 0: SettingCard {
+                        if Settings.page == SettingsPage.Playback && root.managing: VerticalLayout {
+                            spacing: 12px;
+                            HorizontalLayout {
+                                SectionHeading { text: Language.t("Hidden from recommendations"); horizontal-stretch: 1; }
+                                AccountButton { width: 110px; height: 32px; label: Language.t("Done"); clicked => { root.managing = false; } }
+                            }
+                            if Settings.hidden-tracks.length + Settings.hidden-artists.length == 0: SettingCard {
+                                SettingRow { title: Language.t("Nothing hidden"); }
+                            }
+                            if Settings.hidden-artists.length > 0: VerticalLayout {
+                                spacing: 6px;
+                                SectionHeading { text: Language.t("Artists"); }
+                                for artist-row in Settings.hidden-artists: HiddenCard {
+                                    entry: artist-row; artist: true;
+                                    artwork: root.hidden-art(artist-row.cover-slot, true);
+                                    navigate(is-artist) => { root.dismiss(); Settings.open-hidden(artist-row, is-artist); }
+                                }
+                            }
+                            if Settings.hidden-tracks.length > 0: VerticalLayout {
+                                spacing: 6px;
+                                SectionHeading { text: Language.t("Songs"); }
+                                for track in Settings.hidden-tracks: HiddenCard {
+                                    entry: track;
+                                    artwork: root.hidden-art(track.cover-slot, false);
+                                    navigate(is-artist) => { root.dismiss(); Settings.open-hidden(track, is-artist); }
+                                }
+                            }
+                        }
+                        if Settings.page == SettingsPage.Playback && !root.managing && Settings.playback-entries.length > 0: SettingCard {
+                            init => { Settings.refresh-outputs(); }
                             for entry in Settings.playback-entries: SettingRow {
                                 title: Language.t(entry.title); description: Language.t(entry.description);
                                 font-family: Settings.shortcut-font;
+                                if entry.id == SettingId.Exclusions: AccountButton {
+                                    height: 34px; width: 118px; label: Language.t("Manage");
+                                    clicked => { Settings.manage-hidden("", false); root.managing = true; }
+                                }
+                                if entry.id == SettingId.Output: SettingSelect {
+                                    audio-output: true;
+                                    label: Language.t(entry.title); width: 206px;
+                                    options: Settings.output-labels; selected: Settings.output-index;
+                                    chosen(index) => { Settings.choose-output(index); }
+                                }
                                 if entry.id == SettingId.Autoplay: SettingSwitch {
-                                    label: entry.title; checked: Settings.autoplay;
+                                    label: Language.t(entry.title); checked: Settings.autoplay;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.Autoplay, value); }
                                 }
                                 if entry.id == SettingId.TrackClick: SettingSegments {
@@ -2022,7 +2591,7 @@ export component SettingsDialog inherits Rectangle {
                                     checked: !Settings.resume; selected(value) => { Settings.set-toggle(SettingsToggle.Resume, !value); }
                                 }
                                 if entry.id == SettingId.PauseOnDeviceChange: SettingSwitch {
-                                    label: entry.title; checked: Settings.pause-on-device-change;
+                                    label: Language.t(entry.title); checked: Settings.pause-on-device-change;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.PauseOnDeviceChange, value); }
                                 }
                             }
@@ -2060,7 +2629,7 @@ export component SettingsDialog inherits Rectangle {
                                                 entry.id == SettingId.Cached ? SettingsToggle.Cached :
                                                 entry.id == SettingId.Local ? SettingsToggle.Local :
                                                 entry.id == SettingId.RememberCategory ? SettingsToggle.RememberCategory : SettingsToggle.RememberLayout;
-                                            label: entry.title;
+                                            label: Language.t(entry.title);
                                             checked: entry.id == SettingId.Liked ? Settings.show-liked :
                                                 entry.id == SettingId.Cached ? Settings.show-cached :
                                                 entry.id == SettingId.Local ? Settings.show-local :
@@ -2240,11 +2809,20 @@ export component SettingsDialog inherits Rectangle {
                                 }
                                 if !Settings.searching-shortcuts && Settings.shortcut-scope == ShortcutScope.System: SettingCard {
                                     SettingRow {
-                                        title: "Global shortcuts"; description: Settings.global-status;
-                                        SettingSwitch {
-                                            label: "Enable global shortcuts"; enabled: Settings.global-available;
-                                            checked: Settings.global-enabled && Settings.global-available;
-                                            toggled(value) => { root.cancel-recording(); Settings.set-toggle(SettingsToggle.GlobalShortcuts, value); }
+                                        title: Language.t("Global shortcuts"); description: Language.t(Settings.global-status);
+                                        HorizontalLayout {
+                                            spacing: 8px; cross-axis-alignment: center;
+                                            if Settings.portal-configurable: SettingButton {
+                                                label: Language.t("System settings"); height: 32px;
+                                                width: portal-label.preferred-width + 24px;
+                                                portal-label := Text { visible: false; text: Language.t("System settings"); font-size: 14px; }
+                                                clicked => { Settings.configure-portal(); }
+                                            }
+                                            SettingSwitch {
+                                                label: Language.t("Global shortcuts"); enabled: Settings.global-available || Settings.global-enabled;
+                                                checked: Settings.global-enabled && Settings.global-available;
+                                                toggled(value) => { root.cancel-recording(); Settings.set-toggle(SettingsToggle.GlobalShortcuts, value); }
+                                            }
                                         }
                                     }
                                 }
@@ -2287,8 +2865,12 @@ export component SettingsDialog inherits Rectangle {
                                             label: Language.t(label); height: 38px; horizontal-stretch: 1;
                                             corner-radius: 12px;
                                             background: Theme.hover; centered-icon: true; text-color: Theme.foreground;
-                                            icon-size: 15px; icon: index == 0 ? @image-url("icons/share.svg") : index == 1 ? @image-url("icons/settings-info.svg") : @image-url("icons/github.svg");
+                                            icon-size: 16px; icon: index == 0 ? @image-url("icons/telegram.svg") : index == 1 ? @image-url("icons/discord.svg") : @image-url("icons/github.svg");
                                             clicked => { Settings.open-about-link(index); }
+                                        }
+                                        DonateButton {
+                                            height: 38px; horizontal-stretch: 1; corner-radius: 12px;
+                                            background: Theme.hover; centered-icon: true; icon-size: 16px; text-color: Theme.foreground;
                                         }
                                     }
                                 }
@@ -2311,7 +2893,7 @@ export component SettingsDialog inherits Rectangle {
                                 opacity: Settings.overlay-enabled || entry.id == SettingId.OverlayEnabled ? 1 : 0.4;
                                 animate opacity { duration: 200ms; }
                                 if entry.id == SettingId.OverlayEnabled: SettingSwitch {
-                                    label: entry.title; checked: Settings.overlay-enabled;
+                                    label: Language.t(entry.title); checked: Settings.overlay-enabled;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayEnabled, value); }
                                 }
                                 if entry.id == SettingId.OverlayPosition: positions := Rectangle {
@@ -2345,7 +2927,7 @@ export component SettingsDialog inherits Rectangle {
                                     if Settings.overlay-enabled && Settings.overlay-shortcut-customized: SettingButton {
                                         width: 32px; height: 28px;
                                         icon: @image-url("icons/reset.svg"); icon-size: 15px;
-                                        description: "Reset overlay shortcut";
+                                        description: Language.t("Reset overlay shortcut");
                                         clicked => {
                                             root.cancel-recording();
                                             Settings.reset-shortcut(ShortcutScope.System, ShortcutAction.ToggleOverlay);
@@ -2361,16 +2943,16 @@ export component SettingsDialog inherits Rectangle {
                                     }
                                 }
                                 if entry.id == SettingId.OverlayAutoShow: SettingSwitch {
-                                    label: entry.title; enabled: Settings.overlay-enabled; checked: Settings.overlay-auto-show;
+                                    label: Language.t(entry.title); enabled: Settings.overlay-enabled; checked: Settings.overlay-auto-show;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayAutoShow, value); }
                                 }
                                 if entry.id == SettingId.OverlayTopmost: SettingSwitch {
-                                    label: entry.title; enabled: Settings.overlay-enabled; checked: Settings.overlay-topmost;
+                                    label: Language.t(entry.title); enabled: Settings.overlay-enabled; checked: Settings.overlay-topmost;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayTopmost, value); }
                                 }
                             }
-                            if Settings.overlay-message != "": SettingRow { title: Settings.overlay-message; }
-                            if Settings.shortcut-message != "": SettingRow { title: Settings.shortcut-message; }
+                            if Settings.overlay-message != "": SettingRow { title: Language.t(Settings.overlay-message); }
+                            if Settings.shortcut-message != "": SettingRow { title: Language.t(Settings.shortcut-message); }
                         }
                         if Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify || Settings.page == SettingsPage.Youtube: ProviderSettings {}
                         if Settings.page == SettingsPage.Discord: DiscordSettings {}
@@ -2476,7 +3058,7 @@ export component SettingsDialog inherits Rectangle {
 
     color-dialog := PopupWindow {
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
-        width: 410px; height: 410px; close-policy: close-on-click-outside;
+        width: 410px; height: 564px; close-policy: close-on-click-outside;
         ThemeColorPicker { dismiss => { color-dialog.close(); scope.focus(); } }
     }
 

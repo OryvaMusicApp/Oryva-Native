@@ -16,6 +16,45 @@ const FAILED: &str = "Failed to import playlist";
 const LIMIT: u64 = 12 * 1024 * 1024;
 type Songs = Vec<(String, String)>;
 
+#[derive(Default)]
+pub struct Artwork {
+    pub cover: String,
+    pub previews: HashMap<(String, String), String>,
+}
+
+fn image(value: &Value) -> Option<String> {
+    if let Some(items) = value.as_array() {
+        return items.iter().filter_map(|v| Some((v["width"].as_u64().unwrap_or(0), image(v)?)))
+            .max_by_key(|(width, _)| *width).map(|(_, url)| url);
+    }
+    if value.is_object() {
+        return ["url", "uri", "sources", "thumbnails", "items", "artwork", "image"]
+            .iter().find_map(|k| value.get(k).and_then(image));
+    }
+    let raw = value.as_str()?.replace("{w}", "600").replace("{h}", "600")
+        .replace("{f}", "jpg").replace("%%", "600x600");
+    let raw = if raw.starts_with("//") { format!("https:{raw}") }
+        else if raw.starts_with("avatars.yandex.net/") { format!("https://{raw}") } else { raw };
+    let url = Url::parse(&raw).ok()?;
+    let host = url.host_str()?;
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
+        || url.password().is_some() || url.as_str().len() > 1500
+        || !["scdn.co", "spotifycdn.com", "mzstatic.com", "dzcdn.net", "deezer.com",
+            "sndcdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "avatars.yandex.net", "yastatic.net"]
+            .iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|s| s.ends_with('.'))) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+impl Artwork {
+    fn preview(&mut self, song: &(String, String), value: &Value) {
+        if self.previews.len() < 3 && let Some(url) = image(value) {
+            self.previews.insert(song.clone(), url);
+        }
+    }
+}
+
 pub struct Playlist {
     pub name: &'static str,
     pub source: &'static str,
@@ -46,7 +85,14 @@ pub fn parse(input: &str) -> Option<Playlist> {
     };
     let (name, source, endpoint) = match (host, parts.as_slice()) {
         ("youtube.com" | "music.youtube.com" | "m.youtube.com" | "youtu.be", _) => {
-            let endpoint = if let Some((_, id)) =
+            let video = match parts.as_slice() {
+                [id] if host == "youtu.be" => Some(id.to_string()),
+                ["embed" | "v" | "shorts", id] => Some(id.to_string()),
+                _ => url.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()),
+            };
+            let endpoint = if let Some(id) = video.filter(|id| id.len() == 11 && safe(id) && crate::catalog::youtube_video_id(id).is_some()) {
+                format!("https://www.youtube.com/watch?v={id}")
+            } else if let Some((_, id)) =
                 url.query_pairs().find(|(k, v)| k == "list" && safe(v))
             {
                 format!(
@@ -54,15 +100,7 @@ pub fn parse(input: &str) -> Option<Playlist> {
                     id.strip_prefix("VL").unwrap_or(&id)
                 )
             } else {
-                let id = match parts.as_slice() {
-                    [id] if host == "youtu.be" => id.to_string(),
-                    ["embed" | "v" | "shorts", id] => id.to_string(),
-                    _ => url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned(),
-                };
-                if id.len() != 11 || !safe(&id) || crate::catalog::youtube_video_id(&id).is_none() {
-                    return None;
-                }
-                format!("https://www.youtube.com/watch?v={id}")
+                return None;
             };
             ("YouTube", "youtube", endpoint)
         }
@@ -91,7 +129,7 @@ pub fn parse(input: &str) -> Option<Playlist> {
             (
                 "Deezer",
                 "deezer",
-                format!("https://api.deezer.com/playlist/{id}"),
+                format!("https://api.deezer.com/{}/{id}", if matches!(parts.as_slice(), [.., "track", _]) { "track" } else { "playlist" }),
             )
         }
         ("on.soundcloud.com", [id]) if safe(id) => (
@@ -113,6 +151,8 @@ pub fn parse(input: &str) -> Option<Playlist> {
                 format!("https://soundcloud.com/{artist}/sets/{set}"),
             )
         }
+        ("soundcloud.com" | "m.soundcloud.com", [artist, slug]) if safe(artist) && safe(slug) && *slug != "sets" =>
+            ("SoundCloud", "soundcloud", format!("https://soundcloud.com/{artist}/{slug}")),
         ("music.apple.com" | "geo.music.apple.com" | "itunes.apple.com", path) => {
             let (country, path) = match path {
                 [country, rest @ ..]
@@ -122,23 +162,31 @@ pub fn parse(input: &str) -> Option<Playlist> {
                 }
                 _ => ("us", path),
             };
-            let [kind @ ("playlist" | "album"), .., id] = path else {
+            let [kind @ ("playlist" | "album" | "song"), .., id] = path else {
                 return None;
             };
             let valid = match *kind {
                 "playlist" => id.strip_prefix("pl.").is_some_and(safe),
-                "album" => id.parse::<u64>().is_ok(),
+                "album" | "song" => id.parse::<u64>().is_ok(),
                 _ => false,
             };
             if !valid {
                 return None;
             }
+            let endpoint = if *kind == "album" && let Some((_, song)) = url.query_pairs().find(|(k, _)| k == "i") {
+                format!("https://music.apple.com/{country}/song/{}", song.parse::<u64>().ok()?)
+            } else {
+                format!("https://music.apple.com/{country}/{kind}/{id}")
+            };
             (
                 "Apple Music",
                 "apple",
-                format!("https://music.apple.com/{country}/{kind}/{id}"),
+                endpoint,
             )
         }
+        ("music.yandex.ru" | "music.yandex.com" | "music.yandex.kz" | "music.yandex.by",
+            ["track", id] | ["album", _, "track", id]) if id.parse::<u64>().is_ok() =>
+            ("Yandex Music", "yandex", format!("https://api.music.yandex.net/tracks/{id}")),
         (
             "music.yandex.ru" | "music.yandex.com" | "music.yandex.kz" | "music.yandex.by",
             ["playlists", id],
@@ -210,11 +258,21 @@ impl Playlist {
         &self,
         cancelled: impl Fn() -> bool,
     ) -> Result<(String, usize, Vec<super::yandex_import::Song>), &'static str> {
+        self.yandex_with_art(cancelled, &mut Artwork::default())
+    }
+
+    pub fn yandex_with_art(&self, cancelled: impl Fn() -> bool, art: &mut Artwork)
+        -> Result<(String, usize, Vec<super::yandex_import::Song>), &'static str> {
         if self.source != "yandex" {
             return Err(FAILED);
         }
         let data = super::yandex_import::request(super::client()?.get(&self.endpoint), &cancelled)?;
         let list = &data["result"];
+        art.cover = image(&list["cover"]).or_else(|| image(&list["ogImage"])).unwrap_or_default();
+        if self.endpoint.contains("/tracks/") {
+            let (_, song) = super::yandex_import::Song::parse(&list[0]).ok_or(FAILED)?;
+            return Ok((song.preview().0, 1, vec![song]));
+        }
         let title = list["title"]
             .as_str()
             .map(str::trim)
@@ -227,7 +285,9 @@ impl Playlist {
         let songs = rows
             .iter()
             .filter_map(|row| {
-                super::yandex_import::Song::parse(&row["track"]).map(|(_, song)| song)
+                let (_, song) = super::yandex_import::Song::parse(&row["track"])?;
+                if art.previews.len() < 3 { art.preview(&song.preview(), &row["track"]["coverUri"]); }
+                Some(song)
             })
             .collect();
         Ok((title, rows.len(), songs))
@@ -296,6 +356,10 @@ impl Playlist {
     }
 
     pub fn read(&self, cancelled: impl Fn() -> bool) -> Result<(String, Songs), &'static str> {
+        self.read_with_art(cancelled, &mut Artwork::default())
+    }
+
+    pub fn read_with_art(&self, cancelled: impl Fn() -> bool, art: &mut Artwork) -> Result<(String, Songs), &'static str> {
         if cancelled() {
             return Err("");
         }
@@ -334,22 +398,51 @@ impl Playlist {
                     403 => Err("Access denied. Check app permissions."),
                     404 => Err("Apple Music item was not found."),
                     429 => Err("Too many requests. Wait a bit and try again."),
-                    200 => serde_json::from_reader(std::io::BufReader::new(reply.take(LIMIT)))
-                        .map_err(|_| FAILED),
+                    200 => {
+                        let data: Value = serde_json::from_reader(std::io::BufReader::new(reply.take(LIMIT)))
+                            .map_err(|_| FAILED)?;
+                        let attrs = &data["data"][0]["attributes"];
+                        if art.cover.is_empty() { art.cover = image(&attrs["artwork"]).unwrap_or_default(); }
+                        for item in rows(&data["data"][0]["relationships"]["tracks"]["data"]).take(3) {
+                            let a = &item["attributes"];
+                            if let Some(song) = apple_song(&a["name"], &a["artistName"]) {
+                                art.preview(&song, &a["artwork"]);
+                            }
+                        }
+                        Ok(data)
+                    }
                     _ => Err(FAILED),
                 }
             });
         }
         if self.endpoint.starts_with("https://spotify.link/") {
             let target = self.resolve(&client)?;
-            return target
-                .decode(&Self::fetch(client.get(target.endpoint.clone()))?)
-                .ok_or(FAILED);
+            return target.read_with_art(cancelled, art);
+        }
+        if self.source == "apple" && let Some((prefix, id)) = self.endpoint.split_once("/song/") {
+            let country = prefix.rsplit('/').next().ok_or(FAILED)?;
+            let reply = Self::fetch(client.get(format!("https://itunes.apple.com/lookup?id={id}&country={country}")))?;
+            let data: Value = serde_json::from_str(&reply).map_err(|_| FAILED)?;
+            let row = rows(&data["results"]).find(|t| t["trackId"].as_u64() == id.parse().ok()).ok_or(FAILED)?;
+            let item = apple_song(&row["trackName"], &row["artistName"]).ok_or(FAILED)?;
+            art.preview(&item, &row["artworkUrl100"]);
+            return Ok((item.0.clone(), vec![item]));
         }
         let html = Self::fetch(client.get(&self.endpoint))?;
         if self.source == "deezer" {
             let data: Value = serde_json::from_str(&html).map_err(|_| FAILED)?;
+            art.cover = ["picture_xl", "picture_big", "picture_medium", "picture"].iter()
+                .find_map(|key| image(&data[key])).unwrap_or_default();
+            for t in rows(&data["tracks"]["data"]).take(3) {
+                if let Some(pair) = song(&t["title"], &t["artist"]["name"]) {
+                    art.preview(&pair, &t["album"]["cover_medium"]);
+                }
+            }
             drop(html);
+            if self.endpoint.contains("/track/") {
+                let item = song(&data["title"], &data["artist"]["name"]).ok_or(FAILED)?;
+                return Ok((item.0.clone(), vec![item]));
+            }
             return deezer(data, |offset| {
                 if cancelled() {
                     return Err("");
@@ -358,10 +451,25 @@ impl Playlist {
                 serde_json::from_str(&Self::fetch(client.get(url))?).map_err(|_| FAILED)
             });
         }
-        self.decode(&html).ok_or(FAILED)
+        let mut result = self.decode_with_art(&html, art).ok_or(FAILED)?;
+        if self.source == "spotify" && (result.0 == "Spotify" || art.cover.is_empty())
+            && !cancelled() && let Some(page) = self.spotify_page()
+            && let Ok(raw) = Self::fetch(client.get("https://open.spotify.com/oembed").query(&[("url", page)]))
+            && let Ok(meta) = serde_json::from_str::<Value>(&raw) {
+            if result.0 == "Spotify" && let Some(title) = meta["title"].as_str().filter(|s| !s.trim().is_empty()) {
+                result.0 = title.trim().chars().take(200).collect();
+            }
+            if art.cover.is_empty() { art.cover = image(&meta["thumbnail_url"]).unwrap_or_default(); }
+        }
+        Ok(result)
     }
 
+    #[cfg(test)]
     fn decode(&self, html: &str) -> Option<(String, Songs)> {
+        self.decode_with_art(html, &mut Artwork::default())
+    }
+
+    fn decode_with_art(&self, html: &str, art: &mut Artwork) -> Option<(String, Songs)> {
         let (title, songs): (Value, Songs) = match self.source {
             "spotify" => {
                 let entity = ["__NEXT_DATA__", "initial-state", "session"]
@@ -370,7 +478,11 @@ impl Playlist {
                         let data = embedded(html, &format!("id=\"{id}\""))?;
                         super::find_field(&data, "entity").cloned()
                     })?;
-                let title = entity.get("title").unwrap_or(&entity["name"]);
+                art.cover = image(&entity["coverArt"]).or_else(|| image(&entity["visualIdentity"]["image"]))
+                    .or_else(|| image(&entity["images"])).unwrap_or_default();
+                let title = [&entity["name"], &entity["title"]].into_iter()
+                    .find(|v| v.as_str().is_some_and(|s| !s.trim().is_empty() && s != "Spotify"))
+                    .unwrap_or(&entity["title"]);
                 let spotify_song = |title: &Value, subtitle: &Value| {
                     let title = title.as_str()?.trim();
                     let artist = subtitle
@@ -385,18 +497,24 @@ impl Playlist {
                     };
                     (!title.is_empty()).then(|| (title.to_owned(), artist))
                 };
-                let mut tracks: Songs = rows(&entity["trackList"])
-                    .filter_map(|t| spotify_song(&t["title"], &t["subtitle"]))
-                    .collect();
-                if tracks.is_empty() && self.endpoint.contains("/embed/track/") {
-                    tracks.extend(spotify_song(title, &entity["subtitle"]));
-                }
+                let tracks: Songs = if self.endpoint.contains("/embed/track/") {
+                    vec![spotify_song(title, &entity["subtitle"])?]
+                } else {
+                    rows(&entity["trackList"])
+                    .filter_map(|t| {
+                        let pair = spotify_song(&t["title"], &t["subtitle"])?;
+                        art.preview(&pair, t.get("coverArt").unwrap_or(&t["albumOfTrack"]["coverArt"]));
+                        Some(pair)
+                    })
+                    .collect()
+                };
                 (title.clone(), tracks)
             }
             "apple" => {
                 let data = embedded(html, "id=\"serialized-server-data\"").unwrap_or(Value::Null);
                 let page = &data.get("data").unwrap_or(&data)[0]["data"];
                 let header = &page["sections"][0]["items"][0];
+                art.cover = image(&header["artwork"]).or_else(|| image(&page["seoData"]["ogImage"])).unwrap_or_default();
                 let mut tracks: Songs = rows(&page["sections"])
                     .flat_map(|s| rows(&s["items"]))
                     .filter_map(|item| {
@@ -409,7 +527,7 @@ impl Playlist {
                                 &item["title"],
                                 item.get("artistName").unwrap_or(&item["subtitle"]),
                             )
-                        })
+                        }).inspect(|pair| art.preview(pair, &item["artwork"]))
                     })
                     .collect();
                 let mut title = header
@@ -436,6 +554,7 @@ impl Playlist {
                         tracks = linked;
                         title = schema["name"].clone();
                     }
+                    if art.cover.is_empty() { art.cover = image(&schema["image"]).unwrap_or_default(); }
                 }
                 if header["trackCount"]
                     .as_u64()
@@ -475,6 +594,11 @@ fn apple(
         fetch(&prefix)
     })?;
     let resource = data.pointer_mut("/data/0").ok_or(FAILED)?;
+    if kind == "song" {
+        let attrs = &resource["attributes"];
+        let item = apple_song(&attrs["name"], &attrs["artistName"]).ok_or(FAILED)?;
+        return Ok((item.0.clone(), vec![item]));
+    }
     let title = resource["attributes"]["name"]
         .as_str()
         .unwrap_or("Apple Music")
@@ -849,6 +973,11 @@ impl Playlist {
         catalog: &crate::catalog::Catalog,
         cancelled: impl Fn() -> bool,
     ) -> Result<(String, Vec<Track>), &'static str> {
+        self.canonical_with_art(catalog, cancelled, &mut Artwork::default())
+    }
+
+    pub fn canonical_with_art(&self, catalog: &crate::catalog::Catalog, cancelled: impl Fn() -> bool,
+        art: &mut Artwork) -> Result<(String, Vec<Track>), &'static str> {
         if cancelled() {
             return Err("");
         }
@@ -866,6 +995,11 @@ impl Playlist {
                 let html = Self::fetch(client.get(&endpoint)).ok()?;
                 let (_, rest) = html.split_once("window.__sc_hydration")?;
                 let mut data = embedded(rest.trim_start(), "=")?;
+                if !endpoint.contains("/sets/") {
+                    let track = data.as_array_mut()?.iter_mut().find(|v| v["hydratable"] == "sound")?
+                        .get_mut("data")?.take();
+                    return Some(json!({"title": track["title"], "tracks": [track]}));
+                }
                 let list = data
                     .as_array_mut()?
                     .iter_mut()
@@ -883,11 +1017,13 @@ impl Playlist {
             };
             let list = match hydrated() {
                 Some(data) => data,
+                None if !endpoint.ends_with("/likes") && !endpoint.contains("/sets/") => return Err(FAILED),
                 None => catalog
                     .soundcloud
                     .import_collection(&endpoint, &cancelled)
                     .map_err(|_| FAILED)?,
             };
+            art.cover = image(&list["artwork_url"]).unwrap_or_default().replace("-large.", "-t500x500.");
             return soundcloud(&list, |ids| {
                 if cancelled() {
                     return Err("");
@@ -961,9 +1097,13 @@ impl Playlist {
             return Ok((name.chars().take(200).collect(), vec![track]));
         }
         let id = self.endpoint.split_once("list=").ok_or(FAILED)?.1;
-        let load = |music| {
+        let mut load = |music| {
             let browse = |body| innertube(music, "browse", body);
             let page = browse(json!({"browseId":format!("VL{id}")}))?;
+            art.cover = image(&page["microformat"]["microformatDataRenderer"]["thumbnail"])
+                .or_else(|| super::find_field(&page["header"], "thumbnails").and_then(image))
+                .or_else(|| super::find_field(&page["sidebar"], "thumbnails").and_then(image))
+                .unwrap_or_default();
             youtube(page, |token| browse(json!({"continuation":token})))
         };
         load(false).or_else(|err| {
@@ -1097,6 +1237,13 @@ mod tests {
     #[test]
     fn alternate_embed_and_album_links() {
         let track = parse("spotify.com/intl-de/track/abc?si=ignored").unwrap();
+        let related = r#"<script id="initial-state">{"data":{"entity":{"name":"Song","subtitle":"Artist","trackList":[{"title":"Other","subtitle":"Else"}]}}}</script>"#;
+        assert_eq!(track.decode(related).unwrap().1, [("Song".into(), "Artist".into())]);
+        assert_eq!(parse("music.apple.com/de/album/name/123?i=456").unwrap().endpoint, "https://music.apple.com/de/song/456");
+        assert_eq!(parse("music.yandex.ru/album/1/track/2").unwrap().endpoint, "https://api.music.yandex.net/tracks/2");
+        assert_eq!(parse("deezer.com/us/track/9").unwrap().endpoint, "https://api.deezer.com/track/9");
+        assert_eq!(parse("youtube.com/watch?v=abcdefghijk&list=PL_1").unwrap().endpoint, "https://www.youtube.com/watch?v=abcdefghijk");
+        assert_eq!(parse("soundcloud.com/artist/song").unwrap().endpoint, "https://soundcloud.com/artist/song");
         let html = r#"<script id="initial-state">{"data":{"entity":{"name":"Song","subtitle":"Artist"}}}</script>"#;
         assert_eq!(
             track.decode(html).unwrap().1,
@@ -1126,6 +1273,27 @@ mod tests {
         }
         let link = parse(" https://music.youtube.com/watch?v=abc&list=PL_1&si=ignored ").unwrap();
         assert_eq!(link.endpoint, "https://www.youtube.com/playlist?list=PL_1");
+    }
+
+    #[test]
+    fn public_artwork_keeps_the_playlist_separate_from_song_previews() {
+        let list = parse("open.spotify.com/playlist/test").unwrap();
+        let data = json!({"entity":{"name":"Fixture","title":"Spotify",
+            "coverArt":{"sources":[{"width":64,"url":"https://i.scdn.co/small"},
+                {"width":640,"url":"https://mosaic.scdn.co/large"}]},
+            "trackList":[{"title":"Test","subtitle":"Artist","coverArt":{"sources":[{"url":"https://i.scdn.co/song"}]}}]}});
+        let mut art = Artwork::default();
+        let (name, songs) = list.decode_with_art(&format!("<script id=\"__NEXT_DATA__\">{data}</script>"), &mut art).unwrap();
+        assert_eq!(name, "Fixture");
+        assert_eq!(art.cover, "https://mosaic.scdn.co/large");
+        assert_eq!(art.previews[&songs[0]], "https://i.scdn.co/song");
+        for bad in ["https://scdn.co.invalid/test", "http://i.scdn.co/test", "https://user@i.scdn.co/test", "file:///test"] {
+            assert!(image(&json!(bad)).is_none());
+        }
+        for host in ["i.ytimg.com", "i1.sndcdn.com", "is1-ssl.mzstatic.com", "cdn-images.dzcdn.net"] {
+            assert!(image(&json!(format!("https://{host}/a"))).is_some());
+        }
+        assert_eq!(image(&json!("avatars.yandex.net/test/%%")).unwrap(), "https://avatars.yandex.net/test/600x600");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use oryva_core::client_track::Track;
 use oryva_platform::integrations::{Access, Provider, ProviderProfile, ProviderRequest, ProviderSession};
 use slint::{ComponentHandle, Model, Timer, TimerMode};
 use oryva_platform::integrations::yandex_import::{Matched, Proposal, RecordingIndex};
+use oryva_platform::integrations::playlist::Artwork;
 use std::{cell::RefCell, io::Read, rc::Rc, sync::{Arc, Weak, mpsc}, time::{Duration, Instant}};
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -21,6 +22,7 @@ pub(crate) enum Write {
 }
 
 pub(crate) struct ImportPlan {
+    cover: String,
     pub title: String,
     pub ids: Vec<String>,
     pub source: &'static str,
@@ -50,11 +52,16 @@ impl ImportPlan {
 
     pub fn tag(&self) -> String {
         // Electron 1.8.21 only understands the original wire prefix.
-        if matches!(self.source, "yandex" | "spotify") {
+        let mut tag = if matches!(self.source, "yandex" | "spotify") {
             format!("\u{2063}lane-source:{}", self.source)
         } else {
             format!("\u{2063}oryva-source:{}", self.source)
+        };
+        if !self.cover.is_empty() {
+            tag.push_str("\u{2063}oryva-cover:");
+            tag.push_str(&self.cover);
         }
+        tag
     }
 }
 
@@ -68,6 +75,7 @@ pub(crate) struct Checkpoint {
 
 enum YoutubeUpdate {
     Unchanged,
+    CheckVault,
     Expired(u64),
     Connected(Access, ProviderProfile, Option<u64>),
     Disconnected,
@@ -90,13 +98,19 @@ fn restore_youtube(
     commands: &mpsc::Sender<Command>, owner: &str, native: bool, known: u64,
 ) -> Result<YoutubeUpdate, &'static str> {
     if native {
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
         {
-            let access = Access::native_youtube(owner)?;
-            let profile = access.profile(Provider::Youtube).unwrap_or_default();
+            let synced = crate::provider_accounts::sync_tv(commands, owner, false);
+            if known > 0 && synced == Ok(Some(known)) {
+                return Ok(YoutubeUpdate::Unchanged);
+            }
+            let Ok(mut access) = Access::native_youtube(owner) else {
+                return Ok(YoutubeUpdate::CheckVault);
+            };
+            let profile = access.native_youtube_profile(owner).unwrap_or_default();
             return Ok(YoutubeUpdate::Connected(access, profile, None));
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
         return Err("Account unavailable");
     }
     let remote = session(commands, owner, ProviderRequest::Read(Provider::Youtube, known))?;
@@ -392,6 +406,7 @@ struct Review {
 }
 #[derive(Default)]
 struct SaveProgress {
+    cover: String,
     id: Option<String>,
     create_attempted: bool,
     finished: bool,
@@ -405,6 +420,15 @@ struct SaveProgress {
 }
 
 impl Review {
+    fn single_link(&self, from_link: bool) -> bool {
+        from_link && self.total == 1 && self.tracks.len() == 1
+    }
+
+    fn save_single(&self, write: impl FnOnce(Write) -> Result<Checkpoint, &'static str>) -> Result<(), &'static str> {
+        let [track] = self.tracks.as_slice() else { return Err("No matching tracks found") };
+        write(Write::Like(Box::new(track.clone()))).map(drop)
+    }
+
     fn matched(title: String, total: usize, source: &'static str, yandex_likes: bool, rows: Vec<Matched>) -> Self {
         let mut proposals = Vec::new();
         let tracks = rows.into_iter().enumerate().map(|(index, row)| {
@@ -437,6 +461,7 @@ impl Review {
             mut progress: impl FnMut(usize) -> Result<(), &'static str>) -> Result<(), &'static str> {
         let p = &mut self.progress;
         let plan = |lookup_only| ImportPlan {
+            cover: p.cover.clone(),
             title: self.title.clone(),
             ids: self.tracks.iter().map(|t| t.id.clone()).collect(),
             source: self.source,
@@ -533,10 +558,12 @@ fn ambiguous_write(error: &str) -> bool {
 }
 
 enum ResultState {
-    Progress(String),
+    Preview(String, Vec<(String, String, String)>),
+    Cover(usize, String),
+    Progress(String, usize, usize),
     Review(Review),
     Partial(Review, String),
-    Saved(String, String),
+    Saved(String, String, String, String),
     Done(String),
 }
 #[derive(Default)]
@@ -583,6 +610,26 @@ fn pick() -> Result<Option<(String, String)>, &'static str> {
     Err("File picker unavailable")
 }
 
+fn preview(settings: &Settings, state: &mut State, review: &Review) {
+    if !settings.get_import_from_link() { return; }
+    let single = review.single_link(true);
+    settings.set_import_single(single);
+    settings.set_import_cover(state.register_cover(&review.progress.cover));
+    settings.set_import_total(review.total as i32);
+    settings.set_import_selected(review.tracks.len() as i32);
+    let covers = review.tracks.iter().filter(|t| !t.cover_url.is_empty()).take(4)
+        .map(|t| state.register_cover(&t.cover_url)).collect::<Vec<_>>();
+    settings.set_import_artwork(slint::ModelRc::new(slint::VecModel::from(covers)));
+    settings.set_import_title(if single { "".into() } else { review.title.as_str().into() });
+    let limit = if review.proposals.is_empty() { 3 } else { 1 };
+    let rows = review.tracks.iter().take(limit).map(|track| crate::ImportPreview {
+        origin: crate::track_origin(&track.id),
+        title: track.title.as_str().into(), artist: track.artists.as_str().into(),
+        cover_slot: state.register_cover(&track.cover_url),
+    }).collect::<Vec<_>>();
+    settings.set_import_preview(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
 fn reset(settings: &Settings, import: &mut Import) {
     import.alive = None;
     if let Some(cancelled) = import.saving.take() {
@@ -592,6 +639,16 @@ fn reset(settings: &Settings, import: &mut Import) {
     import.review = None;
     import.saved = None;
     settings.set_import_retry(false);
+    settings.set_import_preview(Default::default());
+    settings.set_import_artwork(Default::default());
+    settings.set_import_total(0);
+    settings.set_import_selected(0);
+    settings.set_import_single(false);
+    settings.set_import_cover(0);
+    settings.set_import_also_like(false);
+    settings.set_import_complete(false);
+    settings.set_import_title("".into());
+    settings.set_import_fraction(-1.);
     settings.set_import_choices(Default::default());
     settings.set_import_open(false);
     settings.set_import_busy(false);
@@ -607,13 +664,17 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         let weak = ui.as_weak();
         move |index, accepted| {
             let Some(ui) = weak.upgrade() else { return };
-            let choices = ui.global::<Settings>().get_import_choices();
+            let settings = ui.global::<Settings>();
+            let choices = settings.get_import_choices();
+            let mut selected = settings.get_import_selected();
             for i in 0..choices.row_count() {
                 if (index < 0 || index as usize == i) && let Some(mut item) = choices.row_data(i) {
+                    selected += i32::from(accepted) - i32::from(item.accepted);
                     item.accepted = accepted;
                     choices.set_row_data(i, item);
                 }
             }
+            settings.set_import_selected(selected);
         }
     });
     settings.on_cancel_import({
@@ -664,6 +725,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             settings.set_import_busy(true);
             settings.set_import_yandex(yandex);
             settings.set_import_from_link(playlist.is_some() && !spotify_likes);
+            if import.owner.is_none() {
+                reset(&settings, &mut import);
+                settings.set_import_message("Sign in to your Oryva account to import tracks.".into());
+                return;
+            }
+            if !yandex && (link.is_empty() || spotify_likes) && !settings.get_spotify_account().connected {
+                reset(&settings, &mut import);
+                settings.set_import_message("Connect Spotify in Settings before importing personal playlists or CSV files.".into());
+                return;
+            }
             settings.set_import_message(
                 if playlist.is_some() {
                     "Importing…"
@@ -692,27 +763,45 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             *last = Some(Instant::now());
                             let label = crate::locale::lookup(locale, "Matching tracks in Oryva: {done} of {total}")
                                 .replace("{done}", &done.to_string()).replace("{total}", &total.to_string());
-                            !matches!(send.try_send(ResultState::Progress(label)), Err(mpsc::TrySendError::Disconnected(_)))
+                            !matches!(send.try_send(ResultState::Progress(label, done, total)), Err(mpsc::TrySendError::Disconnected(_)))
                         };
-                        let match_yandex = |title: String, total: usize, songs: Vec<_>, likes: bool| {
+                        let show = |title: &str, pairs: Vec<(String, String)>, art: &Artwork| {
+                            let rows = pairs.into_iter().map(|pair| {
+                                let url = art.previews.get(&pair).cloned().unwrap_or_default();
+                                (pair.0, pair.1, url)
+                            }).collect();
+                            let _ = send.send(ResultState::Preview(title.to_owned(), rows));
+                        };
+                        let cover = |i, track: &Track| {
+                            if !track.cover_url.is_empty() {
+                                let _ = send.send(ResultState::Cover(i, track.cover_url.clone()));
+                            }
+                        };
+                        let mut art = Artwork::default();
+                        let match_yandex = |title: String, total: usize, songs: Vec<oryva_platform::integrations::yandex_import::Song>, likes: bool, art: Artwork| {
                             let catalog = catalog.as_ref().ok_or("Could not reach the Oryva catalog")?;
-                            let tracks = oryva_platform::integrations::yandex_import::match_songs(
-                                catalog, &songs, progress)?;
+                            if !likes {
+                                show(&title, songs.iter().take(3).map(|s| s.preview()).collect(), &art);
+                            }
+                            let tracks = oryva_platform::integrations::yandex_import::match_songs_with_preview(
+                                catalog, &songs, progress, cover)?;
                             if tracks.is_empty() { return Err("No matching tracks found"); }
-                            Ok(Review::matched(title, total, if likes { "yandex" } else { "yandex-playlist" }, likes, tracks))
+                            let mut review = Review::matched(title, total, if likes { "yandex" } else { "yandex-playlist" }, likes, tracks);
+                            review.progress.cover = art.cover;
+                            Ok(review)
                         };
                         let (title, songs) = if let Some(playlist) = playlist {
                             let catalog = catalog.as_ref().ok_or("Sign in to your Oryva account to import tracks.")?;
                             if matches!(source, "youtube" | "soundcloud") {
-                                let (title, tracks) = playlist.canonical_tracks(catalog, cancelled)?;
+                                let (title, tracks) = playlist.canonical_with_art(catalog, cancelled, &mut art)?;
                                 return Ok(Review { title, total: tracks.len(), tracks, source,
-                                    proposals: vec![], yandex_likes: false, progress: SaveProgress::default() });
+                                    proposals: vec![], yandex_likes: false, progress: SaveProgress { cover: art.cover, ..Default::default() } });
                             }
                             if source == "yandex" {
-                                let (title, total, songs) = playlist.yandex_tracks(cancelled)?;
-                                return match_yandex(title, total, songs, false);
+                                let (title, total, songs) = playlist.yandex_with_art(cancelled, &mut art)?;
+                                return match_yandex(title, total, songs, false, art);
                             }
-                            let public = playlist.read(cancelled);
+                            let public = playlist.read_with_art(cancelled, &mut art);
                             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                             let public = if source == "spotify" && !cancelled()
                                 && let Some(page) = playlist.spotify_page()
@@ -729,12 +818,19 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                                     unreachable!()
                                 };
                                 match full {
-                                    Ok(full) => Ok(full),
+                                    Ok((mut title, songs)) => {
+                                        if let Ok((name, _)) = &public && (title == "Spotify" || title.trim().is_empty()) {
+                                            title.clone_from(name);
+                                        }
+                                        Ok((title, songs))
+                                    }
                                     Err(error) if incomplete || cancelled() => Err(error),
                                     _ => public,
                                 }
                             } else { public };
-                            public?
+                            public.map_err(|e| if e == "Sign in to Spotify" {
+                                "Connect Spotify in Settings before importing personal playlists or CSV files."
+                            } else { e })?
                         } else if yandex {
                             let (commands, owner) =
                                 account.ok_or("Sign in to your Oryva account to import tracks.")?;
@@ -756,7 +852,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             let access = session(&commands, &owner, ProviderRequest::Read(Provider::Yandex, 0))?
                                 .session.filter(Access::active).ok_or("Not signed in")?;
                             let (total, songs) = access.yandex_likes(cancelled)?;
-                            return match_yandex("Music from Yandex".into(), total, songs, true);
+                            return match_yandex("Music from Yandex".into(), total, songs, true, art);
                         } else {
                             let Some((title, text)) = pick()? else {
                                 return Err("");
@@ -766,12 +862,15 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         let catalog =
                             catalog.ok_or("Sign in to your Oryva account to import tracks.")?;
                         let total = songs.len();
-                        let tracks = oryva_platform::integrations::yandex_import::match_playlist(
-                            &catalog, &songs, progress)?;
+                        show(&title, songs.iter().take(3).cloned().collect(), &art);
+                        let tracks = oryva_platform::integrations::yandex_import::match_playlist_with_preview(
+                            &catalog, &songs, progress, cover)?;
                         if tracks.is_empty() {
                             return Err("No matching tracks found");
                         }
-                        Ok(Review::matched(title, total, source, false, tracks))
+                        let mut review = Review::matched(title, total, source, false, tracks);
+                        review.progress.cover = art.cover;
+                        Ok(review)
                     })();
                     let _ =
                         send.send(result.map_or_else(
@@ -789,7 +888,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             let Some(ui) = weak.upgrade() else { return };
             let settings = ui.global::<Settings>();
             let mut import = current.borrow_mut();
-            let state = state.borrow();
+            let mut state = state.borrow_mut();
             if import.owner.as_deref() != state.desktop.account_owner() {
                 return;
             }
@@ -810,7 +909,13 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 review.apply_decisions(|row| choices.row_data(row).is_some_and(|c| c.accepted));
                 settings.set_import_choices(Default::default());
             }
-            let also_like = review.yandex_likes && state.desktop.player.preferences.yandex_also_like;
+            let also_like = (review.yandex_likes && state.desktop.player.preferences.yandex_also_like)
+                || (settings.get_import_from_link() && settings.get_import_also_like());
+            let single = review.single_link(settings.get_import_from_link());
+            preview(&settings, &mut state, &review);
+            settings.set_import_fraction(0.);
+            settings.set_import_message(format!("{} 0/{}", crate::locale::lookup(
+                ui.global::<crate::Language>().get_selected() as usize, "Saving tracks…"), review.tracks.len()).into());
             let (send, receive) = mpsc::sync_channel(2);
             import.job = Some(receive);
             settings.set_import_busy(true);
@@ -836,10 +941,21 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         rx.recv().unwrap_or(Err("Account unavailable"))
                     };
                     let total = review.tracks.len();
+                    if single {
+                        let result = review.save_single(write);
+                        let _ = commands.send(Command::Sync);
+                        let outcome = match result {
+                            Ok(()) => ResultState::Done(crate::locale::lookup(locale, "Added to Liked Songs: {added}. Failed: {failed}.")
+                                .replace("{added}", "1").replace("{failed}", "0")),
+                            Err(error) => ResultState::Partial(review, error.into()),
+                        };
+                        let _ = send.send(outcome);
+                        return;
+                    }
                     let result = review.save(also_like, write, |saved| {
                         if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("Cancelled"); }
                         let label = crate::locale::lookup(locale, "Saving tracks…");
-                        match send.try_send(ResultState::Progress(format!("{label} {saved}/{total} · {}%", saved * 100 / total))) {
+                        match send.try_send(ResultState::Progress(format!("{label} {saved}/{total} · {}%", saved * 100 / total), saved, total)) {
                             Err(mpsc::TrySendError::Disconnected(_)) => Err("Cancelled"),
                             _ => Ok(()),
                         }
@@ -858,7 +974,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             .replace("{added}", &p.liked.to_string()).replace("{failed}", &p.missing.as_ref().map_or(p.added, Vec::len).to_string()));
                     }
                     let outcome = match (result, p.id.clone()) {
-                        (Ok(()), Some(id)) => ResultState::Saved(id, message),
+                        (Ok(()), Some(id)) => ResultState::Saved(id, message, review.title, review.progress.cover),
                         (Err(error), _) => ResultState::Partial(review, format!("{} · {message}", crate::locale::lookup(locale, error))),
                         _ => ResultState::Done(result.err().unwrap_or("Import failed").into()),
                     };
@@ -905,7 +1021,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 return;
             };
             let native = settings.get_youtube_oauth_connected();
-            let revision = shared.borrow().as_ref().filter(|(id, _)| id == &owner).map(|(_, r)| *r);
+            let revision = if native {
+                state.desktop.youtube.as_ref().filter(|a| !a.refresh_due()).and_then(|a| a.tv_revision())
+            } else {
+                shared.borrow().as_ref().filter(|(id, _)| id == &owner).map(|(_, r)| *r)
+            };
             if disconnect && (native || revision.is_none()) { return; }
             let request = generation.get().wrapping_add(1);
             generation.set(request);
@@ -1015,6 +1135,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             checked_youtube = Some(Instant::now());
             match result {
                 Ok(YoutubeUpdate::Unchanged) => {}
+                Ok(YoutubeUpdate::CheckVault) => {
+                    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+                    state.borrow().desktop.providers.check_youtube(&ui);
+                }
                 Ok(YoutubeUpdate::Expired(revision)) => {
                     *shared.borrow_mut() = Some((id, revision));
                     library.borrow_mut().take();
@@ -1070,9 +1194,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             spotify.borrow_mut().tick(&ui, &mut state, SettingsPage::Spotify);
         }
         // Restore on login, then check revisions without reloading unchanged libraries.
-        // Local Google grants are refreshed through the vault, never the TV endpoint.
+        // The shared TV client must also observe remote sign-out before expiry.
         let due = if native {
-            state.borrow().desktop.youtube.as_ref().is_none_or(|a| a.refresh_due())
+            state.borrow().desktop.youtube.as_ref().is_none_or(|a| a.refresh_due() || a.tv_revision().is_some())
         } else { true };
         if owner.is_some() && due && settings.get_provider_ready()
             && !settings.get_youtube_busy() && !settings.get_provider_busy()
@@ -1127,21 +1251,46 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         let Some(job) = &import.job else { return };
         match job.try_recv() {
             Err(mpsc::TryRecvError::Empty) => (),
-            Ok(ResultState::Progress(message)) => settings.set_import_message(message.into()),
+            Ok(ResultState::Cover(i, url)) => {
+                let rows = settings.get_import_preview();
+                if let Some(mut row) = rows.row_data(i) && row.cover_slot == 0 {
+                    row.cover_slot = state.borrow_mut().register_cover(&url);
+                    rows.set_row_data(i, row);
+                }
+            }
+            Ok(ResultState::Preview(title, songs)) => {
+                if settings.get_import_from_link() {
+                    if songs.len() > 1 { settings.set_import_title(title.into()); }
+                    let rows = songs.into_iter().map(|(title, artist, url)| crate::ImportPreview {
+                        origin: Default::default(),
+                        title: title.into(), artist: artist.into(), cover_slot: state.borrow_mut().register_cover(&url),
+                    }).collect::<Vec<_>>();
+                    settings.set_import_preview(slint::ModelRc::new(slint::VecModel::from(rows)));
+                }
+            }
+            Ok(ResultState::Progress(message, done, total)) => {
+                settings.set_import_fraction(done as f32 / total.max(1) as f32);
+                settings.set_import_message(message.into());
+            }
             Ok(ResultState::Partial(review, message)) => {
                 reset(&settings, &mut import);
+                preview(&settings, &mut state.borrow_mut(), &review);
                 settings.set_import_message(message.into());
                 settings.set_import_ready(true);
                 settings.set_import_retry(true);
                 import.review = Some(review);
             }
-            Ok(ResultState::Saved(id, message)) => {
+            Ok(ResultState::Saved(id, message, title, cover)) => {
                 reset(&settings, &mut import);
+                settings.set_import_complete(true);
+                settings.set_import_title(title.into());
+                settings.set_import_cover(state.borrow_mut().register_cover(&cover));
                 settings.set_import_message(message.into());
                 import.saved = Some(id);
             }
             Ok(ResultState::Review(review)) => {
                 reset(&settings, &mut import);
+                preview(&settings, &mut state.borrow_mut(), &review);
                 let choices = review.proposals.iter().map(|(index, proposal)| {
                     let track = &review.tracks[*index];
                     let seconds = (track.duration_ms / 1000.).round() as u64;
@@ -1149,20 +1298,19 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         original: format!("{}. {}", proposal.position + 1, proposal.original).into(),
                         candidate: format!("{} — {}", track.title, track.artists).into(),
                         detail: format!("{}% · {}:{:02}", proposal.score, seconds / 60, seconds % 60).into(),
-                        accepted: true,
+                        accepted: false,
                     }
                 }).collect::<Vec<_>>();
                 settings.set_import_choices(slint::ModelRc::new(slint::VecModel::from(choices)));
                 settings.set_import_ready(true);
-                settings.set_import_message(
-                    format!(
-                        "{} · {}/{}",
-                        review.title,
-                        review.tracks.len() - review.proposals.len(),
-                        review.total
-                    )
-                    .into(),
-                );
+                let matched = review.tracks.len() - review.proposals.len();
+                settings.set_import_selected(matched as i32);
+                settings.set_import_message(if settings.get_import_from_link() {
+                    format!("{} · {}/{}", crate::locale::lookup(ui.global::<crate::Language>().get_selected() as usize,
+                        "Review Import"), review.tracks.len(), review.total).into()
+                } else {
+                    format!("{} · {matched}/{}", review.title, review.total).into()
+                });
                 import.review = Some(review);
             }
             other => {
@@ -1175,6 +1323,35 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         }
     });
     timer
+}
+
+#[test]
+fn import_cover_preserves_source_and_resume_identity() {
+    for source in ["spotify", "apple", "youtube", "yandex-playlist", "deezer", "soundcloud"] {
+        let mut plan = ImportPlan { source, title: "Fixture".into(), ids: vec!["a".into()],
+            lookup_only: false, yandex_likes: false, cover: String::new() };
+        let identity = plan.pending_label();
+        plan.cover = "https://i.scdn.co/test".into();
+        assert_eq!(identity, plan.pending_label());
+        assert_eq!(oryva_platform::account::playlist_source(&plan.tag()), Some(source));
+        assert_eq!(oryva_platform::account::playlist_cover(&plan.tag()), Some(plan.cover.as_str()));
+        assert!(oryva_platform::account::playlist_description(&plan.tag()).is_empty());
+    }
+}
+
+#[test]
+fn single_link_only_likes_the_selected_track() {
+    let mut review = Review::matched("Example".into(), 1, "spotify", false, vec![Matched {
+        track: Track { id: "fixture".into(), ..Default::default() }, proposal: None,
+    }]);
+    assert!(review.single_link(true));
+    assert!(!review.single_link(false));
+    review.save_single(|step| {
+        assert!(matches!(step, Write::Like(track) if track.id == "fixture"));
+        Ok(Checkpoint::default())
+    }).unwrap();
+    review.total = 5;
+    assert!(!review.single_link(true));
 }
 
 #[test]

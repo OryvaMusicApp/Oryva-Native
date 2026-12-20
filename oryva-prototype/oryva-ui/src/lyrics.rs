@@ -11,6 +11,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{App, Auth, FlowFrame, FlowWord, LyricRow, MainWindow, Shell, State};
 use custom::{MAX_OFFSET_MS, SavedLyrics};
 
+// Braccato advances the active line 115 ms early while the letter sweep leads
+// by 150 ms. Keeping the same order makes the finished line dim before the
+// next one starts to light instead of lingering as the current line.
+const LINE_LEAD_MS: f32 = 115.;
+
 struct Pending {
     id: String,
     cancelled: Arc<AtomicBool>,
@@ -121,6 +126,20 @@ pub(crate) fn flow_frame(row: LyricRow, elapsed: f32) -> FlowFrame {
         before: text[..from].into(), sung: token[..offset].into(), letter: letter.into(),
         rest: text[from + offset + letter.len()..].into(), alpha: fade * (2. - fade),
     }
+}
+
+pub(crate) fn active_line_at(lines: ModelRc<LyricRow>, progress_ms: f32, offset_ms: f32) -> i32 {
+    let time = progress_ms - offset_ms + LINE_LEAD_MS;
+    let mut active = -1;
+    for (index, line) in lines.iter().enumerate() {
+        if line.timestamp_ms < 0. { continue; }
+        if line.timestamp_ms <= time {
+            active = index as i32;
+        } else {
+            break;
+        }
+    }
+    active
 }
 
 #[derive(Default)]
@@ -270,7 +289,7 @@ impl View {
         app.set_lyrics_pending(self.sources.is_empty() && self.target.is_some() && (self.needs_provider || self.pending.as_ref()
             .is_some_and(|request| !request.cancelled.load(Ordering::Relaxed))));
         let active = self.sources.get(self.selected).filter(|(_, lyrics)| lyrics.synced).map_or(-1, |(_, lyrics)| {
-            let time = position - f64::from(self.offset_ms);
+            let time = position - f64::from(self.offset_ms) + f64::from(LINE_LEAD_MS);
             lyrics.lines.partition_point(|line| line.at_ms.is_some_and(|at| at as f64 <= time)) as i32 - 1
         });
         if app.get_lyrics_current() != active { app.set_lyrics_current(active); }
@@ -443,6 +462,7 @@ fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
     app.on_flow_frame(flow_frame);
+    app.on_lyrics_active_line(active_line_at);
     app.set_lyrics_editor_font("Geist Mono".into());
     let weak = ui.as_weak();
     let with_state = move |action: &dyn Fn(&MainWindow, &mut State)| {
@@ -566,6 +586,24 @@ mod tests {
             assert_eq!(frame.before.as_str(), "Да ");
             assert_eq!(frame.letter.as_str(), "н");
         }
+    }
+
+    #[test]
+    fn active_line_advances_before_the_sweep_and_honors_offset() {
+        let lines = ModelRc::new(VecModel::from(vec![
+            LyricRow { timestamp_ms: 0., ..Default::default() },
+            LyricRow { timestamp_ms: 2000., ..Default::default() },
+            LyricRow { timestamp_ms: 5000., ..Default::default() },
+        ]));
+        assert_eq!(active_line_at(lines.clone(), 0., 0.), 0);
+        assert_eq!(active_line_at(lines.clone(), 1884., 0.), 0);
+        assert_eq!(active_line_at(lines.clone(), 1885., 0.), 1);
+        assert_eq!(active_line_at(lines.clone(), 2885., 1000.), 1);
+        assert_eq!(active_line_at(lines.clone(), 4885., 0.), 2);
+        let plain = ModelRc::new(VecModel::from(vec![
+            LyricRow { timestamp_ms: -1., ..Default::default() },
+        ]));
+        assert_eq!(active_line_at(plain, 9000., 0.), -1);
     }
 
     #[test]

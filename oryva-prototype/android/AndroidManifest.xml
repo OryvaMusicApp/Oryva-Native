@@ -3,7 +3,7 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <application android:name="app.oryva.OryvaApplication" android:allowBackup="false"
-        android:label="Oryva Native" android:icon="@drawable/oryva"
+        android:label="Oryva" android:icon="@drawable/oryva"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name="android.app.NativeActivity" android:exported="true"
             android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"

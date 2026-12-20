@@ -1,7 +1,7 @@
 //! History projections. Retain the original playback events for day totals,
 //! deduplicate only the tracks displayed inside a source folder.
 use super::{App, HistoryDayRow, HistoryGroupRow, MainWindow, State};
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
+use chrono::{DateTime, Days, Local, NaiveDate};
 use oryva_core::account::{HistoryContext, HistoryItem, Page};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{collections::{HashMap, HashSet}, time::Instant};
@@ -46,16 +46,14 @@ impl Source {
         }
     }
 
-    fn title(&self, state: &State, track: usize) -> String {
+    fn title(&self, state: &State, track: usize) -> Option<String> {
         match self {
             Self::Playlist(id) => state.playlists.iter().find(|p| &p.id == id).map(|p| p.title.to_string()).or_else(|| state.saved_playlists.iter().find(|p| p.id.as_str() == id.as_str()).map(|p| p.title.to_string())),
-            Self::Mix(id) => state.history_mix_identities.get(id).map(|(title, _)| title.clone())
-                .or_else(|| self.mix_index(state).filter(|n| *n > 0).map(|n| format!("Daily Mix {n}"))),
+            Self::Mix(id) => state.history_mix_identities.get(id).map(|(title, _)| title.clone()),
             Self::Album(_) => state.track(track).map(|t| t.album.as_ref().map_or_else(|| t.title.clone(), |a| a.title.clone()).to_string()),
-            Self::Radio(_) => state.track(track).map(|t| format!("Radio: {}", t.title)),
-            Self::Country(id) => country_code(id).and_then(super::home::country_name).map(|name| format!("Top {} · {name}", oryva_platform::catalog::COUNTRY_TRACKS)),
+            Self::Country(id) => country_code(id).and_then(super::home::country_name).map(str::to_owned),
             _ => None,
-        }.filter(|title| !title.is_empty()).unwrap_or_else(|| self.label().into())
+        }.filter(|title| !title.is_empty())
     }
 
     fn mix_index(&self, state: &State) -> Option<i32> {
@@ -195,20 +193,13 @@ fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
     let days: Vec<_> = grouped.into_iter().enumerate().map(|(index, day)| {
         let date = if day.date == today { "Today".into() }
             else if today.checked_sub_days(Days::new(1)) == Some(day.date) { "Yesterday".into() }
-            else if day.date.year() == today.year() { day.date.format("%a, %b %-d").to_string() }
-            else { day.date.format("%a, %b %-d, %Y").to_string() };
-        let minutes = (day.played_ms / 60_000.0).round() as u64;
-        let summary = if state.history_cursor.is_some() && index == last {
-            String::new()
-        } else {
-            let duration = if minutes >= 60 { format!("{} h {} min", minutes / 60, minutes % 60) }
-                else { format!("{minutes} min") };
-            format!("{duration} · {} {}", day.plays, if day.plays == 1 { "track" } else { "tracks" })
-        };
+            else { day.date.to_string() };
+        let minutes = (day.played_ms / 60_000.0).round() as i32;
+        let plays = if state.history_cursor.is_some() && index == last { 0 } else { day.plays as i32 };
         let groups: Vec<_> = day.groups.into_iter().map(|group| {
             let first = group.tracks[0];
             let single = group.source == Source::Track && group.tracks.len() == 1;
-            let title = if single { state.track_row(first).title.to_string() } else { group.source.title(state, first) };
+            let title = if single { Some(state.track_row(first).title.to_string()) } else { group.source.title(state, first) };
             let source_kind = match &group.source { Source::Liked => 1, Source::Vibe => 2, Source::Track if !single => 3, _ => 0 };
             let context = group.source.context();
             let key = format!("{}:{context}", day.date).into();
@@ -216,22 +207,26 @@ fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
             let country = match &group.source { Source::Country(id) => country_code(id).unwrap_or_default(), _ => "" };
             let cover_slot = group.source.cover_slot(state, first);
             let rows: Vec<_> = group.tracks.into_iter().map(|i| state.track_row(i)).collect();
-            let count = format!("{} {} played", rows.len(), if rows.len() == 1 { "song" } else { "songs" });
-            let subtitle = if single { rows[0].artists.to_string() } else if matches!(&group.source, Source::Playlist(_) | Source::Album(_)) { format!("{} · {}", count, group.source.label()) } else { count };
+            let subtitle = if single { rows[0].artists.to_string() } else if matches!(&group.source, Source::Playlist(_) | Source::Album(_)) {
+                group.source.label().into()
+            } else { String::new() };
             HistoryGroupRow {
+                single,
+                radio: matches!(group.source, Source::Radio(_)),
+                generic: title.is_none(),
                 expanded: open.contains(&key),
                 key,
                 source_kind,
                 mix_index,
                 country: country.into(),
                 cover_slot,
-                title: title.into(),
+                title: title.unwrap_or_else(|| group.source.label().into()).into(),
                 subtitle: subtitle.into(),
                 context: context.into(),
                 tracks: ModelRc::new(VecModel::from(rows)),
             }
         }).collect();
-        HistoryDayRow { date: date.into(), summary: summary.into(), groups: ModelRc::new(VecModel::from(groups)) }
+        HistoryDayRow { date: date.into(), minutes, plays, groups: ModelRc::new(VecModel::from(groups)) }
     }).collect();
     app.set_history_days(ModelRc::new(VecModel::from(days)));
 }

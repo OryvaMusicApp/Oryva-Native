@@ -15,6 +15,7 @@ use crate::catalog::AudioFile;
 
 #[derive(Clone)]
 pub struct AudioCache {
+    revision: Arc<std::sync::atomic::AtomicUsize>,
     root: PathBuf,
     config: Arc<Mutex<Config>>,
     // Only the worker handling this track carries metadata. Streaming
@@ -35,6 +36,14 @@ impl Config {
 }
 
 impl AudioCache {
+    pub fn revision(&self) -> usize {
+        self.revision.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn changed(&self) {
+        self.revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn directory(&self) -> &Path {
         &self.root
     }
@@ -47,6 +56,7 @@ impl AudioCache {
         let owner = format!("{:x}", Sha256::digest(owner.as_bytes()));
         Self {
             root: profile.join("stream-cache").join(owner),
+            revision: Default::default(),
             track: None,
             config: Arc::new(Mutex::new(Config {
                 limit,
@@ -92,6 +102,7 @@ impl AudioCache {
             let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
             serde_json::to_writer(&mut temp, track.as_ref())?;
             temp.persist(path.with_extension("json"))?;
+            self.changed();
         }
         Ok(())
     }
@@ -258,12 +269,15 @@ impl AudioCache {
         if config.limit != limit {
             config.limit = limit;
             config.generation = config.generation.wrapping_add(1);
+            self.changed();
         }
     }
 
     pub fn enforce_limit(&self) -> io::Result<()> {
         let config = self.config.lock().expect("cache lock");
-        self.trim(config.limit, None)
+        self.trim(config.limit, None)?;
+        self.changed();
+        Ok(())
     }
 
     /// Reuse complete native cache entries once after the profile rename.
@@ -306,6 +320,7 @@ impl AudioCache {
         let mut config = self.config.lock().expect("cache lock");
         config.generation = config.generation.wrapping_add(1);
         self.trim(0, None)?;
+        self.changed();
         if self.root.is_dir() {
             let _ = File::create_new(self.root.join(".profile-migrated"));
         }
@@ -470,6 +485,26 @@ mod tests {
             .put_complete_reader("late", quality, stream(b"abc"), 3, generation)
             .unwrap();
         assert_eq!(cache.usage().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn badge_index_tracks_complete_files_eviction_and_clear_across_worker_clones() {
+        let profile = tempfile::tempdir().unwrap();
+        let cache = AudioCache::new(profile.path(), "fixture", 3);
+        let generation = cache.generation();
+        for id in ["first", "second"] {
+            let before = cache.revision();
+            let worker = cache.for_track(&Track { id: id.into(), ..Default::default() });
+            worker.put_complete_reader(id, AudioQuality::Standard, stream(b"abc"), 3, generation).unwrap();
+            assert_ne!(before, cache.revision());
+            let tracks = cache.tracks().unwrap();
+            assert_eq!(tracks.len(), 1);
+            assert_eq!(tracks[0].id, id);
+        }
+        let before = cache.revision();
+        cache.clone().clear().unwrap();
+        assert_ne!(before, cache.revision());
+        assert!(cache.tracks().unwrap().is_empty());
     }
 
     #[test]

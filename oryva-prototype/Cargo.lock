@@ -4512,11 +4512,13 @@ dependencies = [
 name = "oryva-ui"
 version = "2.0.0-dev"
 dependencies = [
+ "async-channel",
  "blocking",
  "chrono",
  "fastrand",
  "fontique",
  "fs2",
+ "futures-lite",
  "global-hotkey",
  "icu_locale_core",
  "icu_normalizer",
@@ -4542,8 +4544,11 @@ dependencies = [
  "ttf-parser",
  "unicode-segmentation",
  "url",
+ "wayland-client",
+ "wayland-protocols",
  "webbrowser",
  "wry",
+ "zbus 5.19.0",
  "zeroize",
 ]
 

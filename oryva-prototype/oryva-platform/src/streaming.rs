@@ -36,9 +36,11 @@ const EOF: u32 = 1;
 const FAILED: u32 = 2;
 const OUTPUT_FAILED: u32 = 3;
 const REFRESH_READ: u32 = 4;
+const DENIED_RANGE: u32 = 5;
 pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
 
 struct Shared {
+    output_id: String,
     opened_at: std::time::Instant,
     first_output_us: AtomicU64,
     last_output: AtomicU64,
@@ -72,6 +74,7 @@ impl Shared {
 
     fn new() -> Self {
         Self {
+            output_id: String::new(),
             opened_at: std::time::Instant::now(),
             first_output_us: AtomicU64::new(0),
             last_output: AtomicU64::new(0),
@@ -159,6 +162,7 @@ pub fn validate_audio_file(path: &Path) -> Result<(), String> {
 }
 
 pub struct StreamingPlayer {
+    pub output_id: String,
     shared: Arc<Shared>,
     child: Option<Arc<Mutex<Option<Child>>>>,
     thread: Option<JoinHandle<()>>,
@@ -170,6 +174,7 @@ pub struct StreamingPlayer {
 impl StreamingPlayer {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
+            output_id: String::new(),
             shared: Arc::new(Shared::new()),
             child: None,
             thread: None,
@@ -239,7 +244,7 @@ impl StreamingPlayer {
             }
         } else {
             open_media_source(Box::new(remote.open(cancelled.clone())), extension)
-        }.map_err(|error| if remote.expired_read() { EXPIRED_PROGRESSIVE_SOURCE.into() } else { error })?;
+        }.map_err(|error| if remote.refresh_after_read(0) { EXPIRED_PROGRESSIVE_SOURCE.into() } else { error })?;
         self.remote_cancel = Some(cancelled.clone());
         let remote_seek = Some((remote, cancelled, extension == Some("m4a")));
         self.start_source(file.path(), position_ms, false, source, remote_seek)
@@ -261,7 +266,7 @@ impl StreamingPlayer {
 
         // A timed-out startup must never be able to affect the next track.
         let previous = self.shared.clone();
-        let fresh = Arc::new(Shared::new());
+        let fresh = Arc::new(Shared { output_id: self.output_id.clone(), ..Shared::new() });
         fresh.volume.store(previous.volume.load(Ordering::Relaxed), Ordering::Relaxed);
         if let (Ok(config), Ok(mut target)) = (previous.effects.lock(), fresh.effects.lock()) {
             *target = *config;
@@ -298,8 +303,8 @@ impl StreamingPlayer {
                     Ok(()) => EOF,
                     Err(error) => {
                         eprintln!("audio stream failed: {error}");
-                        if progressive.is_some_and(|remote| remote.refresh_after_read(shared.submitted_ms.load(Ordering::Relaxed))) {
-                            REFRESH_READ
+                        if let Some(remote) = progressive.filter(|remote| remote.refresh_after_read(shared.submitted_ms.load(Ordering::Relaxed))) {
+                            if remote.range_denied() { DENIED_RANGE } else { REFRESH_READ }
                         } else { FAILED }
                     }
                 };
@@ -385,11 +390,15 @@ impl StreamingPlayer {
     }
 
     pub fn failed(&self) -> bool {
-        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED | REFRESH_READ)
+        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED | REFRESH_READ | DENIED_RANGE)
     }
 
     pub fn needs_source_refresh(&self) -> bool {
-        self.shared.outcome.load(Ordering::SeqCst) == REFRESH_READ
+        matches!(self.shared.outcome.load(Ordering::SeqCst), REFRESH_READ | DENIED_RANGE)
+    }
+
+    pub fn range_denied(&self) -> bool {
+        self.shared.outcome.load(Ordering::SeqCst) == DENIED_RANGE
     }
 
     pub fn output_failed(&self) -> bool {
@@ -477,9 +486,9 @@ impl Drop for StreamingPlayer {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_sink(sample_rate: u32, channels: usize) -> Result<Child, String> {
+fn spawn_sink(sample_rate: u32, channels: usize, output_id: &str) -> Result<Child, String> {
     let mut command = Command::new("pw-cat");
-    if let Some(target) = std::env::var_os("ORYVA_UI_PIPEWIRE_TARGET") {
+    if let Some(target) = output_id.strip_prefix("pw:").map(std::ffi::OsString::from).or_else(|| std::env::var_os("ORYVA_UI_PIPEWIRE_TARGET")) {
         command.arg("--target").arg(target);
     }
     command.args([
@@ -511,11 +520,12 @@ impl OutputSink {
     fn open(child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize, shared: &Arc<Shared>) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
-            let force_pipe = std::env::var_os("ORYVA_UI_PIPEWIRE_TARGET").is_some()
-                || std::env::var_os("ORYVA_AUDIO_BACKEND").as_deref() == Some(std::ffi::OsStr::new("pipewire"));
+            let force_pipe = shared.output_id.starts_with("pw:") || shared.output_id.is_empty() && (std::env::var_os("ORYVA_UI_PIPEWIRE_TARGET").is_some()
+                || std::env::var_os("ORYVA_AUDIO_BACKEND").as_deref() == Some(std::ffi::OsStr::new("pipewire")));
             let native_error = if force_pipe { None } else {
                 match desktop_output::NativeOutput::open(rate, channels, shared.clone()) {
                     Ok(output) => return Ok(Self::Native(output)),
+                    Err(error) if shared.output_id.starts_with("cpal:") => return Err(error),
                     Err(error) => Some(error),
                 }
             };
@@ -533,7 +543,7 @@ impl OutputSink {
     fn open_pipe(child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize, shared: &Shared) -> Result<Self, String> {
         let mut slot = child.lock().map_err(|_| "audio sink lock poisoned")?;
         if shared.stop.load(Ordering::Acquire) { return Err("Audio startup cancelled".into()); }
-        let mut process = spawn_sink(rate, channels)?;
+        let mut process = spawn_sink(rate, channels, &shared.output_id)?;
         let stdin = process.stdin.take().ok_or("missing audio pipe")?;
         *slot = Some(process);
         drop(slot);
@@ -584,7 +594,7 @@ impl OutputSink {
                     let _ = old.wait();
                 }
                 if shared.stop.load(Ordering::SeqCst) { return Ok(()); }
-                let mut fresh = spawn_sink(*rate, *channels)?;
+                let mut fresh = spawn_sink(*rate, *channels, &shared.output_id)?;
                 let fresh_stdin = fresh.stdin.take().ok_or("missing audio pipe")?;
                 *slot = Some(fresh);
                 *stdin = Some(fresh_stdin);

@@ -74,6 +74,9 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
         (OptionId::Prompt, "Ask to sign in", "Show the sign-in card when YouTube blocks playback instead of skipping the track.", prefs.youtube_prompt),
         (OptionId::SyncLibrary, "Sync library", "Show playlists from your YouTube account in the library next to Oryva playlists.", prefs.youtube_library),
     ])));
+    settings.set_youtube_account_rows(sync_rows(settings.get_youtube_account_rows(), rows(&[
+        (OptionId::LogoutYoutube, "Sign out with Oryva", "Sign out of YouTube when you sign out of Oryva.", prefs.logout_youtube),
+    ])));
     settings.set_discord_display(sync_rows(settings.get_discord_display(), rows(&[
         (OptionId::Format, "Status Format", "Choose what appears in Discord's 'Listening to...' status header.", false),
         (OptionId::Timeline, "Playback Timeline", "Display interactive progress bar with elapsed and remaining track time.", d.timeline),
@@ -82,7 +85,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
         (OptionId::Paused, "Show when Paused", "Keep status visible on Discord with a paused indicator when music is paused.", d.paused),
     ])));
     settings.set_discord_buttons(sync_rows(settings.get_discord_buttons(), rows(&[
-        (OptionId::ListenButton, "Oryva on GitHub", "Link to the Oryva repository on GitHub.", d.listen_button),
+        (OptionId::ListenButton, "'Listen on Oryva' Button", "Add an interactive button linking to the song on Oryva.", d.listen_button),
         (OptionId::DownloadButton, "'Get Oryva' Button", "Add a button inviting people to the Oryva Discord server.", d.download_button),
     ])));
     settings.set_show_presence(query.is_empty() || crate::locale::matches("Discord Rich Presence", query));
@@ -90,11 +93,12 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_discord_format(i32::from(d.format.min(4)));
     settings.set_also_like(prefs.yandex_also_like);
     settings.set_sync_theme(prefs.sync_theme);
-    settings.set_connect_account(prefs.connect_account);
     settings.set_device_name(if prefs.device_name.is_empty() {
         default_device_name()
     } else { &prefs.device_name }.into());
     settings.set_download_likes(prefs.download_likes);
+    settings.set_logout_downloads(prefs.logout_downloads as i32);
+    settings.set_logout_youtube(prefs.logout_youtube);
     settings.set_download_limit(match prefs.download_limit_gb { n @ (2 | 5 | 20 | 255) => n.into(), _ => 5 });
 }
 
@@ -163,6 +167,7 @@ pub(super) fn theme_index(preset: &str) -> Option<i32> {
 }
 
 const PLAYBACK: &[Entry] = &[
+    (SettingId::Exclusions, "Hidden from recommendations", "Tracks and artists you asked us not to recommend.", "исключения скрыто"),
     (
         SettingId::Autoplay,
         "Autoplay similar tracks",
@@ -181,6 +186,8 @@ const PLAYBACK: &[Entry] = &[
         "Restore your last queue on startup or start empty.",
         "",
     ),
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    (SettingId::Output, "Audio output device", "Choose where to play music.", "аудиоустройство"),
     (
         SettingId::PauseOnDeviceChange,
         "Pause on device change",
@@ -315,6 +322,7 @@ const SEARCH_MODIFIER: i32 = if cfg!(target_os = "macos") {
 };
 
 enum DefaultKey {
+    Unassigned,
     Text(char),
     Special(Key),
 }
@@ -388,36 +396,33 @@ const VOLUME_DOWN: Shortcut = shortcut(
     0,
 );
 
-const SHORTCUTS: &[Shortcut] = &[
-    PLAY_PAUSE,
-    shortcut(
+const NEXT: Shortcut = shortcut(
         Action::Next,
         "nextTrack",
         "Next track",
         "Skip to the next song in the queue.",
         Special(Key::RightArrow),
         CONTROL,
-    ),
-    shortcut(
+    );
+const PREVIOUS: Shortcut = shortcut(
         Action::Previous,
         "prevTrack",
         "Previous track",
         "Return to previous track or track start.",
         Special(Key::LeftArrow),
         CONTROL,
-    ),
-    SEEK_FORWARD,
-    SEEK_BACKWARD,
-    VOLUME_UP,
-    VOLUME_DOWN,
-    shortcut(
+    );
+const MUTE: Shortcut = shortcut(
         Action::Mute,
         "toggleMute",
         "Mute / Unmute",
         "Toggle audio mute state.",
         Text('m'),
         0,
-    ),
+    );
+
+const SHORTCUTS: &[Shortcut] = &[
+    PLAY_PAUSE, NEXT, PREVIOUS, SEEK_FORWARD, SEEK_BACKWARD, VOLUME_UP, VOLUME_DOWN, MUTE,
     SEARCH,
     shortcut(
         Action::Queue,
@@ -462,6 +467,10 @@ const TOGGLE_OVERLAY: Shortcut = shortcut(
     ALT | SHIFT,
 );
 
+const fn unassigned(row: Shortcut) -> Shortcut {
+    Shortcut { key: DefaultKey::Unassigned, modifiers: 0, ..row }
+}
+
 const SYSTEM_SHORTCUTS: &[Shortcut] = &[
     TOGGLE_OVERLAY,
     shortcut(
@@ -472,6 +481,16 @@ const SYSTEM_SHORTCUTS: &[Shortcut] = &[
         Text('l'),
         ALT | SHIFT,
     ),
+    unassigned(PLAY_PAUSE),
+    unassigned(NEXT),
+    unassigned(PREVIOUS),
+    unassigned(SEEK_FORWARD),
+    unassigned(SEEK_BACKWARD),
+    unassigned(VOLUME_UP),
+    unassigned(VOLUME_DOWN),
+    unassigned(MUTE),
+    shortcut(Action::FocusMain, "focusMainWindow", "Show Oryva",
+        "Focus and bring the main application window to front.", DefaultKey::Unassigned, 0),
 ];
 
 const OVERLAY_SHORTCUTS: &[Shortcut] = &[
@@ -517,6 +536,7 @@ const OVERLAY_SHORTCUTS: &[Shortcut] = &[
 impl Shortcut {
     fn default_binding(&self) -> ShortcutBinding {
         let key = match self.key {
+            DefaultKey::Unassigned => return ShortcutBinding { key: String::new(), modifiers: 0 },
             Text(key) => key,
             Special(key) => char::from(key),
         };
@@ -578,6 +598,16 @@ impl ShortcutScope {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(super) fn portal_shortcuts(prefs: &Preferences, language: usize)
+    -> impl Iterator<Item = (Action, &'static str, &'static str, ShortcutBinding)> + '_
+{
+    SYSTEM_SHORTCUTS.iter()
+        .filter(|s| s.action != Action::ToggleOverlay || prefs.overlay.enabled)
+        .map(move |s| (s.action, s.id, crate::locale::lookup(language, s.title),
+            s.effective_binding(ShortcutScope::System, prefs)))
+}
+
 pub(super) fn system_shortcuts(prefs: &Preferences) -> Vec<(Action, ShortcutBinding)> {
     SYSTEM_SHORTCUTS
         .iter()
@@ -685,6 +715,7 @@ fn search_alternate() -> ShortcutBinding {
 }
 
 fn find_shortcut(scope: ShortcutScope, binding: &ShortcutBinding, prefs: &Preferences) -> Action {
+    if binding.key.is_empty() { return Action::None; }
     scope
         .definitions()
         .iter()
@@ -861,7 +892,16 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
         }
         for (shortcut, binding) in matching_shortcuts(scope, prefs, &query) {
             let customized = binding != shortcut.default_binding();
-            let keys = shortcut_parts(&binding, ShortcutFormat::Keycap);
+            let actual = (scope == ShortcutScope::System).then(|| {
+                settings.get_portal_keys().iter().find(|(action, _)| *action == shortcut.action)
+            }).flatten();
+            let keys = if let Some((_, label)) = actual {
+                vec![label.to_string()]
+            } else if binding.key.is_empty() {
+                vec![crate::locale::lookup(language, "Not assigned").to_owned()]
+            } else {
+                shortcut_parts(&binding, ShortcutFormat::Keycap)
+            };
             let recording = settings.get_recording_scope() == scope
                 && settings.get_recording() == shortcut.action;
             let key_width = if recording {
@@ -872,8 +912,11 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
                     .sum::<f32>()
                     + (keys.len() - 1) as f32 * 4.0
             };
+            let failed = scope == ShortcutScope::System
+                && settings.get_global_failed().iter().any(|a| a == shortcut.action);
+            let badge = if failed { "Shortcut unavailable" } else { scope.label() };
             let label_width = text_width(crate::locale::lookup(language, shortcut.title), 13.5, 0.0)
-                .max(text_width(crate::locale::lookup(language, scope.label()), 10.5, 0.2625) + 16.0);
+                .max(text_width(crate::locale::lookup(language, badge), 10.5, 0.2625) + 16.0);
             let card_width = (72.0 + label_width + key_width + if customized { 30.0 } else { 0.0 }).min(width);
             if !row.is_empty() && used + 8.0 + card_width > width {
                 rows.push(ShortcutRow { entries: model(std::mem::take(&mut row)) });
@@ -881,6 +924,7 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
             }
             used += card_width + if row.is_empty() { 0.0 } else { 8.0 };
             row.push(ShortcutEntry {
+                failed,
                 action: shortcut.action,
                 scope,
                 title: shortcut.title.into(),
@@ -935,14 +979,16 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
     match id {
         SettingId::Autoplay => matches_playback_translation(1, query),
         SettingId::TrackClick => matches_playback_translation(2, query),
-        SettingId::Resume => matches_playback_translation(3, query),
+        SettingId::Resume => matches_playback_translation(3, query)
+            || crate::locale::matches(title, query) || crate::locale::matches(description, query),
         SettingId::PauseOnDeviceChange => matches_playback_translation(4, query),
         SettingId::OverlayEnabled => matches_settings_translation(OVERLAY_SEARCH, 3..5, query),
         SettingId::OverlayPosition => matches_settings_translation(OVERLAY_SEARCH, 5..7, query),
-        SettingId::OverlayGlobal => matches_settings_translation(OVERLAY_SEARCH, 7..9, query),
+        SettingId::OverlayGlobal => matches_settings_translation(OVERLAY_SEARCH, 7..9, query)
+            || crate::locale::matches(title, query),
         SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
-        SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
+        SettingId::Exclusions | SettingId::Output | SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
         | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
         | SettingId::Cached | SettingId::CacheLimit | SettingId::LocalFiles | SettingId::AudioCache => {
             matches(query, &[title, description, keywords])
@@ -995,7 +1041,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         SettingsPage::Youtube => (
             "YouTube",
             "Sign in to your YouTube account to prevent playback errors.",
-            "sign in google import playback видео",
+            "sign in google import playback видео sign out with Oryva выходить вместе с Oryva",
         ),
         SettingsPage::Yandex => (
             "Yandex Music",
@@ -1157,6 +1203,8 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_autoplay(prefs.autoplay_similar);
     settings.set_resume(prefs.default_playback_context == DefaultPlaybackContext::Resume);
     settings.set_pause_on_device_change(prefs.pause_on_device_change);
+    settings.set_output_id(prefs.audio_output_id.as_str().into());
+    settings.invoke_update_output();
     settings.set_quality(
         QUALITY_LABELS
             .iter()
@@ -1227,6 +1275,17 @@ struct StorageJob {
 pub(super) fn install_storage(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let task = Rc::new(RefCell::new(None::<StorageJob>));
     let settings = ui.global::<Settings>();
+    settings.on_set_logout_downloads({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |choice| {
+            use oryva_core::player_state::LogoutDownloads::*;
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(&policy) = [Ask, Delete, Keep].get(choice as usize) {
+                change_options(&ui, &mut state.borrow_mut(), |p| p.logout_downloads = policy);
+            }
+        }
+    });
     settings.on_set_download_limit({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -1491,11 +1550,182 @@ pub(super) fn restore_library(ui: &MainWindow, state: &State) {
     crate::collections::library_rows(ui, state);
 }
 
+fn publish_exclusions(ui: &MainWindow, state: &Rc<RefCell<State>>, job: &Rc<RefCell<Option<Timer>>>) {
+    use crate::HiddenItem;
+    job.borrow_mut().take();
+    let settings = ui.global::<Settings>();
+    let weak_state = Rc::downgrade(state);
+    let mut state = state.borrow_mut();
+    let prefs = &state.desktop.player.preferences;
+    let mut tracks: Vec<_> = prefs.hidden_recommendation_tracks.iter().map(|id| {
+        let live = state.index_of(id).and_then(|index| state.track(index));
+        let saved = prefs.hidden_songs.get(id);
+        let label = prefs.hidden_track_labels.get(id).unwrap_or(id);
+        let (title, artists) = label.rsplit_once(" · ").unwrap_or((label, ""));
+        let album = live.and_then(|t| t.album.as_ref()).or_else(|| saved.and_then(|t| t.album.as_ref()))
+            .filter(|_| !id.starts_with("local:"));
+        let primary = live.map(crate::vibe_session::primary)
+            .or_else(|| saved.map(|t| t.primary.name.as_str()))
+            .unwrap_or_else(|| artists.split(',').next().unwrap_or("").trim());
+        let artist_id = live.and_then(|t| t.artist_list.as_ref().and_then(|list| list.first())
+            .and_then(|a| a.id.as_deref()).or(t.artist_id.as_deref()))
+            .filter(|id| *id != "unknown" && !id.is_empty())
+            .or_else(|| saved.and_then(|t| t.primary.id.as_deref()));
+        HiddenItem {
+            origin: crate::track_origin(id),
+            key: id.as_str().into(),
+            title: live.map(|t| t.title.as_str()).or_else(|| saved.map(|t| t.title.as_str())).unwrap_or(title).into(),
+            artists: live.map(|t| t.artists.as_str()).or_else(|| saved.map(|t| t.artists.as_str())).unwrap_or(artists).into(),
+            primary_name: primary.into(), artist_id: artist_id.unwrap_or_default().into(),
+            album_id: album.map_or("", |a| a.id.as_str()).into(),
+            album_title: album.map_or("", |a| a.title.as_str()).into(),
+            cover_url: live.map(|t| t.cover_url.as_str()).filter(|s| !s.is_empty())
+                .or_else(|| saved.map(|t| t.cover.as_str())).unwrap_or_default().into(),
+            ..Default::default()
+        }
+    }).collect();
+    let mut artists: Vec<_> = prefs.hidden_recommendation_artists.iter().map(|key| {
+        let credit = prefs.hidden_credits.get(key);
+        let name = credit.map_or(key.as_str(), |c| c.name.as_str());
+        HiddenItem {
+            key: key.as_str().into(), title: name.into(), primary_name: name.into(),
+            artist_id: credit.and_then(|c| c.id.as_deref()).unwrap_or_default().into(),
+            ..Default::default()
+        }
+    }).collect();
+    artists.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+    tracks.sort_by_cached_key(|t| t.title.to_lowercase());
+    for t in &mut tracks { t.cover_slot = state.register_cover(&t.cover_url); }
+    settings.set_hidden_tracks(model(tracks));
+    let rows = model(artists);
+    settings.set_hidden_artists(rows.clone());
+    let Some(catalog) = state.catalog.clone().filter(|_| rows.row_count() > 0) else { return };
+    let requests: Vec<_> = rows.iter().map(|a| (a.key.to_string(), a.artist_id.to_string(), a.title.to_string())).collect();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for (key, id, name) in requests {
+            let url = crate::collections::portrait_url(&catalog, &id, &name);
+            if tx.send((key, url)).is_err() { break; }
+        }
+    });
+    let weak = ui.as_weak();
+    let stop = Rc::downgrade(job);
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
+        let (Some(ui), Some(state)) = (weak.upgrade(), weak_state.upgrade()) else { return };
+        // Account switches clear the model. Never register late artwork on another account.
+        if ui.global::<Settings>().get_hidden_artists() == rows && ui.global::<crate::Shell>().get_settings_open() {
+            loop {
+                match rx.try_recv() {
+                    Ok((key, Some(url))) => {
+                        if let Some((i, mut row)) = rows.iter().enumerate().find(|(_, r)| r.key.as_str() == key) {
+                            row.cover_slot = state.borrow_mut().register_cover(&url);
+                            row.cover_url = url.into();
+                            rows.set_row_data(i, row);
+                        }
+                    }
+                    Ok((_, None)) => {}
+                    Err(TryRecvError::Empty) => return,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        if let Some(job) = stop.upgrade() { job.borrow_mut().take(); }
+    });
+    *job.borrow_mut() = Some(timer);
+}
+
+fn install_playback(ui: &MainWindow, state: Rc<RefCell<State>>) {
+    let settings = ui.global::<Settings>();
+    settings.on_open_hidden({
+        let weak = ui.as_weak();
+        move |item, artist| {
+            use crate::collections::{row, ARTIST, ALBUM};
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let shell = ui.global::<crate::Shell>();
+            let mut target = if artist && !item.primary_name.is_empty() {
+                row(ARTIST, &item.artist_id, &item.primary_name, "", if item.artists.is_empty() { &item.cover_url } else { "" })
+            } else if !item.album_id.is_empty() {
+                row(ALBUM, &item.album_id, &item.album_title, &item.artists, &item.cover_url)
+            } else {
+                shell.invoke_open_search();
+                app.set_search_filter(0);
+                shell.invoke_search(format!("{} {}", item.title, item.artists).trim().into(), true);
+                return;
+            };
+            if !target.cover_url.is_empty() { target.cover_slot = item.cover_slot; }
+            shell.set_search_open(false);
+            app.invoke_open_collection(target);
+        }
+    });
+    settings.on_manage_hidden({
+        let state = state.clone();
+        let weak = ui.as_weak();
+        let portraits = Rc::new(RefCell::new(None));
+        move |key, artist| {
+            let Some(ui) = weak.upgrade() else { return };
+            if key.is_empty() {
+                publish_exclusions(&ui, &state, &portraits);
+                return;
+            }
+            let settings = ui.global::<Settings>();
+            let rows = if artist { settings.get_hidden_artists() } else { settings.get_hidden_tracks() };
+            if let Some(i) = rows.iter().position(|row| row.key == key)
+                && let Some(model) = rows.as_any().downcast_ref::<VecModel<crate::HiddenItem>>()
+            {
+                let mut state = state.borrow_mut();
+                state.desktop.restore_recommendation(&key, artist);
+                state.save_playback_preferences(&ui);
+                model.remove(i);
+            }
+        }
+    });
+    settings.on_refresh_outputs({
+        let weak = ui.as_weak();
+        move || {
+            let weak = weak.clone();
+            let _ = std::thread::Builder::new().name("oryva-outputs".into()).spawn(move || {
+                let rows = oryva_platform::output_device::outputs();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    let settings = ui.global::<Settings>();
+                    settings.set_output_ids(model(rows.iter().map(|(id, _)| id.as_str().into()).collect()));
+                    settings.set_output_labels(model(rows.into_iter().map(|(_, label)| label.into()).collect()));
+                    settings.invoke_update_output();
+                });
+            });
+        }
+    });
+    settings.on_update_output({
+        let weak = ui.as_weak();
+        move || if let Some(ui) = weak.upgrade() {
+            let settings = ui.global::<Settings>();
+            let selected = settings.get_output_ids().iter().position(|id| id == settings.get_output_id());
+            settings.set_output_index(selected.map_or(-1, |i| i as i32));
+        }
+    });
+    settings.on_choose_output({
+        let weak = ui.as_weak();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let settings = ui.global::<Settings>();
+            let Some(id) = settings.get_output_ids().row_data(index as usize) else { return };
+            let mut state = state.borrow_mut();
+            state.desktop.change_output(id.to_string());
+            settings.set_output_id(id);
+            settings.set_output_index(index);
+            state.save_playback_preferences(&ui);
+        }
+    });
+}
+
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let options = ui.global::<Settings>();
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    install_playback(ui, state.clone());
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     state.borrow().desktop.providers.install(ui);
     options.set_presence_available(cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")));
+    options.set_local_youtube_available(cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android")));
     options.on_change_option({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -1504,6 +1734,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             change_options(&ui, &mut state.borrow_mut(), |prefs| {
                 *match option {
                     OptionId::AccountPlayback => &mut prefs.youtube_account_playback,
+                    OptionId::LogoutYoutube => &mut prefs.logout_youtube,
                     OptionId::Prompt => &mut prefs.youtube_prompt,
                     OptionId::SyncLibrary => &mut prefs.youtube_library,
                     OptionId::AlsoLike => &mut prefs.yandex_also_like,
@@ -1517,7 +1748,6 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                         }
                         &mut prefs.sync_theme
                     }
-                    OptionId::ConnectAccount => &mut prefs.connect_account,
                     OptionId::DownloadLikes => &mut prefs.download_likes,
                     OptionId::Presence => &mut prefs.discord.enabled,
                     OptionId::Timeline => &mut prefs.discord.timeline,
@@ -1620,10 +1850,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let weak = ui.as_weak();
             move |link| {
                 let url = match link {
-                    0 => "https://t.me/therikky_ls",
-                    1 => "https://discord.gg/D5saRWxcUx",
+                    0 => "https://t.me/oryvamusic_chat",
+                    1 => "https://discord.gg/sMhsNJuvRD",
                     2 => "https://github.com/OryvaMusicApp/oryvas-app",
                     3 => "https://exportify.app/",
+                    5 => "https://www.donationalerts.com/r/therikky_",
                     4 => {
                         if let Some(ui) = weak.upgrade() {
                             ui.global::<Settings>().set_about_message("This development build has no automatic update channel.".into());
@@ -2113,12 +2344,15 @@ fn update_shortcut(
         })
         .find_map(|other_scope| {
             other_scope.definitions().iter().find(|other| {
-                (other_scope != scope || other.action != shortcut.action)
+                !binding.key.is_empty() && (other_scope != scope || other.action != shortcut.action)
                     && other.effective_binding(other_scope, prefs) == binding
             })
         });
     if let Some(other) = conflicting {
-        show_shortcut_error(ui, feedback, &format!("Already used by \"{}\"", other.title));
+        let language = ui.global::<Settings>().get_shortcut_language() as usize;
+        let message = crate::locale::lookup(language, "Already used by \"{action}\"")
+            .replace("{action}", crate::locale::lookup(language, other.title));
+        show_shortcut_error(ui, feedback, &message);
         return false;
     }
     let bindings = scope.bindings_mut(prefs);
@@ -2160,6 +2394,7 @@ mod tests {
             [3, 2, 5, 4]
         );
         assert_eq!(groups("сменить почту", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Account);
+        assert_eq!(groups("из препорука", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
         let matched = groups("  ЭКВАЛАЙЗЕР  ", false);
         assert_eq!(matched.len(), 1);
         assert_eq!(
@@ -2178,7 +2413,7 @@ mod tests {
         let rows = matching_entries(PLAYBACK, "двойной клик");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, SettingId::TrackClick);
-        assert_eq!(matching_entries(PLAYBACK, "audio output device")[0].id, SettingId::PauseOnDeviceChange);
+        assert_eq!(matching_entries(PLAYBACK, "audio output device").iter().map(|row| row.id).collect::<Vec<_>>(), [SettingId::Output, SettingId::PauseOnDeviceChange]);
         assert!(matching_entries(PLAYBACK, "play instantly").is_empty());
         assert!(matching_entries(PLAYBACK, "queue behavior").is_empty());
         assert_eq!(groups("queue behavior", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
@@ -2222,17 +2457,17 @@ mod tests {
         use ShortcutScope::{Main, Overlay, System};
         let prefs = Preferences::default();
         let results = |query: &str| shortcut_results(&prefs, query);
-        assert_eq!(results("заглушить"), [(Main, Action::Mute)]);
+        assert_eq!(results("заглушить"), [(Main, Action::Mute), (System, Action::Mute)]);
         assert_eq!(results("быстро открыть окно поиска"), [(Main, Action::Search)]);
         assert_eq!(results("текст песни"), [(Main, Action::Lyrics)]);
-        assert_eq!(results("главное окно"), [(Overlay, Action::FocusMain)]);
-        assert_eq!(results("следующий трек"), [(Main, Action::Next), (Overlay, Action::Next)]);
+        assert_eq!(results("главное окно"), [(Overlay, Action::FocusMain), (System, Action::FocusMain)]);
+        assert_eq!(results("следующий трек"), [(Main, Action::Next), (Overlay, Action::Next), (System, Action::Next)]);
         assert_eq!(results("мини-плеер"), [(System, Action::ToggleOverlay)]);
         for (query, scope, count) in [
             ("haupt-app", Main, 12),
             ("überlagerung", Overlay, 9),
-            ("глобальное", System, 2),
-            ("глобальные", System, 2),
+            ("глобальное", System, 11),
+            ("глобальные", System, 11),
         ] {
             let rows = results(query);
             assert_eq!(rows.len(), count, "{query}");

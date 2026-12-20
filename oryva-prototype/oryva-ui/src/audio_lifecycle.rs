@@ -13,12 +13,13 @@ pub struct Ready {
     pub file: Option<Arc<AudioFile>>,
 }
 struct Config {
+    output_id: String,
     volume: f32, eq_enabled: bool, gains: Vec<f32>,
     reverb: bool, reverb_level: f32, rate: f32, pitch: f32, linked: bool,
 }
 impl From<&Preferences> for Config {
     fn from(p: &Preferences) -> Self {
-        Self { volume: p.volume as f32, eq_enabled: p.is_eq_enabled, gains: p.eq_gains.clone(),
+        Self { output_id: p.audio_output_id.clone(), volume: p.volume as f32, eq_enabled: p.is_eq_enabled, gains: p.eq_gains.clone(),
             reverb: p.is_reverb_enabled, reverb_level: p.reverb_level as f32,
             rate: p.playback_rate as f32, pitch: p.pitch_semitones as f32, linked: p.is_pitch_linked }
     }
@@ -78,6 +79,7 @@ impl Lifecycle {
                         oryva_platform::catalog::playback_debug(format_args!("stage=lifecycle_wait session={session} elapsed_s={:.3}", queued.elapsed().as_secs_f64()));
                         let started = Instant::now();
                         let result = StreamingPlayer::new().and_then(|mut audio| {
+                            audio.output_id = config.output_id;
                             audio.set_volume(config.volume);
                             audio.set_effects(config.eq_enabled, &config.gains, config.reverb, config.reverb_level);
                             audio.set_rate(config.rate, config.pitch, config.linked);

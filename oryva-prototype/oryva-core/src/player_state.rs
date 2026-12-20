@@ -92,9 +92,29 @@ impl Default for DiscordPreferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogoutDownloads {
+    Ask,
+    Delete,
+    #[default]
+    Keep,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HiddenSong {
+    pub title: String,
+    pub artists: String,
+    pub primary: crate::client_track::ArtistCredit,
+    pub cover: String,
+    pub album: Option<crate::catalog::AlbumCredit>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default = "legacy_preferences", rename_all = "camelCase")]
 pub struct Preferences {
+    pub logout_downloads: LogoutDownloads,
+    pub logout_youtube: bool,
     pub discord: DiscordPreferences,
     pub youtube_account_playback: bool,
     pub youtube_prompt: bool,
@@ -161,6 +181,10 @@ pub struct Preferences {
     pub library_scroll: [u32; 8],
     pub less_recommendation_tracks: std::collections::HashSet<String>,
     pub less_recommendation_artists: std::collections::HashSet<String>,
+    #[serde(default)]
+    pub hidden_track_labels: std::collections::HashMap<String, String>,
+    pub hidden_songs: std::collections::HashMap<String, HiddenSong>,
+    pub hidden_credits: std::collections::HashMap<String, crate::client_track::ArtistCredit>,
     pub hidden_recommendation_tracks: std::collections::HashSet<String>,
     pub hidden_recommendation_artists: std::collections::HashSet<String>,
 }
@@ -220,6 +244,8 @@ impl Default for Preferences {
             theme_preference_version: 0,
             theme_version: 0,
             download_likes: false,
+            logout_downloads: LogoutDownloads::Keep,
+            logout_youtube: false,
             download_limit_gb: 5,
             remember_library_category: false,
             remember_library_layout: false,
@@ -228,6 +254,9 @@ impl Default for Preferences {
             library_scroll: [0; 8],
             less_recommendation_tracks: Default::default(),
             less_recommendation_artists: Default::default(),
+            hidden_track_labels: Default::default(),
+            hidden_songs: Default::default(),
+            hidden_credits: Default::default(),
             hidden_recommendation_tracks: Default::default(),
             hidden_recommendation_artists: Default::default(),
         }

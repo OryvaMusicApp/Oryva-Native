@@ -95,9 +95,12 @@ fn valid_token(token: &str) -> bool {
 
 pub fn access(mut token: Zeroizing<String>) -> Option<Access> {
     valid_token(&token).then(|| Access {
+        tv_revision: None,
+        token_type: None,
         access_token: std::mem::take(&mut *token),
         expires_at: None,
         native: false,
+        youtube_tv: false,
         page_id: None,
     })
 }

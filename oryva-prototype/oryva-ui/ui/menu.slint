@@ -17,13 +17,15 @@ export component MenuSurface inherits Rectangle {
 // rather than a scrolling row or carousel that can clip the trigger.
 export component OryvaMenu inherits PopupWindow {
     in property <bool> sheet;
+    in property <bool> scrollable;
     in property <Point> origin;
     in property <length> anchor-x;
     in property <length> anchor-y;
     in property <length> trigger-height: 0px;
     in property <length> inset: 6px;
     width: 184px;
-    height: root.sheet ? min(Shell.window-height * 0.88, rows.preferred-height + Shell.bottom-inset) : rows.preferred-height;
+    height: root.sheet ? min(Shell.window-height * 0.88, rows.preferred-height + Shell.bottom-inset) :
+        root.scrollable ? min(Shell.window-height * 0.7, rows.preferred-height) : rows.preferred-height;
     x: root.sheet ? -origin.x : clamp(origin.x + anchor-x, 8px, max(8px, Shell.window-width - self.width - 8px)) - origin.x;
     y: root.sheet ? Shell.window-height - self.height - origin.y : clamp(origin.y + anchor-y + self.height > Shell.window-height - 8px
         ? origin.y + anchor-y - self.height - trigger-height - 8px
@@ -32,7 +34,7 @@ export component OryvaMenu inherits PopupWindow {
 
     MenuSurface {
         Flickable {
-            interactive: root.sheet;
+            interactive: root.sheet || (root.scrollable && self.content-height > self.height);
             content-width: self.width;
             content-height: rows.preferred-height + (root.sheet ? Shell.bottom-inset : 0px);
             rows := VerticalLayout {

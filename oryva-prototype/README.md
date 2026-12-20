@@ -23,21 +23,19 @@ web client; the UI renders the fixture-based mixes in offline mode.
 cargo build --locked --release -p oryva-ui -j 2
 ```
 
-`oryva-ui` is still built for existing scripts. To use the same release from
-any directory on Linux, run these commands from `oryva-prototype/` with
-`~/.local/bin` on `PATH`:
+Launch the installed desktop client from any directory with `oryva-native`.
+For a one-time Linux launcher installation, the following commands assume
+the Rust workspace and `~/.local/bin` on `PATH`:
 
 ```sh
 mkdir -p ~/.local/bin ~/.local/opt/oryva-native
 install -m 755 scripts/launch ~/.local/opt/oryva-native/launch
 ln -sfn "$(git rev-parse --path-format=absolute --git-common-dir)" ~/.local/opt/oryva-native/repository
 ln -sfn ../opt/oryva-native/launch ~/.local/bin/oryva-native
-ln -sfn oryva-native ~/.local/bin/oryva
-ln -sfn oryva-native ~/.local/bin/oryva-native
 install -Dm644 oryva-ui/ui/icons/oryva.png ~/.local/share/icons/hicolor/256x256/apps/oryva-native.png
 install -Dm644 scripts/oryva-native.desktop ~/.local/share/applications/oryva-native.desktop
 oryva-native --which
-oryva-native --build
+oryva-native --version
 ```
 
 `oryva-native` finds the **local `main` worktree** even outside Git and runs
@@ -49,12 +47,6 @@ refuses missing or outdated releases instead of opening a legacy binary.
 For an explicit rollback or development build use
 `ORYVA_NATIVE_CHECKOUT=/path/to/checkout oryva-native`.
 
-Or launch the already-built binary without recompiling:
-
-```bash
-bash run.sh
-```
-
 The UI reads synthetic offline test assets from `oryva-ui/assets` (generated covers and a generated WAV tone; a 1850-track liked fixture is generated in Rust at startup). Set `ORYVA_UI_ASSETS=/path/to/assets` to point
 elsewhere.
 
@@ -62,6 +54,11 @@ On a normal desktop launch, sign in with an existing Oryva account. On Linux,
 session restoration uses the desktop's Secret Service; Windows and macOS use
 their native credential stores. Liked Songs, playlists, history, statistics,
 pins and Daily Mixes are read from Oryva. The profile settings include sign-out.
+Settings → Account reads the current server's capabilities. When enabled, it
+lists signed-in devices, supports signing out other sessions and verifies both
+addresses for an email change. Account deletion requires a code and a separate
+confirmation. During the seven-day grace period sign in and choose **Restore
+account** to cancel deletion. The prompt shows the deadline in local time.
 Playback state is local and scoped to the account, and is checkpointed
 every ten seconds when changed. Listening history uses actual submitted PCM
 time and an account-scoped durable outbox. My Vibe queues can request more
@@ -77,7 +74,7 @@ tracks from the public Oryva radio API when they run out.
 |---|---|
 | Spotify | Войдите в отдельном окне Spotify. WebView хранит сессию отдельно для каждого владельца Oryva. Импорт через Exportify CSV остаётся отдельной операцией. |
 | Яндекс Музыка | Подтвердите доступ в окне Яндекс ID. Привязка синхронизируется с Oryva, после подключения можно импортировать понравившиеся треки. |
-| YouTube | Зарегистрируйте **Desktop app** в [Google Cloud](https://console.cloud.google.com/auth/clients), включите YouTube Data API v3 и настройте экран согласия и тестовых пользователей. Положите JSON клиента в `~/.oryva-native/youtube-client.json` (Windows: `%LOCALAPPDATA%\.oryva-native\youtube-client.json`) или задайте `ORYVA_YOUTUBE_CLIENT_JSON` с путём к нему. Иначе при входе откроется выбор файла. Нажмите **Войти** и подтвердите доступ в системном браузере (PKCE, автоматический порт на `127.0.0.1`). Для настроенного входа по коду приоритет имеет регистрация **TVs and Limited Input devices**: `ORYVA_YOUTUBE_TV_CLIENT_ID` и `ORYVA_YOUTUBE_TV_CLIENT_SECRET` в окружении процесса. Реквизиты храните вне репозитория. |
+| YouTube | Нажмите **Войти** → **Открыть страницу активации**. Публичная регистрация TV-клиента берётся из скрипта `youtube.com/tv`, как в Electron; поставщик сборки может переопределить её. Сверьте код и подтвердите доступ в браузере. Истёкший код заменяется автоматически. |
 
 Oryva Native использует локальную сессию Google для воспроизведения от имени аккаунта и чтения библиотеки без Electron. При включённой синхронизации загружаются собственные плейлисты и понравившиеся видео, а при доступности YouTube Music — также сохранённые списки. Изменения в YouTube не отправляются.
 
@@ -91,7 +88,7 @@ Oryva Native использует локальную сессию Google для 
 затем публичный доступ. Истёкший код заменяется автоматически до закрытия карточки.
 Поддерживаются только прямые AAC-потоки. Работа с реальным аккаунтом требует проверки.
 
-`ORYVA_UI_OFFLINE=1 bash run.sh` opens the previous fixture-based Home, library
+`ORYVA_UI_OFFLINE=1 oryva-native` opens the fixture-based Home, library
 and local search. The bundled Home catalog is fully synthetic. Private local snapshots must be supplied explicitly via `ORYVA_UI_HOME_SNAPSHOT` and must never be committed. No account is needed for fixture-based UI and playback
 checks. In online mode, the public charts and search retain the existing Oryva
 and Audius catalog adapters. Start an Audius track to check playback on Linux
@@ -100,7 +97,7 @@ Oryva's public YouTube AAC route and Invidious fallback may reject playback.
 Set `ORYVA_CATALOG_API_URL` to override the public catalog origin. This setting
 does not change where account credentials are sent.
 For a short live check of both feeds, search, a cover and playback progress,
-run `ORYVA_UI_SCENARIO=catalog-smoke bash run.sh`.
+run `ORYVA_UI_SCENARIO=catalog-smoke oryva-native`.
 
 The native client is still an experimental migration. CPAL opens the default output on Linux, Windows and macOS. Real devices and authenticated catalog playback require separate acceptance.
 
@@ -126,18 +123,18 @@ All optional, via environment variables:
 With profiling enabled, the process prints `FIRST_FRAME_MS`, `FRAME_STATS`
 (mean, p50/p95/p99/max) and `METRICS` lines (PSS, RSS, SwapPss, cover LRU
 bytes and high-water mark, unique decoded covers, threads, playback position).
-## Linux qualification (from the workspace directory)
+## Linux qualification
 
 Run an installed release binary using the included offline fixture:
 
 ```bash
 ORYVA_UI_OFFLINE=1 ORYVA_UI_SCENARIO=cycles ORYVA_UI_DURATION_MS=200000 \
-  ORYVA_UI_PROFILE=1 bash run.sh 2>&1 | tee cycles.log
+  ORYVA_UI_PROFILE=1 oryva-native 2>&1 | tee cycles.log
 
 # Supply a long local audio file and an isolated PipeWire sink for playback.
 ORYVA_UI_OFFLINE=1 ORYVA_UI_SCENARIO=playback ORYVA_UI_DURATION_MS=1800000 \
   ORYVA_UI_AUDIO_FILE=/absolute/path/to/long-audio.m4a \
-  ORYVA_UI_PROFILE=1 bash run.sh 2>&1 | tee playback.log
+  ORYVA_UI_PROFILE=1 oryva-native 2>&1 | tee playback.log
 ```
 
 The previous external profiling helper scripts are not included in Oryva Native.
@@ -174,16 +171,16 @@ sink; CI compilation does not validate real audio output.
 ### Desktop audio and smoke checks (Windows, macOS, Linux)
 
 CPAL opens the default device (ALSA on Linux, WASAPI on Windows, CoreAudio on macOS). Linux builds require ALSA development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian/Ubuntu). If CPAL cannot open the device, Linux falls back to `pw-cat`. To explicitly test that path, set `ORYVA_AUDIO_BACKEND=pipewire` or `ORYVA_UI_PIPEWIRE_TARGET`. Device changes, high-quality resampling, mobile output and physical latency qualification remain open.
-Compile from a clean checkout: `cargo build --locked --release -p oryva-ui`.
+Compile from a clean checkout: `cargo build --locked --release -p oryva-ui -j 2`.
 
 A built executable can test the actual device using a local audio file
 with a known duration of at least five seconds:
 
 ```sh
-./target/release/oryva-ui --audio-smoke /path/to/track.wav
+oryva-native --audio-smoke /path/to/track.wav
 ```
 
-On Windows use `target/release/oryva-ui.exe --audio-smoke C:\path\to\track.wav`.
+On Windows use `oryva-native --audio-smoke C:\path\to\track.wav`.
 The command checks output initialization, PCM progress, pause, seek and resume;
 it reports `AUDIO_SMOKE_OK` or exits nonzero. It cannot certify actual audible
 quality or hardware latency without listening/device measurements.

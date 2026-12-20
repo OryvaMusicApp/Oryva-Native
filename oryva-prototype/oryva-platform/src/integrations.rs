@@ -32,10 +32,15 @@ impl Provider {
 #[serde(rename_all = "camelCase")]
 pub struct Access {
     #[serde(skip)]
-    native: bool,
-    access_token: String,
-    expires_at: Option<u64>,
-    page_id: Option<String>,
+    pub(crate) tv_revision: Option<u64>,
+    #[serde(skip)]
+    pub(crate) native: bool,
+    #[serde(skip)]
+    pub(crate) youtube_tv: bool,
+    pub(crate) token_type: Option<String>,
+    pub(crate) access_token: String,
+    pub(crate) expires_at: Option<u64>,
+    pub(crate) page_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,14 +108,17 @@ fn account_items<'a>(value: &'a Value, items: &mut Vec<&'a Value>) {
     }
 }
 
+fn has_page(item: &Value, wanted: &str) -> bool {
+    item.pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")
+        .and_then(Value::as_array).is_some_and(|tokens| tokens.iter().any(|token|
+            token["pageIdToken"]["pageId"].as_str() == Some(wanted)))
+}
+
 fn youtube_profile(data: &Value, page_id: Option<&str>) -> Option<ProviderProfile> {
     let mut items = Vec::new();
     account_items(data, &mut items);
-    let account = items.iter().copied().find(|item| page_id.is_some_and(|wanted| {
-        item.pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")
-            .and_then(Value::as_array).is_some_and(|tokens| tokens.iter().any(|token|
-                token["pageIdToken"]["pageId"].as_str() == Some(wanted)))
-    })).or_else(|| items.iter().copied().find(|item| item["isSelected"] == true))
+    let account = items.iter().copied().find(|item| page_id.is_some_and(|wanted| has_page(item, wanted)))
+        .or_else(|| items.iter().copied().find(|item| item["isSelected"] == true))
         .or_else(|| items.first().copied())?;
     let name = profile_text(&account["accountName"])?;
     let subtitle = profile_text(&account["accountByline"])
@@ -148,20 +156,44 @@ fn numeric(value: &Value) -> Option<String> {
 }
 
 impl Access {
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     pub fn native_youtube(owner: &str) -> Result<Self, &'static str> {
-        let (mut token, page_id, expires) = crate::provider_auth::Attempt::youtube_access(owner)
-            .ok_or("Session expired. Sign in again.")?;
-        Ok(Self {
-            native: true,
-            access_token: std::mem::take(&mut *token),
-            expires_at: Some(expires),
-            page_id,
-        })
+        crate::provider_auth::Attempt::youtube_access(owner)
+            .ok_or("Session expired. Sign in again.")
     }
 
     pub fn is_native_youtube(&self) -> bool {
         self.native
+    }
+
+    pub fn tv_revision(&self) -> Option<u64> {
+        self.tv_revision
+    }
+
+    fn youtube_accounts(&self) -> Result<Value, &'static str> {
+        self.youtube("account/accounts_list", json!({
+            "accountReadMask":{"returnOwner":true,"returnBrandAccounts":true,"returnPersonaAccounts":false},
+            "callCircumstance":"SWITCHING_USERS_FULL"
+        }))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+    pub fn native_youtube_profile(&mut self, owner: &str) -> Result<ProviderProfile, &'static str> {
+        if !self.native || !self.youtube_tv || self.page_id.is_none() {
+            return self.profile(Provider::Youtube);
+        }
+        let body = self.youtube_accounts()?;
+        let profile = youtube_profile(&body, self.page_id.as_deref())
+            .ok_or("Could not verify the linked provider account")?;
+        let mut items = Vec::new();
+        account_items(&body, &mut items);
+        if let Some(page) = &self.page_id
+            && !items.iter().any(|item| has_page(item, page))
+            && crate::provider_auth::Attempt::clear_removed_page(owner, self)
+        {
+            self.page_id = None;
+        }
+        Ok(profile)
     }
 
     pub fn profile(&self, provider: Provider) -> Result<ProviderProfile, &'static str> {
@@ -172,7 +204,7 @@ impl Access {
                     .header("Authorization", format!("OAuth {}", self.access_token.trim().trim_start_matches("OAuth "))))?;
                 yandex_profile(&data)
             }
-            Provider::Youtube if self.native => {
+            Provider::Youtube if self.native && !self.youtube_tv => {
                 let http = client()?;
                 let channel = read(http.get("https://www.googleapis.com/youtube/v3/channels")
                     .query(&[("part", "snippet"), ("mine", "true"),
@@ -196,10 +228,7 @@ impl Access {
                 }
             }
             Provider::Youtube => {
-                let data = self.youtube("account/accounts_list", json!({
-                    "accountReadMask":{"returnOwner":true,"returnBrandAccounts":true,"returnPersonaAccounts":false},
-                    "callCircumstance":"SWITCHING_USERS_FULL"
-                }))?;
+                let data = self.youtube_accounts()?;
                 youtube_profile(&data, self.page_id.as_deref())
             }
         };
@@ -286,6 +315,25 @@ impl Access {
         Ok((ids.len(), tracks))
     }
 
+    pub(crate) fn youtube_authorization(&self) -> Result<reqwest::header::HeaderValue, &'static str> {
+        let scheme = self.token_type.as_deref().filter(|s| !s.is_empty()).unwrap_or("Bearer");
+        if !scheme.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err("Invalid token type");
+        }
+        let value = zeroize::Zeroizing::new(format!("{scheme} {}", self.access_token));
+        let mut header = reqwest::header::HeaderValue::from_str(&value).map_err(|_| "Invalid token")?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
+    pub(crate) fn youtube_user(&self) -> Value {
+        let mut user = json!({"lockedSafetyMode": false});
+        if let Some(page) = self.page_id.as_deref().filter(|s| !s.is_empty()) {
+            user["onBehalfOfUser"] = json!(page);
+        }
+        user
+    }
+
     pub(crate) fn youtube(&self, endpoint: &str, mut body: Value) -> Result<Value, &'static str> {
         if !self.active() {
             return Err("Not signed in");
@@ -293,25 +341,25 @@ impl Access {
         let version = "7.20260707.07.00";
         let user_agent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
         body["context"] =
-            json!({"client":{"clientName":"TVHTML5","clientVersion":version,"hl":"en","userAgent":user_agent}});
-        let mut request = client()?
+            json!({"client":{"clientName":"TVHTML5","clientVersion":version,"hl":"ru","gl":"US","userAgent":user_agent}});
+        body["context"]["user"] = self.youtube_user();
+        let request = client()?
             .post(format!(
                 "https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"
             ))
-            .bearer_auth(&self.access_token)
+            .header("Authorization", self.youtube_authorization()?)
+            .header("Accept", "application/json")
             .header("User-Agent", user_agent)
+            .header("X-Origin", "https://www.youtube.com")
             .header("Origin", "https://www.youtube.com")
             .header("X-YouTube-Client-Name", "7")
             .header("X-YouTube-Client-Version", version)
             .json(&body);
-        if let Some(page) = self.page_id.as_deref().filter(|s| !s.is_empty()) {
-            request = request.header("X-Goog-PageId", page);
-        }
         read(request)
     }
 
     pub fn playlists(&self) -> Result<Vec<(String, String)>, &'static str> {
-        if self.native {
+        if self.native && !self.youtube_tv {
             let mut rows = self.native_playlists();
             // Data API lists owned playlists, not saved YouTube Music lists.
             if let Ok(music) = self.music_playlists() {
@@ -352,7 +400,7 @@ impl Access {
     }
 
     pub fn tracks_until(&self, id: &str, cancelled: impl Fn() -> bool) -> Result<Vec<Track>, &'static str> {
-        if self.native && id != "LM" {
+        if self.native && !self.youtube_tv && id != "LM" {
             match self.native_tracks(id, &cancelled) {
                 Ok(tracks) => return Ok(tracks),
                 Err(error) if id == "LL" || cancelled() => return Err(error),
@@ -495,6 +543,23 @@ fn tiles(value: &Value, visit: &mut impl FnMut(&Value)) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+    #[test]
+    fn youtube_auth_headers_and_brand_context() {
+        let mut access: Access = serde_json::from_value(json!({
+            "accessToken":"fixture", "pageId":"123"
+        })).unwrap();
+        let auth = access.youtube_authorization().unwrap();
+        assert!(auth.is_sensitive());
+        assert_eq!(auth, "Bearer fixture");
+        assert_eq!(access.youtube_user(), json!({"lockedSafetyMode":false,"onBehalfOfUser":"123"}));
+        access.page_id = None;
+        access.token_type = Some("bearer".into());
+        assert_eq!(access.youtube_authorization().unwrap(), "bearer fixture");
+        assert!(access.youtube_user().get("onBehalfOfUser").is_none());
+        access.token_type = Some("Bearer\r\nInjected".into());
+        assert!(access.youtube_authorization().is_err());
+    }
+
     #[test]
     fn account_tracks_follow_appended_pages_in_order_without_replaying_duplicates() {
         let tile = |id: &str| json!({"tileRenderer":{

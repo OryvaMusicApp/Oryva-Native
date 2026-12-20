@@ -46,6 +46,7 @@ sys-locale = "0.3"
 fs2 = "0.4"
 sha2 = "0.10"
 webbrowser = "1.2"
+blocking = "1"
 
 [dependencies.oryva-core]
 path = "../oryva-core"
@@ -67,11 +68,16 @@ slint = { version = "1.19", default-features = false, features = ["backend-andro
 slint = { version = "1.19", default-features = false, features = ["backend-winit", "unstable-winit-030", "renderer-winit-femtovg", "renderer-software", "compat-1-18"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
-blocking = "1"
 global-hotkey = "0.8"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 tao = "0.38"
 wry = "0.58"
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"
+async-channel = "2"
+futures-lite = "2"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

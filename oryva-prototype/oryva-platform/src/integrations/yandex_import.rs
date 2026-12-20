@@ -151,6 +151,10 @@ impl RecordingIndex {
 }
 
 impl Song {
+    pub fn preview(&self) -> (String, String) {
+        (self.title.clone(), self.artists.join(", "))
+    }
+
     pub fn identity(&self) -> (&str, &[String]) {
         (&self.title, &self.artists)
     }
@@ -310,6 +314,14 @@ pub fn match_songs(
     songs: &[Song],
     progress: impl Fn(usize, usize) -> bool + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
+    match_songs_with_preview(catalog, songs, progress, |_, _| {})
+}
+
+pub fn match_songs_with_preview(
+    catalog: &Catalog, songs: &[Song],
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
     ordered(
         songs.len(),
         |i, cancel| {
@@ -318,7 +330,9 @@ pub fn match_songs(
                 &songs[i].title,
                 &songs[i].artists.join(", "),
                 |inspect| songs[i].lookup(catalog, &cancel, inspect),
-            )
+            ).inspect(|row| {
+                if i < 3 && let Some(row) = row { preview(i, &row.track); }
+            })
         },
         progress,
     )
@@ -328,6 +342,14 @@ pub fn match_playlist(
     catalog: &Catalog,
     songs: &[(String, String)],
     progress: impl Fn(usize, usize) -> bool + Sync,
+) -> Result<Vec<Matched>, &'static str> {
+    match_playlist_with_preview(catalog, songs, progress, |_, _| {})
+}
+
+pub fn match_playlist_with_preview(
+    catalog: &Catalog, songs: &[(String, String)],
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
     // Only collapse identical catalog requests. Keep the first source position.
     let mut keys = std::collections::HashSet::new();
@@ -363,6 +385,8 @@ pub fn match_playlist(
                     }
                 }
                 Err(LIMITED)
+            }).inspect(|row| {
+                if position < 3 && let Some(row) = row { preview(position, &row.track); }
             })
         },
         progress,

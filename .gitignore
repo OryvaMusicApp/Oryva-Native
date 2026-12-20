@@ -4,6 +4,12 @@
 **/build/
 .env
 .env.*
+.wrangler/
+.dev.vars
+.dev.vars.*
+/state-*.json
+/mail-*.json
+/setup-one.json
 *.jks
 *.keystore
 *.p12

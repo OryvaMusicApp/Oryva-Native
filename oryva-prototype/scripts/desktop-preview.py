@@ -3,23 +3,66 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 
+def linux_packages(stage, output, stem):
+    tools = Path(os.environ["RUNNER_TEMP"])
+    app = stage / "Oryva Native"
+    subprocess.run(["tar", "czf", output / f"{stem}.tar.gz", "-C", stage, app.name], check=True)
+    tree = stage / "AppDir"
+    dest = tree / "opt/oryva-native-preview"
+    dest.parent.mkdir(parents=True)
+    app.rename(dest)
+    desktop = tree / "usr/share/applications/oryva-native-preview.desktop"
+    desktop.parent.mkdir(parents=True)
+    desktop.write_text("""[Desktop Entry]
+Type=Application
+Name=Oryva Native Preview
+Exec=/opt/oryva-native-preview/oryva-native
+Icon=oryva-native-preview
+Categories=AudioVideo;Audio;Player;
+""")
+    icon = tree / "usr/share/pixmaps/oryva-native-preview.png"
+    icon.parent.mkdir(parents=True)
+    shutil.copyfile("oryva-ui/ui/icons/oryva.png", icon)
+    config = Path(__file__).resolve().with_name("nfpm.yaml")
+    for kind in ("deb", "rpm"):
+        subprocess.run([
+            tools / "nfpm", "package", "--config", config, "--packager", kind,
+            "--target", output / f"{stem}.{kind}",
+        ], cwd=tree, check=True)
+    (tree / desktop.name).write_text(desktop.read_text().replace("/opt/oryva-native-preview/", ""))
+    shutil.copyfile(icon, tree / icon.name)
+    launcher = tree / "AppRun"
+    launcher.write_text('#!/bin/sh\nexec "$APPDIR/opt/oryva-native-preview/oryva-native" "$@"\n')
+    launcher.chmod(0o755)
+    image = output / f"{stem}.AppImage"
+    subprocess.run([tools / "appimagetool", "--appimage-extract-and-run",
+                    "--runtime-file", tools / "runtime", tree, image],
+                   env={**os.environ, "ARCH": "x86_64"}, check=True)
+    subprocess.run([image, "--appimage-extract-and-run", "--version"], check=True)
+
+
 def main():
-    if sys.platform not in ("win32", "darwin"):
-        raise SystemExit("Use the Windows or macOS preview runner")
+    if sys.platform not in ("win32", "darwin", "linux"):
+        raise SystemExit("Unsupported desktop preview platform")
     mac = sys.platform == "darwin"
+    win = sys.platform == "win32"
     root = Path(__file__).resolve().parents[1]
-    binary = root / "target/release" / ("oryva-native" if mac else "oryva-native.exe")
+    binary = root / "target/release" / ("oryva-native.exe" if win else "oryva-native")
     version = subprocess.check_output([binary, "--version"], text=True)
-    if "Native 2.0.0-dev;" not in version or os.environ["GITHUB_SHA"][:12] not in version:
+    if "Native 2.0.0-dev;" not in version or os.environ["GITHUB_SHA"][:12] not in version or "-dirty" in version:
         raise SystemExit("Refusing to package a mismatched client")
     output = root / "target/preview"
     output.mkdir(exist_ok=False)
-    archive = output / "Oryva-Native-dev.zip"
+    os_name = {"darwin": "macOS", "win32": "Windows", "linux": "Linux"}[sys.platform]
+    stem = f"Oryva-Native-dev-{os_name}-{os.environ['RUNNER_ARCH']}"
+    archive = output / f"{stem}.zip"
     base = "Oryva Native.app/Contents/MacOS/" if mac else "Oryva Native/"
     assets = subprocess.check_output(
         ["git", "ls-files", "-z", "--", "oryva-ui/assets"], cwd=root
@@ -41,8 +84,29 @@ def main():
     with zipfile.ZipFile(archive) as package:
         if package.testzip() is not None:
             raise SystemExit("Archive verification failed")
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (output / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(archive) as package:
+        stage = Path(tmp)
+        package.extractall(stage)
+        (stage / base / binary.name).chmod(0o755)
+        if mac:
+            (stage / "Applications").symlink_to("/Applications")
+            dmg = output / f"{stem}.dmg"
+            subprocess.run(["hdiutil", "create", "-volname", "Oryva Native Preview",
+                            "-srcfolder", stage, "-format", "UDZO", dmg], check=True)
+            subprocess.run(["hdiutil", "verify", dmg], check=True)
+        elif win:
+            nsis = Path(os.environ["ProgramFiles(x86)"]) / "NSIS/makensis.exe"
+            for mode in ("setup", "portable"):
+                subprocess.run([nsis, "/NOCD", f"/DOUTPUT={output / stem}-{mode}.exe",
+                                f"/D{mode.upper()}", root / "scripts/preview.nsi"],
+                               cwd=stage, check=True)
+        else:
+            linux_packages(stage, output, stem)
+    sums = []
+    for path in sorted(output.iterdir()):
+        with path.open("rb") as stream:
+            sums.append(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {path.name}\n")
+    (output / "SHA256SUMS").write_text("".join(sums), encoding="ascii")
 
 
 if __name__ == "__main__":

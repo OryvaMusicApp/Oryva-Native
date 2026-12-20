@@ -4,6 +4,10 @@ import { Language } from "language.slint";
 export global Shell {
     in-out property <bool> mobile;
     in-out property <length> bottom-inset;
+    public pure function youtube-liked(kind: int, id: string) -> bool {
+        return kind == 1 && (id == "LM" || id == "VLLM");
+    }
+    out property <image> youtube-liked-cover: @image-url("icons/youtube-liked.svg");
     public pure function provider-cover(source: string) -> image {
         return source == "spotify" ? @image-url("icons/spotify-playlist-cover.svg")
             : source == "yandex" ? @image-url("icons/yandex-playlist-cover.svg") : @image-url("");
@@ -132,6 +136,7 @@ export component ChromeButton inherits Rectangle {
     in property <bool> nav: false;
     in property <bool> preserve-icon-color: false;
     in property <float> disabled-opacity: 0.35;
+    in property <float> idle-icon-opacity: 0.7;
     in property <color> tint: Theme.foreground;
     in property <brush> rest: transparent;
     in property <brush> hover-background: Theme.hover;
@@ -163,7 +168,7 @@ export component ChromeButton inherits Rectangle {
         animate transform-scale-x { duration: 100ms; easing: ease-out; }
         animate background { duration: 150ms; }
 
-        property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected || root.frost ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : 0.7;
+        property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected || root.frost ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : root.idle-icon-opacity;
         for alternate in [false, true]: Image {
             x: root.icon-left; y: (parent.height - self.height) / 2;
             width: root.icon-size; height: root.icon-size;
@@ -228,8 +233,12 @@ export component OryvaSidebar inherits Rectangle {
     private property <int> drag-index: -1;
     private property <int> drop-index: -1;
     private property <length> drag-y;
+    private property <length> grab-offset;
     function update-drop() {
-        root.drop-index = clamp(floor((root.drag-y - pin-list.content-y + 5px) / 46px), 0, root.pins.length - 1);
+        let target = clamp(round((root.drag-y - pin-list.content-y - root.grab-offset) / 46px), 0, root.pins.length - 1);
+        if (root.pins[target].kind == 6) == (root.pins[root.drag-index].kind == 6) {
+            root.drop-index = target;
+        }
     }
     Timer {
         interval: 16ms;
@@ -257,10 +266,7 @@ export component OryvaSidebar inherits Rectangle {
     }
     width: Shell.expanded ? 200px : 58px;
     animate width { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-    border-top-left-radius: Shell.edge-to-edge ? 0px : 12px;
-    border-bottom-left-radius: self.border-top-left-radius;
-    border-top-right-radius: 4px;
-    border-bottom-right-radius: 4px;
+    border-radius: 16px;
     property <float> expansion: clamp((self.width - 58px) / 142px, 0, 1);
     background: @linear-gradient(90deg, Theme.surface.transparentize(0.5 * self.expansion) 0%, Theme.surface.transparentize(0.72 * self.expansion) 100%);
     backdrop-blur: page == 0 ? 18px * self.expansion : 0px;
@@ -325,32 +331,35 @@ export component OryvaSidebar inherits Rectangle {
     }
     pin-list := Flickable {
         interactive: root.drag-index < 0;
-        x: 11px; y: 285px; width: parent.width - 22px; height: max(0px, parent.height - 345px);
-        content-height: max(self.height, root.pins.length * 46px - 10px);
+        x: 8px; y: 285px; width: parent.width - 16px; height: max(0px, parent.height - 345px);
+        content-height: max(self.height, root.pins.length * 46px - 6px);
         content-width: self.width;
-        for pin[i] in root.pins: Rectangle {
-            x: 0px;
+        for pin[i] in root.pins: slot := Rectangle {
+            x: 3px;
             y: i * 46px;
             property <bool> dragging: root.drag-index == i && root.drop-index >= 0;
-            width: pin-list.width;
+            z: self.dragging ? 5 : 0;
+            width: pin-list.width - 6px;
             height: 36px;
+            // Keep pointer coordinates anchored to the original slot as covers move.
+            Rectangle {
+            property <length> shift: root.drop-index < 0 ? 0px
+                : i > root.drag-index && i <= root.drop-index ? -46px
+                : i < root.drag-index && i >= root.drop-index ? 46px : 0px;
+            animate shift { duration: 160ms; easing: ease-out; }
+            x: 0px; y: slot.dragging ? root.drag-y - pin-list.content-y - root.grab-offset - slot.y
+                : root.drop-index >= 0 ? self.shift : 0px;
+            width: slot.width; height: slot.height;
+            transform-scale: slot.dragging ? 1.08 : pin-hit.pressed ? 0.96 : 1;
             border-radius: 8px;
-            background: root.drop-index == i ? Theme.active : pin-hit.has-hover ? Theme.hover : transparent;
-            opacity: self.dragging ? 0.55 : 1;
-            if root.drop-index == i && root.drag-index != i: Rectangle {
-                height: 2px; y: i < root.drag-index ? 0px : parent.height - self.height;
-                background: Theme.accent;
-            }
+            background: slot.dragging ? Theme.elevated : pin-hit.has-hover && root.drop-index < 0 ? Theme.hover : transparent;
             animate background { duration: 150ms; }
-            accessible-role: button;
-            accessible-label: pin.title;
-            accessible-action-default => { root.open-pin(i); }
             Rectangle {
                 x: 0px;
                 width: 36px;
                 height: 36px;
                 property <bool> current: pin.id != "" && pin.id == root.current-id && pin.kind == root.current-kind;
-                opacity: self.current || pin-hit.has-hover ? 1 : 0.8;
+                opacity: self.current || slot.dragging || pin-hit.has-hover ? 1 : 0.8;
                 animate opacity { duration: 150ms; }
                 border-radius: pin.round ? 18px : 8px;
                 clip: true;
@@ -361,7 +370,8 @@ export component OryvaSidebar inherits Rectangle {
                     property <image> original: pin.cover-slot > 0 ? root.pin-art(pin.cover-slot, pin.round) : pin.cover;
                     property <image> fallback: pin.fallback-slot > 0 && pin.fallback-slot != pin.cover-slot
                         ? root.pin-art(pin.fallback-slot, pin.round) : pin.cover;
-                    source: self.original.width > 0 ? self.original : pin.provider != ""
+                    source: Shell.youtube-liked(pin.kind, pin.id) ? Shell.youtube-liked-cover
+                        : self.original.width > 0 ? self.original : pin.provider != ""
                         ? Shell.provider-cover(pin.provider) : self.fallback;
                     opacity: self.source.width > 0 ? 1 : 0;
                     animate opacity { duration: 200ms; easing: ease-out; }
@@ -391,16 +401,20 @@ export component OryvaSidebar inherits Rectangle {
                 animate x { duration: 180ms; delay: Shell.expanded ? 45ms : 0ms; easing: ease-out; }
                 animate opacity { duration: 140ms; delay: Shell.expanded ? 45ms : 0ms; easing: ease-out; }
             }
-            property <bool> tooltip-active: pin-hit.has-hover;
+            }
+            accessible-role: button;
+            accessible-label: pin.title;
+            accessible-action-default => { root.open-pin(i); }
+            property <bool> tooltip-active: pin-hit.has-hover && root.drag-index < 0;
             changed tooltip-active => {
                 root.track-tooltip(self.tooltip-active, pin.title, pin-list.y + pin-list.content-y + self.y + self.height / 2);
             }
             pin-hit := TouchArea {
                 property <bool> moved-pin;
-                mouse-cursor: MouseCursor.pointer;
+                mouse-cursor: slot.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
                 clicked => { if !self.moved-pin { root.open-pin(i); } }
                 moved => {
-                    if root.drag-index == i && abs(self.mouse-y - self.pressed-y) > 5px {
+                    if root.drag-index == i && (self.moved-pin || abs(self.mouse-y - self.pressed-y) > 5px) {
                         self.moved-pin = true;
                         root.drag-y = self.mouse-y + pin-list.content-y + parent.y;
                         root.update-drop();
@@ -411,7 +425,7 @@ export component OryvaSidebar inherits Rectangle {
                 pointer-event(event) => {
                     if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                         self.moved-pin = false;
-                        if root.reorder-enabled { root.drag-index = i; }
+                        if root.reorder-enabled { root.grab-offset = self.mouse-y; root.drag-index = i; }
                     }
                     if root.drag-index == i && (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                         let dest = root.drop-index;
@@ -444,6 +458,8 @@ export component OryvaSidebar inherits Rectangle {
 export component SidebarTooltip inherits Rectangle {
     in property <string> label;
     in property <bool> shown;
+    in property <bool> vertical-anchor;
+    in property <length> anchor-x;
     width: (caption.preferred-width + 20px) * (shown ? 1 : 0.96);
     height: 22px;
     opacity: shown ? 1 : 0;
@@ -455,7 +471,10 @@ export component SidebarTooltip inherits Rectangle {
     drop-shadow-blur: 10px;
     drop-shadow-offset-y: 3px;
     Rectangle {
-        x: -3.5px; width: 7px; height: 7px;
+        width: 7px; height: 7px;
+        x: root.vertical-anchor ? clamp(root.anchor-x, 9px, root.width - 9px) - self.width / 2 : -self.width / 2;
+        y: !root.vertical-anchor ? (root.height - self.height) / 2
+            : root.y < 0px ? root.height - self.height / 2 : -self.height / 2;
         background: Theme.light ? Theme.elevated : #1c1c1f; border-radius: 1px;
         transform-rotation: 45deg;
     }
@@ -468,32 +487,37 @@ export component SidebarTooltip inherits Rectangle {
 
 export component WindowControls inherits Rectangle {
     in property <bool> fullscreen: false;
-    width: fullscreen ? 90px : 86px;
+    in property <bool> over-artwork;
+    private property <color> icon-color: over-artwork ? #fff : Theme.foreground;
+    private property <color> button-hover: over-artwork ? #ffffff24 : Theme.hover;
+    width: fullscreen ? 90px : 102px;
     height: fullscreen ? 32px : 30px;
     border-radius: 8px;
-    background: fullscreen ? transparent : Theme.light ? Theme.panel.transparentize(0.1) : #0008;
-    backdrop-blur: fullscreen ? 0px : 16px;
+    background: transparent;
     HorizontalLayout {
         padding: 2px;
         padding-left: root.fullscreen ? 6px : 2px;
         padding-top: root.fullscreen ? 6px : 2px;
         padding-bottom: root.fullscreen ? 0px : 2px;
-        spacing: 2px;
+        spacing: root.fullscreen ? 2px : 10px;
         ChromeButton {
             label: "Minimize"; width: 26px; height: 26px; radius: 6px; icon-size: 14px;
-            icon: @image-url("icons/minimize.svg"); selected: !root.fullscreen; nav: !root.fullscreen;
+            icon: @image-url("icons/minimize.svg"); selected: true; nav: true;
+            tint: root.icon-color; hover-background: root.button-hover;
             clicked => { Shell.window-action(0); }
         }
         ChromeButton {
             label: Shell.maximized ? "Restore" : "Maximize";
             width: 26px; height: 26px; radius: 6px; icon-size: 14px;
             icon: Shell.maximized ? @image-url("icons/restore.svg") : @image-url("icons/maximize.svg");
-            selected: !root.fullscreen; nav: !root.fullscreen;
+            selected: true; nav: true;
+            tint: root.icon-color; hover-background: root.button-hover;
             clicked => { Shell.window-action(1); }
         }
         ChromeButton {
             label: "Close"; width: 26px; height: 26px; radius: 6px; icon-size: 14px;
-            icon: @image-url("icons/close.svg"); selected: !root.fullscreen; nav: !root.fullscreen;
+            icon: @image-url("icons/close.svg"); selected: true; nav: true;
+            tint: self.hovered ? #fff : root.icon-color;
             hover-background: #e81123;
             clicked => { Shell.window-action(2); }
         }

@@ -3,6 +3,8 @@ export global Language {
     in property <int> selected;
     callback select(int);
     pure callback translate(int, string, string) -> string;
+    pure callback history-count(int, int) -> string;
+    pure callback history-duration(int, int) -> string;
     pure callback song-count(int, int) -> string;
     pure callback profile-stat(int, string, bool) -> string;
     pure callback play-count(int, string) -> string;

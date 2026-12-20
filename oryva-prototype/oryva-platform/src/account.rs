@@ -173,6 +173,7 @@ pub enum Error {
         retry_after: Option<Duration>,
     },
     HumanCheck,
+    LegacyHumanCheck,
     Proof,
     Expired,
     Vault,
@@ -215,6 +216,7 @@ impl Error {
             Self::HumanCheck => {
                 "This server requires a browser verification. Use the legacy desktop client to sign in."
             }
+            Self::LegacyHumanCheck => "Check your email and password. Older accounts need browser verification in the classic app.",
             Self::Proof => "The sign-in check could not be completed. Try again.",
             Self::Expired => "Your session has expired. Sign in again.",
             Self::Vault => "The system credential store is unavailable. Unlock it and try again.",
@@ -356,7 +358,10 @@ impl AccountClient {
                 },
             ) => (
                 Backend::Liner,
-                self.login_at(Backend::Liner, email, password)?,
+                self.login_at(Backend::Liner, email, password).map_err(|error| match error {
+                    Error::HumanCheck => Error::LegacyHumanCheck,
+                    other => other,
+                })?,
             ),
             Err(error) => return Err(error),
         };
@@ -949,6 +954,34 @@ impl AccountClient {
         }
     }
 
+    pub(crate) fn youtube_session<T: DeserializeOwned>(
+        &mut self, known: u64, update: Option<Value>,
+    ) -> Result<T, Error> {
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let mut url = endpoint(LEGACY_API, &["v1", "me", "integration-sessions", backend, "youtube"]);
+        if update.is_some() {
+            return self.request(Method::PUT, url, update);
+        }
+        if known > 0 {
+            url.query_pairs_mut().append_pair("revision", &known.to_string());
+        }
+        self.get(url)
+    }
+
+    pub(crate) fn youtube_legacy_revision(&mut self, disconnect: bool) -> Result<Option<u64>, Error> {
+        if !matches!(self.session.as_ref().map(|s| s.backend), Some(Backend::Liner)) {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        struct Revision { revision: u64 }
+        let reply: Revision = if disconnect {
+            self.request(Method::POST, self.api_url(&["v1", "me", "youtube-auth", "sign-out"])?, None)?
+        } else {
+            self.get(self.api_url(&["v1", "me", "youtube-auth-state"])?)?
+        };
+        Ok(Some(reply.revision))
+    }
+
     pub fn update_playlist(&mut self, id: &str, patch: Value) -> Result<UserPlaylist, Error> {
         let url = self.api_url(&["v1", "me", "playlists", id])?;
         self.request(Method::PATCH, url, Some(patch))
@@ -1123,10 +1156,29 @@ impl AccountClient {
     }
 
     pub fn history_page(&mut self, cursor: Option<&str>, limit: usize) -> Result<Page<HistoryItem>, Error> {
+        self.history_page_with_cache(cursor, limit, None)
+    }
+
+    pub fn cached_history(&self, cache: &crate::artwork_cache::ArtworkCache) -> Option<Page<HistoryItem>> {
+        let url = self.api_url(&["v1", "me", "history"]).ok()?;
+        let bytes = cache.read("history:recent", Duration::from_secs(7 * 86400))?;
+        let mut page: Page<HistoryItem> = serde_json::from_slice(&bytes).ok()?;
+        for item in &mut page.items { resolve_cover(&url, &mut item.track); }
+        Some(page)
+    }
+
+    pub fn history_page_with_cache(&mut self, cursor: Option<&str>, limit: usize,
+        cache: Option<&crate::artwork_cache::ArtworkCache>) -> Result<Page<HistoryItem>, Error> {
         let mut url = self.api_url(&["v1", "me", "history"])?;
         url.query_pairs_mut().append_pair("limit", &limit.clamp(1, 100).to_string());
         if let Some(cursor) = cursor { url.query_pairs_mut().append_pair("cursor", cursor); }
-        let mut page: Page<HistoryItem> = self.get(url.clone())?;
+        let mut page: Page<HistoryItem> = if let Some(cache) = cache.filter(|_| cursor.is_none()) {
+            let raw: Value = self.get(url.clone())?;
+            let bytes = serde_json::to_vec(&raw).map_err(|_| Error::InvalidResponse)?;
+            let page = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+            let _ = cache.store("history:recent", &bytes);
+            page
+        } else { self.get(url.clone())? };
         for item in &mut page.items { resolve_cover(&url, &mut item.track); }
         Ok(page)
     }
@@ -1538,6 +1590,12 @@ fn send_status<T: DeserializeOwned>(
     })?;
     let status = response.status();
     if !status.is_success() {
+        if status.as_u16() == 403
+            && matches!(response.url().path(), "/v1/auth/login" | "/v1/auth/challenge")
+            && response.headers().get("cf-mitigated").is_some_and(|v| v == "challenge")
+        {
+            return Err(Error::HumanCheck);
+        }
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -1787,6 +1845,27 @@ mod tests {
             code: Some(code),
             retry_after: Some(Duration::from_secs(41)),
         })
+    }
+
+    #[test]
+    fn login_distinguishes_browser_challenge_from_api_denial() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/v1/auth/login", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            for header in ["cf-mitigated: challenge\r\n", ""] {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                write!(socket, "HTTP/1.1 403 Forbidden\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let http = Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let login = || send::<Value>(&http, Method::POST, url.clone(), None, None);
+        assert!(matches!(login(), Err(Error::HumanCheck)));
+        assert!(matches!(login(), Err(Error::Http { status: 403, .. })));
+        server.join().unwrap();
     }
 
     #[test]

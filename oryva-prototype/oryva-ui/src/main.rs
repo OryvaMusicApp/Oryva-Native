@@ -39,6 +39,7 @@ mod trends;
 mod track_search;
 mod local_media;
 mod new_releases;
+mod navigation;
 mod library;
 mod playback_history;
 mod profile;
@@ -52,7 +53,7 @@ mod vibe_blur;
 mod visible_smoke;
 mod settings;
 mod startup;
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 mod provider_accounts;
 mod locale;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -268,6 +269,7 @@ struct State {
     pins: Vec<oryva_core::account::Pin>,
     account_commands: Option<std::sync::mpsc::Sender<account::Command>>,
     playlist_items: Vec<account::OwnedPlaylistItem>,
+    recent_playlists: std::collections::VecDeque<account::RecentPlaylist>,
     playlist_previews: HashMap<String, account::PlaylistPreview>,
     electron_art: HashMap<String, account::LocalArtwork>,
     preview_pending: Option<String>,
@@ -349,6 +351,7 @@ impl State {
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        ui.global::<App>().invoke_clear_navigation();
         #[cfg(target_os = "android")]
         {
             self.tags = Default::default();
@@ -358,10 +361,16 @@ impl State {
         self.mirror = None;
         self.remote_notice_until = None;
         connect::clear(&ui.global::<Settings>());
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        self.desktop.providers.set_owner(ui, None);
+        let settings = ui.global::<Settings>();
+        settings.set_hidden_artists(ModelRc::default());
+        settings.set_hidden_tracks(ModelRc::default());
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+        self.desktop.providers.set_owner(ui, None, None);
         self.session_restore_error = false;
         ui.global::<App>().set_home_share_open(false);
+        ui.global::<App>().set_home_download_open(false);
+        ui.global::<App>().set_download_title("".into());
+        ui.global::<App>().set_download_artist("".into());
         ui.global::<App>().set_home_share_link("".into());
         self.lyrics_view.reset(ui);
         self.update_backdrop(ui, false);
@@ -421,6 +430,7 @@ impl State {
         self.pins.clear();
         self.playlist_items.clear();
         self.playlist_previews.clear();
+        self.recent_playlists.clear();
         self.electron_art.clear();
         self.preview_pending = None;
         self.playlist_id.clear();
@@ -451,6 +461,7 @@ impl State {
         self.list_model.set_vec(Vec::new());
         self.grid_model.set_vec(Vec::new());
         self.track_cover_slots.set_vec(Vec::new());
+        ui.global::<App>().set_track_cached(Default::default());
         self.cover_epochs.set_vec(vec![0]);
         let weak = ui.as_weak();
         self.covers = CoverCache::new(cover_budget(), false, self.catalog.clone(), move || {
@@ -512,7 +523,7 @@ impl State {
         app.set_now_credits(Default::default());
         app.set_library_offset(0.0);
         app.set_now_liked(false);
-        app.set_now_local(false);
+        app.set_now_origin(TrackOrigin::Unmarked);
         app.set_likes_ready(false);
         app.set_likes_error("".into());
         app.set_playlist_picker_track(-1);
@@ -523,6 +534,8 @@ impl State {
         app.set_detail_pinned(false);
         app.set_detail(CollectionRow::default());
         app.set_detail_tracks(ModelRc::default());
+        app.set_artist_saved(ModelRc::default());
+        app.set_artist_downloaded(ModelRc::default());
         app.set_detail_related(ModelRc::default());
         app.set_detail_status("".into());
         app.set_detail_description("".into());
@@ -567,6 +580,7 @@ impl State {
         let liked = self.track(index).is_some_and(|track| self.liked_ids.contains(&track.id));
         match self.library.tracks.get(index) {
             Some(track) => TrackRow {
+                origin: track_origin(&track.id),
                 liked,
                 explicit: self.track(index).is_some_and(|t| t.explicit == Some(true)),
                 index: index as i32,
@@ -579,6 +593,7 @@ impl State {
             None if self.remote_tracks.contains_key(&index) => {
                 let track = &self.remote_tracks[&index];
                 TrackRow {
+                    origin: track_origin(&track.id),
                     liked,
                     explicit: track.explicit.unwrap_or(false),
                     index: index as i32,
@@ -590,6 +605,7 @@ impl State {
                 }
             }
             None => TrackRow {
+                origin: TrackOrigin::Unmarked,
                 liked: false,
                 explicit: false,
                 index: -1,
@@ -916,6 +932,32 @@ fn reclaim_orphan_tracks(
     released
 }
 
+fn track_origin(id: &str) -> TrackOrigin {
+    let id = id.trim();
+    if id.starts_with("local:") {
+        TrackOrigin::Local
+    } else if id.starts_with("au:") {
+        TrackOrigin::Audius
+    } else if id.starts_with("sc:") || id.starts_with("sc_") || id.starts_with("soundcloud:")
+        || (!id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())) {
+        TrackOrigin::SoundCloud
+    } else {
+        TrackOrigin::Unmarked
+    }
+}
+
+#[test]
+fn track_origins_leave_youtube_and_unknown_sources_unmarked() {
+    for id in ["", "yt:abcdefghijk", "youtube:abcdefghijk", "abcdefghijk", "unknown:1"] {
+        assert_eq!(track_origin(id), TrackOrigin::Unmarked);
+    }
+    for id in ["sc:12", "soundcloud:tracks:12", "1234", "sc_12"] {
+        assert_eq!(track_origin(id), TrackOrigin::SoundCloud);
+    }
+    assert_eq!(track_origin("local:abc"), TrackOrigin::Local);
+    assert_eq!(track_origin("au:abc"), TrackOrigin::Audius);
+}
+
 /// A transport cursor change should not reset a large virtualized queue.
 fn publish_queue_rows(model: &VecModel<QueueRow>, rows: Vec<QueueRow>) {
     if model.row_count() == rows.len() {
@@ -953,6 +995,7 @@ mod catalog_reclaim_tests {
     #[test]
     fn queue_cursor_update_preserves_row_order_and_content() {
         let rows = (0..1850).map(|index| QueueRow {
+            origin: TrackOrigin::Unmarked,
             index, title: format!("track-{index}").into(),
             artists: "artist".into(), current: index == 0,
         }).collect::<Vec<_>>();
@@ -1030,6 +1073,7 @@ mod liked_projection_tests {
 }
 
 fn refresh_likes(ui: &MainWindow, state: &mut State) {
+    collections::refresh_artist_saved(ui, state);
     let app = ui.global::<App>();
     let query = track_search::Query::new(&app.get_liked_query());
     // Desktop search projects the sorted list without filtering playback.
@@ -1476,7 +1520,7 @@ fn run_ui(
         desktop,
         library,
         covers,
-        vibe: vibe::VibeView::new(),
+        vibe: vibe::VibeView::new(ui.as_weak()),
         vibe_launch: None,
         charts: trends::Controller::default(),
         releases: new_releases::Controller::default(),
@@ -1531,6 +1575,7 @@ fn run_ui(
         pins: Vec::new(),
         account_commands: None,
         playlist_items: Vec::new(),
+        recent_playlists: Default::default(),
         playlist_previews: HashMap::new(),
         electron_art: HashMap::new(),
         preview_pending: None,
@@ -1682,8 +1727,22 @@ fn run_ui(
     if options.scenario == "history-screenshot" && seed_fixture_history {
         ui.global::<App>().invoke_nav(5);
     }
-    if matches!(options.scenario.as_str(), "profile-screenshot" | "public-profile-screenshot") {
-        visible_smoke::seed_profile(&ui, &state.borrow(), options.scenario == "profile-screenshot");
+    if matches!(options.scenario.as_str(), "profile-screenshot" | "public-profile-screenshot" | "followers-screenshot") {
+        visible_smoke::seed_profile(&ui, &state.borrow(), options.scenario != "public-profile-screenshot");
+        if options.scenario == "followers-screenshot" {
+            visible_smoke::seed_followers(&ui, &state.borrow());
+        }
+    }
+    if !account_enabled && matches!(options.scenario.as_str(),
+        "crop-avatar-screenshot" | "crop-banner-screenshot" | "crop-cover-screenshot") {
+        let auth = ui.global::<Auth>();
+        auth.set_locked(false);
+        auth.set_crop_banner(options.scenario == "crop-banner-screenshot");
+        auth.set_crop_cover(options.scenario == "crop-cover-screenshot");
+        let gradient = image::RgbImage::from_fn(900, 600, |x, y| {
+            image::Rgb([(x * 255 / 900) as u8, (y * 255 / 600) as u8, 145])
+        });
+        auth.set_crop(profile_media::display(&image::DynamicImage::ImageRgb8(gradient)));
     }
     if let Some(page) = match options.scenario.as_str() {
         "settings-screenshot" => Some(SettingsPage::Playback),
@@ -1696,7 +1755,8 @@ fn run_ui(
         "settings-yandex-screenshot" => Some(SettingsPage::Yandex),
         "settings-connect-screenshot" | "settings-peers-screenshot" => Some(SettingsPage::Connect),
         "settings-discord-screenshot" => Some(SettingsPage::Discord),
-        "settings-account-screenshot" | "settings-password-screenshot" if !account_enabled => {
+        "settings-account-screenshot" | "settings-password-screenshot" | "settings-email-screenshot"
+        | "settings-email-light-screenshot" if !account_enabled => {
             let auth = ui.global::<Auth>();
             auth.set_enabled(true);
             auth.set_name("Listener".into());
@@ -1706,19 +1766,30 @@ fn run_ui(
             auth.set_can_reset(true);
             auth.set_sessions(slint::ModelRc::new(slint::VecModel::from(vec![SessionRow {
                 id: "fixture".into(),
-                title: concat!("Linux · Oryva ", env!("CARGO_PKG_VERSION")).into(),
+                title: "Linux · Oryva Native".into(),
                 platform: "Linux".into(),
                 current: true,
                 online: true,
                 time: "2026-11-24".into(),
                 ..Default::default()
             }])));
-            if options.scenario == "settings-password-screenshot" {
-                auth.set_password_challenge("fixture".into());
+            if options.scenario != "settings-account-screenshot" {
+                let email = options.scenario.starts_with("settings-email");
+                let light = options.scenario == "settings-email-light-screenshot";
+                if email {
+                    auth.set_can_change_email(true);
+                } else {
+                    auth.set_password_challenge("fixture".into());
+                }
                 let weak = ui.as_weak();
                 Timer::single_shot(Duration::from_millis(1000), move || {
                     if let Some(ui) = weak.upgrade() {
-                        ui.global::<Settings>().set_account_dialog(AccountDialog::Password);
+                        if email {
+                            ui.global::<Theme>().set_preset(if light { 8 } else { 4 });
+                            ui.global::<Settings>().set_account_dialog(AccountDialog::Email);
+                        } else {
+                            ui.global::<Settings>().set_account_dialog(AccountDialog::Password);
+                        }
                     }
                 });
             }
@@ -1892,9 +1963,11 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
                 credit.cover_slot = artist.cover_slot;
             }
         }
+        let catalog = state.catalog.clone().filter(|_| current.is_some_and(|t| !t.id.starts_with("local:")));
+        state.collections.load_portraits(catalog, &mut credits);
         app.set_now_credits(ModelRc::new(VecModel::from(credits)));
         app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
-        app.set_now_local(current.is_some_and(|track| track.id.starts_with("local:")));
+        app.set_now_origin(current.map_or(TrackOrigin::Unmarked, |track| track_origin(&track.id)));
         app.set_now_liked(current.is_some_and(|track| if state.liked_indices.is_some() {
             state.liked_ids.contains(&track.id)
         } else {
@@ -1926,6 +1999,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         if state.shown_queue_session.take().is_some() || remote.dirty.replace(false) {
             app.set_queue_context_position(-1);
             publish_queue_rows(&state.queue_model, remote.queue.iter().enumerate().map(|(i, track)| QueueRow {
+                origin: track_origin(&track.id),
                 index: state.index_of(&track.id).map_or(-1, |index| index as i32),
                 title: track.title.as_str().into(), artists: track.artists.as_str().into(), current: i == 0,
             }).collect());
@@ -1937,6 +2011,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_player_error(if state.remote_notice_until.is_some_and(|until| until > Instant::now()) {
             "Unavailable on remote devices"
         } else { "" }.into());
+        app.set_player_loading_audio(false);
+        app.set_player_load_progress(0);
         app.set_youtube_retry_session("".into());
         remote.publish(&app);
         if artwork_changed { update_player_colors(ui, state, None); }
@@ -1948,6 +2024,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         state.shown_queue_session = Some(queue.session());
         app.set_queue_context_position(-1);
         let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
+            origin: track_origin(&track.id),
             index: state.index_of(&track.id).map_or(-1, |index| index as i32),
             title: track.title.as_str().into(),
             artists: track.artists.as_str().into(),
@@ -1988,6 +2065,10 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_shuffle(queue.is_shuffled());
     app.set_repeat(state.desktop.repeat_index());
     app.set_player_loading(player.status == Status::Loading || seeking);
+    app.set_player_loading_audio(player.status == Status::Loading);
+    app.set_player_load_progress(if player.status == Status::Loading {
+        i32::from(state.desktop.audio_loading_percent())
+    } else { 0 });
     app.set_youtube_retry_session(if player.status == Status::Error
         && player.preferences.youtube_prompt
         && state.desktop.account_owner().is_some()
@@ -1998,7 +2079,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_player_error(if seeking {
         "Seeking audio…"
     } else if player.status == Status::Loading {
-        "Loading audio…"
+        ""
     } else {
         player.error.as_deref().filter(|s| !s.is_empty()).map(playback_message).unwrap_or("")
     }.into());
@@ -2365,8 +2446,38 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
         {
             let weak = ui.as_weak();
             let state = _state.clone();
+            let paste_modifier = std::cell::Cell::new(false);
             ui.window().on_winit_window_event(move |_window, event| {
+                use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+                match event {
+                    WindowEvent::ModifiersChanged(mods) => {
+                        let m = mods.state();
+                        let primary = if cfg!(target_os = "macos") { m.super_key() } else { m.control_key() };
+                        paste_modifier.set(primary && !m.alt_key() && !m.shift_key());
+                    }
+                    WindowEvent::Focused(false) => paste_modifier.set(false),
+                    // Slint's built-in paste shortcut matches the Latin letter.
+                    // Forward the equivalent key, leaving selection, limits and
+                    // read-only handling to the currently focused text editor.
+                    WindowEvent::KeyboardInput { event: key, .. }
+                        if paste_modifier.get() && key.physical_key == PhysicalKey::Code(KeyCode::KeyV)
+                            && !key.logical_key.to_text().is_some_and(|s| s.eq_ignore_ascii_case("v")) =>
+                    {
+                        use slint::platform::WindowEvent as Input;
+                        let text = "v".into();
+                        _window.dispatch_event(if key.state.is_pressed() {
+                            Input::KeyPressed { text }
+                        } else {
+                            Input::KeyReleased { text }
+                        });
+                        return EventResult::PreventDefault;
+                    }
+                    _ => {}
+                }
                 if let Some(ui) = weak.upgrade() {
+                    if matches!(event, WindowEvent::Focused(true)) && ui.window().is_visible() {
+                        overlay::restore(&ui);
+                    }
                     if matches!(event, WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. }) {
                         ui.global::<App>().set_volume_open(false);
                     }
@@ -2697,6 +2808,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     {
         let weak = weak.clone();
         let state = state.clone();
+        let navigation = navigation::install(ui, state.clone());
         ui.global::<App>().on_nav(move |page| {
             if let Some(ui) = weak.upgrade() {
                 let app = ui.global::<App>();
@@ -2731,6 +2843,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         shell.set_settings_open(!shell.get_settings_open());
                     }
                     _ => {
+                        if !shell.get_mobile() && !ui.global::<Auth>().get_locked() {
+                            navigation.borrow_mut().visit(&ui, page);
+                        }
                         shell.set_search_open(false);
                         shell.set_settings_open(false);
                         if let Ok(mut state) = state.try_borrow_mut() {
@@ -2816,7 +2931,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     {
         let weak = weak.clone();
         let state = state.clone();
-        ui.global::<App>().on_download_chart_track(move |index| {
+        ui.global::<App>().on_download_chart_track(move |index, action| {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
             if app.get_home_download_busy() { return; }
@@ -2824,26 +2939,63 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)).cloned() else { return };
             let Some(catalog) = state.catalog.clone() else { return };
             if track.catalog_unavailable == Some(true) || track.id.starts_with("local:") { return; }
+            if action == 0 {
+                app.set_download_index(index);
+                app.set_download_title(track.title.into());
+                app.set_download_artist(track.artists.into());
+                app.set_home_download_status("".into());
+                app.set_home_download_open(true);
+                return;
+            }
+            let cache = state.desktop.audio_cache.clone().filter(|_| state.desktop.player.preferences.audio_cache_limit_gb > 0);
+            let quality = state.desktop.player.preferences.audio_quality;
+            let generation = cache.as_ref().map(|c| c.generation());
             drop(state);
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             {
                 app.set_home_download_open(true);
                 app.set_home_download_busy(true);
-                app.set_home_download_status("Downloading audio in its original format…".into());
+                app.set_home_download_status("Loading…".into());
                 let weak = ui.as_weak();
                 let result = std::thread::Builder::new().name("oryva-user-download".into()).spawn(move || {
-                    let result = catalog.download_audio(&track.id, &std::sync::atomic::AtomicBool::new(false));
+                    let flag = std::sync::atomic::AtomicBool::new(false);
+                    if action == 1 {
+                        let saved = cache.zip(generation).is_some_and(|(cache, generation)| {
+                            cache.contains(&track.id, quality) ||
+                                catalog.download_track_audio_with_quality(&track, quality, &flag).is_ok_and(|(audio, actual)| {
+                                    cache.for_track(&track).put(&track.id, actual, &audio, generation).is_ok()
+                                        && cache.contains(&track.id, actual)
+                                })
+                        });
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                let app = ui.global::<App>();
+                                app.set_home_download_busy(false);
+                                if saved { app.set_home_download_open(false); }
+                                else { app.set_home_download_status("Unable to cache track".into()); }
+                            }
+                        });
+                        return;
+                    }
+                    let result = catalog.download_audio(&track.id, &flag).and_then(|file| {
+                        if action != 2 || file.path().extension().is_some_and(|ext| ext == "mp3") {
+                            return Ok((file, None));
+                        }
+                        downloads::encode_mp3(file.path()).map(|mp3| (file, Some(mp3)))
+                    });
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(ui) = weak.upgrade() else { return };
                         let app = ui.global::<App>();
+                        if !app.get_home_download_open() { app.set_home_download_busy(false); return; }
                         let status = match result {
-                            Ok(file) => {
-                                let extension = file.path().extension().and_then(|value| value.to_str()).unwrap_or("audio");
+                            Ok((file, mp3)) => {
+                                let source_path = mp3.as_ref().map_or(file.path(), |f| f.path());
+                                let extension = source_path.extension().and_then(|value| value.to_str()).unwrap_or("audio");
                                 let stem: String = format!("{} - {}", track.artists, track.title).chars()
                                     .map(|c| if c.is_control() || "<>:\\\"/|?*".contains(c) { '_' } else { c })
                                     .take(100).collect();
                                 let path = rfd::FileDialog::new()
-                                    .add_filter("Original audio", &[extension])
+                                    .add_filter(extension, &[extension])
                                     .set_file_name(format!("{stem}.{extension}")).save_file();
                                 if let Some(path) = path {
                                     let path = if path.extension().is_none() { path.with_extension(extension) } else { path };
@@ -2852,7 +3004,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                                     } else {
                                         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                                             Ok(mut output) => {
-                                                let copied = std::fs::File::open(file.path()).and_then(|mut source| std::io::copy(&mut source, &mut output));
+                                                let copied = std::fs::File::open(source_path).and_then(|mut source| std::io::copy(&mut source, &mut output));
                                                 drop(output);
                                                 match copied {
                                                     Ok(_) => "Download saved.".into(),
@@ -3020,7 +3172,14 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 publish_player(&ui, &mut state);
                 return;
             }
-            if ui.global::<App>().get_page() == 1 && !shell.get_search_open()
+            let app = ui.global::<App>();
+            if app.get_page() == 9 && app.get_detail().kind == collections::ARTIST && app.get_artist_saved().iter().any(|r| r.index == index as i32) {
+                let indices: Vec<_> = app.get_artist_saved().iter().filter(|r| r.only_on_device.is_empty())
+                    .map(|r| r.index as usize).collect();
+                if let Some(start) = indices.iter().position(|&i| i == index) {
+                    state.play_catalog(&indices, start, &format!("artist:{}", app.get_detail().id));
+                }
+            } else if ui.global::<App>().get_page() == 1 && !shell.get_search_open()
                 && let Some(start) = state.playable_likes.iter().position(|row| *row == index)
             {
                 let indices = state.playable_likes.clone();
@@ -3385,6 +3544,7 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
                 let mut shelf = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let row = ShelfRow {
+                        origin: track_origin(&entry.track.id),
                         title: entry.track.title.as_str().into(),
                         subtitle: entry.track.artists.as_str().into(),
                         play_count: (entry.track.play_count as u64).to_string().into(),
@@ -3530,6 +3690,10 @@ fn install_timers(
             // A cancelled load can still be releasing the network worker.
             if state.desktop.needs_tick() {
                 state.desktop.tick(advance);
+                let local = state.mirror.is_none();
+                if state.desktop.handle_failed_load(advance && local) && local {
+                    ui.invoke_track_not_loaded();
+                }
                 publish_player(&ui, &mut state);
             }
             if state.remote_notice_until.is_some_and(|until| until <= Instant::now()) {
@@ -3598,7 +3762,7 @@ fn install_timers(
                                 let app = ui.global::<App>();
                                 let shell = ui.global::<Shell>();
                                 let scale = ui.window().scale_factor();
-                                let inset = if shell.get_edge_to_edge() { 0.0 } else { 6.0 };
+                                let inset = ui.get_inset();
                                 let sidebar = ui.get_sidebar_width();
                                 let width = buffer.width() as f32 / scale;
                                 let height = buffer.height() as f32 / scale;
@@ -3609,9 +3773,9 @@ fn install_timers(
                                 println!("GEOMETRY {}", serde_json::json!({
                                     "viewport": [width, height], "scale": scale,
                                     "sidebar": [inset, inset, sidebar, height - 2.0 * inset],
-                                    "main": [inset + sidebar + 6.0, inset, ui.get_content_width(), ui.get_content_height()],
+                                    "main": [ui.get_content_left(), ui.get_content_top(), ui.get_content_width(), ui.get_content_height()],
                                      "windowControls": ui.get_window_controls_bounds().iter().collect::<Vec<_>>(),
-                                    "player": (app.get_now_index() >= 0).then(|| [inset + sidebar + 6.0, ui.get_player_top(), ui.get_content_width(), 64.0]),
+                                    "player": (app.get_now_index() >= 0).then(|| [ui.get_content_left(), ui.get_player_top(), ui.get_content_width(), 64.0]),
                                     "trackCount": app.get_track_count(),
                                     "mixCount": app.get_mix_model().row_count(),
                                     "homeScroll": (app.get_page() == 0).then(|| -app.get_scroll_offset()),

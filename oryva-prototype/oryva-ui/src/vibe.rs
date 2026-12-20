@@ -357,11 +357,12 @@ impl VibeRenderer {
         self.logical_height = logical_height;
         self.quality = quality;
         // Keep the 1.4px cores sharp on expanded desktop stages as well.
-        // Bound both dimensions before applying adaptive frame quality.
-        let scale = (1920.0 / logical_width).min(1200.0 / logical_height).min(1.0) * quality;
+        // Keep thin strokes on the same pixel grid at every load tier.
+        // Only the blurred glow and bloom can tolerate adaptive downsampling.
+        let scale = (1920.0 / logical_width).min(1200.0 / logical_height).min(1.0);
         self.width = (self.logical_width * scale).round().max(1.0) as u32;
         self.height = (self.logical_height * scale).round().max(1.0) as u32;
-        let soft_scale = (0.6_f32 * quality).min(scale);
+        let soft_scale = 0.6_f32.min(scale) * quality;
         let soft_width = (self.logical_width * soft_scale).round().max(1.0) as u32;
         let soft_height = (self.logical_height * soft_scale).round().max(1.0) as u32;
         self.pixmap = Pixmap::new(self.width, self.height).unwrap();
@@ -1030,7 +1031,7 @@ struct FrameResult {
     image: Option<(FramePixels, f32)>,
 }
 impl VibeView {
-    pub fn new() -> Self {
+    pub fn new(_window: slint::Weak<crate::MainWindow>) -> Self {
         use std::{sync::mpsc, time::Instant};
         let (request, work) = mpsc::sync_channel::<FrameRequest>(1);
         let (out, frames) = mpsc::sync_channel(1);
@@ -1042,6 +1043,10 @@ impl VibeView {
                 .output().is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"false")
             {
                 renderer.motion = 0.3;
+                let _ = _window.upgrade_in_event_loop(|ui| {
+                    use slint::ComponentHandle;
+                    ui.global::<crate::App>().set_reduced_motion(true);
+                });
             }
             let mut quality = FrameQuality::default();
             let mut last: Option<(u64, Instant)> = None;
@@ -1305,6 +1310,21 @@ mod tests {
         assert!(matches!(layered.render_live(false).soft, SoftUpdate::Replace(_)));
         layered.set_mode(VibeRenderMode::Retimed);
         assert!(matches!(layered.render_live(true).soft, SoftUpdate::Clear));
+    }
+
+    #[test]
+    fn adaptive_quality_preserves_wave_strokes() {
+        let mut renderer = VibeRenderer::new();
+        renderer.set_mode(VibeRenderMode::Layered);
+        renderer.resize_stage(627.0, 470.0, 1.0, 64.0);
+        let full = renderer.render_live(true);
+        let glow_width = renderer.glow.width();
+        renderer.resize_stage(627.0, 470.0, 0.62, 64.0);
+        let reduced = renderer.render_live(false);
+        assert!(renderer.glow.width() < glow_width);
+        assert_eq!((renderer.width, renderer.height), (627, 470));
+        assert_eq!(full.bounds, reduced.bounds);
+        assert!(full.silk.as_bytes() == reduced.silk.as_bytes());
     }
 
     #[test]

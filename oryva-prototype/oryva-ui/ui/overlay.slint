@@ -1,18 +1,20 @@
 import { ChromeButton } from "chrome.slint";
 import { Language } from "language.slint";
+import { TrackOrigin, SourceLine } from "source-badge.slint";
 import { Settings, ShortcutAction, ShortcutScope } from "settings.slint";
 
 export component OverlayWindow inherits Window {
     title: "Oryva Overlay";
     icon: @image-url("icons/oryva.png");
-    width: 320px;
-    height: 56px;
+    width: 380px;
+    height: 64px;
     no-frame: true;
     background: transparent;
     always-on-top: root.topmost;
     in property <bool> topmost;
     in property <string> track-title;
     in property <string> artist;
+    in property <TrackOrigin> track-origin;
     in property <image> artwork;
     in property <bool> playing;
     in property <bool> liked;
@@ -56,57 +58,67 @@ export component OverlayWindow inherits Window {
             return reject;
         }
         Rectangle {
-            x: 4px; y: 4px; width: parent.width - 8px; height: 48px;
-            border-radius: 10px; clip: true;
-            background: #0d0d10;
+            x: 4px; y: 4px; width: parent.width - 8px; height: 56px;
+            border-radius: 14px; clip: true;
+            background: #1c1c1e;
+            border-width: 1px; border-color: #ffffff19;
             Rectangle {
                 x: 0px; width: clamp(root.progress, 0, 1) * parent.width;
-                background: #ffffff14;
+                y: parent.height - 3px; height: 3px; background: #ffffff80;
                 animate width { duration: 200ms; easing: ease-out; }
-            }
-            TouchArea {
-                pointer-event(event) => {
-                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                        keys.focus();
-                        root.drag-overlay();
-                    }
-                }
             }
             HorizontalLayout {
                 x: 10px; y: 0px; width: parent.width - 20px; height: parent.height;
                 spacing: 2px; cross-axis-alignment: center;
                 Rectangle {
-                    width: 32px; height: 32px; border-radius: 6px;
+                    width: 36px; height: 36px; border-radius: 7px;
                     background: #16161a; clip: true;
                     if root.artwork.width > 0: Image { source: root.artwork; image-fit: cover; }
                     if root.artwork.width == 0: Image {
                         width: 14px; height: 14px; source: @image-url("icons/music.svg"); colorize: #ffffff60;
                     }
-                    // Keep the Native window controls accessible without widening the pill.
-                    Rectangle {
-                        opacity: restore.hovered || close.hovered || restore.focused || close.focused ? 1 : 0;
-                        background: #101013ee;
-                        animate opacity { duration: 120ms; }
-                        restore := ChromeButton {
-                            x: 0px; y: 0px; width: 32px; height: 16px; icon-size: 11px;
-                            icon: @image-url("icons/maximize.svg"); tint: white;
-                            label: Language.t("Switch to main window"); clicked => { root.restore-main(); }
-                        }
-                        close := ChromeButton {
-                            x: 0px; y: 16px; width: 32px; height: 16px; icon-size: 11px;
-                            icon: @image-url("icons/close.svg"); tint: white;
-                            label: Language.t("Close"); clicked => { root.close-overlay(); }
+                    restore-hit := TouchArea {
+                        mouse-cursor: pointer; clicked => { root.restore-main(); }
+                        accessible-role: button; accessible-label: Language.t("Switch to main window");
+                        accessible-action-default => { root.restore-main(); }
+                        if restore-hit.has-hover: Rectangle {
+                            background: #00000088;
+                            Image { width: 16px; height: 16px; source: @image-url("icons/maximize.svg"); colorize: white; }
                         }
                     }
                 }
-                VerticalLayout {
-                    horizontal-stretch: 1;
+                Rectangle {
+                    min-width: 0px; horizontal-stretch: 1;
+                    VerticalLayout {
                     padding-left: 6px; padding-right: 10px; alignment: center; spacing: 1px;
                     Text {
                         text: root.track-title == "" ? Language.t("Nothing playing") : root.track-title;
-                        color: white; font-size: 13px; font-weight: 400; overflow: elide;
+                        color: white; font-size: 13px; font-weight: 600; overflow: elide;
                     }
-                    if root.artist != "": Text { text: root.artist; color: #ffffff80; font-size: 11px; overflow: elide; }
+                    if root.artist != "": SourceLine {
+                        origin: root.track-origin;
+                        Text { text: root.artist; color: #ffffffaa; font-size: 12px; overflow: elide; }
+                    }
+                    }
+                    title-hit := TouchArea {
+                        property <bool> dragging;
+                        mouse-cursor: pointer;
+                        accessible-role: button; accessible-label: Language.t("Switch to main window");
+                        accessible-action-default => { root.restore-main(); }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                self.dragging = false;
+                                keys.focus();
+                            }
+                        }
+                        moved => {
+                            if self.pressed && !self.dragging && (abs(self.mouse-x - self.pressed-x) > 5px || abs(self.mouse-y - self.pressed-y) > 5px) {
+                                self.dragging = true;
+                                root.drag-overlay();
+                            }
+                        }
+                        clicked => { if !self.dragging { root.restore-main(); } }
+                    }
                 }
                 ChromeButton {
                     width: 26px; height: 26px; icon-size: 15px;
@@ -129,6 +141,11 @@ export component OverlayWindow inherits Window {
                     width: 26px; height: 26px; icon-size: 15px; icon: @image-url("icons/next.svg");
                     tint: self.hovered ? white : #ffffff99;
                     label: Language.t("Next track"); enabled: root.track-title != ""; clicked => { root.next(); }
+                }
+                ChromeButton {
+                    width: 26px; height: 26px; icon-size: 14px; icon: @image-url("icons/close.svg");
+                    label: Language.t("Close"); tint: self.hovered ? white : #ffffff88;
+                    clicked => { root.close-overlay(); }
                 }
             }
             seek-bar := TouchArea {

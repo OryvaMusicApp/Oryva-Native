@@ -873,7 +873,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             let mut state = state.borrow_mut();
             let owner = state.desktop.account_owner().map(str::to_owned);
             let locked = state.session_restore_error || ui.global::<crate::Auth>().get_locked();
-            let auto = allow_account && state.desktop.player.preferences.connect_account && !locked;
+            // Like Electron, use the signed-in account unless a manual
+            // session is active. Never join during restore or while locked.
+            let auto = allow_account && owner.is_some() && !locked;
             // Drop old event queues before draining anything for a new owner.
             if active.as_ref().is_some_and(|s| locked || s.owner != owner || (s.automatic && !auto)) {
                 active.take();
@@ -881,7 +883,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                 clear(&settings);
                 retry_at = 0;
             }
-            if auto && active.is_none() && now() >= retry_at && owner.is_some() {
+            if auto && active.is_none() && now() >= retry_at {
                 match Session::open(&state, None, None, &settings) {
                     Ok(session) => {
                         settings.set_connect_channel(session.link.fingerprint.as_str().into());

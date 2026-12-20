@@ -1,0 +1,21 @@
+name: oryva-native-preview
+arch: amd64
+platform: linux
+version: 2.0.0
+prerelease: dev
+release: ${GITHUB_RUN_NUMBER}
+maintainer: OryvaMusicApp
+description: Oryva Native desktop preview
+contents:
+  - src: opt/oryva-native-preview
+    dst: /opt/oryva-native-preview
+    type: tree
+  - src: usr/share/applications/oryva-native-preview.desktop
+    dst: /usr/share/applications/oryva-native-preview.desktop
+  - src: usr/share/pixmaps/oryva-native-preview.png
+    dst: /usr/share/pixmaps/oryva-native-preview.png
+overrides:
+  deb:
+    depends: [libwebkit2gtk-4.1-0, libasound2t64, libsqlite3-0, libssl3t64, libfontconfig1]
+  rpm:
+    depends: [webkit2gtk4.1, alsa-lib, sqlite-libs, openssl-libs, fontconfig]

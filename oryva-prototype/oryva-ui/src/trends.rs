@@ -468,6 +468,7 @@ fn publish(ui: &MainWindow, state: &mut State, charts: &Controller, region: usiz
                 .and_then(|index| state.track(index))
                 .is_some_and(|track| state.liked_ids.contains(&track.id));
             TrendRow {
+                origin: index.and_then(|i| state.track(i)).map(|t| crate::track_origin(&t.id)).unwrap_or_default(),
                 rank: i as i32 + 1,
                 title: song.title.as_str().into(),
                 artist: song.artist.as_str().into(),
