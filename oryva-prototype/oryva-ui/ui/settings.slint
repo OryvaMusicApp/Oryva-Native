@@ -1091,44 +1091,7 @@ component AudioQualitySelect inherits Rectangle {
     }
 }
 
-component ColorChannel inherits Rectangle {
-    in property <string> label;
-    in property <brush> gradient;
-    in property <float> maximum: 100;
-    in-out property <float> value <=> control.value;
-    callback changed();
-    height: 40px;
-    HorizontalLayout {
-        x: 0px; y: 0px; width: parent.width; height: 16px; spacing: 8px;
-        Text {
-            text: root.label; horizontal-stretch: 1; overflow: elide;
-            font-size: 12px; color: Theme.secondary;
-        }
-        Text {
-            text: round(root.value) + (root.maximum == 360 ? "°" : "%");
-            horizontal-stretch: 0; horizontal-alignment: right;
-            font-size: 12px; color: Theme.secondary;
-        }
-    }
-    Rectangle {
-        y: 26px; height: 9px; border-radius: 5px; background: root.gradient;
-        Rectangle {
-            x: (parent.width - self.width) * root.value / root.maximum;
-            width: 19px; height: 19px; border-radius: 10px;
-            background: #44444d; border-color: #dbdbe2; border-width: control.has-focus ? 3px : 2px;
-            drop-shadow-color: #0008; drop-shadow-blur: 4px;
-        }
-    }
-    control := Slider {
-        y: 20px; height: 21px; width: parent.width;
-        accessible-label: root.label; maximum: root.maximum; step: 1;
-        opacity: 0;
-        changed => { root.changed(); }
-    }
-}
-
 component ThemeColorPicker inherits Rectangle {
-    private property <color> accent: root.preview;
     callback dismiss();
     private property <color> parsed: Settings.parse-theme-color(hex.text);
     private property <color> preview: Colors.hsv(hue.value, saturation.value / 100, brightness.value / 100);
@@ -1144,41 +1107,25 @@ component ThemeColorPicker inherits Rectangle {
     function save() {
         if Settings.set-custom-color(hex.text) { root.dismiss(); }
     }
-    init => { hex.text = Settings.custom-color; root.sync-sliders(); picker-focus.focus(); }
-    height: 564px; background: Theme.light ? Theme.surface : #2c2c34; border-radius: 12px;
+    init => { hex.text = Settings.custom-color; root.sync-sliders(); hex.focus(); }
+    width: 410px; height: 410px; background: Theme.surface; border-radius: 16px;
     border-color: Theme.hover; border-width: 1px;
     accessible-role: groupbox; accessible-label: Language.t("Theme color");
-    TouchArea {}
-    picker-focus := FocusScope {
+    FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape { root.dismiss(); return accept; }
             return reject;
         }
         VerticalLayout {
-            padding: 20px; spacing: 20px;
-            VerticalLayout {
-                spacing: 5px;
-                Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
-                Text {
-                    text: Language.t("Pick a color. Oryva softens it and adapts the rest of the palette.");
-                    color: Theme.secondary; font-size: 14px; wrap: word-wrap;
-                }
-            }
+            padding: 20px; spacing: 8px;
+            Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
             Rectangle {
-                height: 78px; border-radius: 14px; background: Theme.light ? Theme.canvas : #27272f;
-                border-width: 1px; border-color: #42424b;
-                Rectangle { x: 12px; width: 36px; height: 36px; border-radius: 12px; background: root.accent; }
-                Rectangle {
-                    x: 60px; width: parent.width - 128px; height: 44px; border-radius: 12px;
-                    background: root.accent.mix(Theme.light ? Theme.surface : #25252c, 0.10);
-                    Rectangle { x: 12px; y: 12px; width: 64px; height: 6px; border-radius: 3px; background: Theme.foreground; }
-                    Rectangle { x: 12px; y: 26px; width: 40px; height: 6px; border-radius: 3px; background: Theme.secondary; }
-                }
-                Rectangle { x: parent.width - 56px; width: 44px; height: 28px; border-radius: 10px; background: root.accent; }
+                height: 54px; border-radius: 12px; background: root.preview.mix(#111216, 0.08);
+                Rectangle { x: 12px; width: 32px; height: 32px; border-radius: 8px; background: root.preview.mix(#bfc0c9, 0.25); }
             }
             HorizontalLayout {
                 spacing: 6px;
-                for swatch in [#b7a1f5, #73b9ff, #65d8bd, #a5db88, #f8c37a, #f091ac, #b8bacd]: SettingButton {
+                for swatch in [#9288ad, #567da4, #5d9c8e, #85a278, #bc9b6d, #b77986, #8b8b97]: SettingButton {
                     description: Settings.format-theme-color(swatch);
                     background: Theme.hover;
                     border-width: self.focused || root.parsed == swatch ? 1px : 0px;
@@ -1187,37 +1134,31 @@ component ThemeColorPicker inherits Rectangle {
                     clicked => { hex.text = self.description; root.sync-sliders(); }
                 }
             }
-            hue := ColorChannel {
-                label: Language.t("Hue"); maximum: 360;
-                gradient: @linear-gradient(90deg, #ff5555, #ffdf51, #51eb76, #4ee4e8, #637bff, #ec65fb, #ff5555);
-                changed => { root.sync-hex(); }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Hue") + " · "; color: Theme.secondary; }
+                Text { text: round(hue.value) + "°"; font-family: "Geist Mono"; color: Theme.secondary; }
             }
-            saturation := ColorChannel {
-                label: Language.t("Saturation");
-                gradient: @linear-gradient(90deg,
-                    Colors.hsv(hue.value, 0, brightness.value / 100),
-                    Colors.hsv(hue.value, 1, brightness.value / 100));
-                changed => { root.sync-hex(); }
+            hue := Slider { accessible-label: Language.t("Hue"); maximum: 360; step: 1; changed => { root.sync-hex(); } }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Saturation") + " · "; color: Theme.secondary; }
+                Text { text: round(saturation.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
             }
-            brightness := ColorChannel {
-                label: Language.t("Brightness");
-                gradient: @linear-gradient(90deg, #000,
-                    Colors.hsv(hue.value, saturation.value / 100, 1));
-                changed => { root.sync-hex(); }
+            saturation := Slider { accessible-label: Language.t("Saturation"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
+            HorizontalLayout {
+                alignment: start;
+                Text { text: Language.t("Brightness") + " · "; color: Theme.secondary; }
+                Text { text: round(brightness.value) + "%"; font-family: "Geist Mono"; color: Theme.secondary; }
             }
+            brightness := Slider { accessible-label: Language.t("Brightness"); maximum: 100; step: 1; changed => { root.sync-hex(); } }
             HorizontalLayout {
                 spacing: 10px;
                 Text { text: "HEX"; color: Theme.secondary; vertical-alignment: center; }
-                Rectangle {
-                    height: 42px; border-radius: 10px; background: Theme.light ? Theme.panel : #2e2e35;
-                    border-width: 1px; border-color: hex.has-focus ? root.accent : #42424b;
-                    hex := TextInput {
-                        x: 12px; width: parent.width - 24px; height: parent.height;
-                        single-line: true; vertical-alignment: center; color: Theme.foreground; font-size: 14px;
-                        accessible-label: "HEX";
-                        edited => { root.sync-sliders(); }
-                        accepted => { root.save(); }
-                    }
+                hex := LineEdit {
+                    accessible-label: "Custom color in hexadecimal";
+                    edited => { root.sync-sliders(); }
+                    accepted => { root.save(); }
                 }
             }
             HorizontalLayout {
@@ -2535,21 +2476,8 @@ export component SettingsDialog inherits Rectangle {
 
     color-dialog := PopupWindow {
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
-        width: root.width; height: root.height; close-policy: close-on-click-outside;
-        Rectangle {
-            background: #0005; backdrop-blur: 6px;
-            TouchArea { clicked => { color-dialog.close(); scope.focus(); } }
-            ScrollView {
-                width: min(410px, parent.width); height: min(564px, parent.height);
-                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                content-height: 564px;
-                ThemeColorPicker {
-                    width: parent.width;
-                    dismiss => { color-dialog.close(); scope.focus(); }
-                }
-            }
-        }
+        width: 410px; height: 410px; close-policy: close-on-click-outside;
+        ThemeColorPicker { dismiss => { color-dialog.close(); scope.focus(); } }
     }
 
     function shortcut-icon(action: ShortcutAction) -> image {

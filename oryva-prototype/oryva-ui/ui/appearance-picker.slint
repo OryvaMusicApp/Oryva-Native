@@ -23,7 +23,7 @@ component ChoiceIcon inherits Rectangle {
     }
     if root.theme && (root.index == 10 || (root.index >= 2 && root.index <= 7)): Rectangle {
         width: 12px; height: 12px; border-radius: 6px;
-        background: root.index == 10 ? Theme.custom-seed :
+        background: root.index == 10 ? Theme.custom-seed.mix(#bfc0c9, 0.25) :
             [#a78bfa, #38bdf8, #f87171, #facc15, #d6b59a, #1ed760][root.index - 2];
     }
 }

@@ -369,10 +369,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_custom_color(), "#1234AB");
                 click(window, right - 94.0, top + 124.0);
                 // Select the second suggested color, then save the draft.
-                click(window, width / 2.0 - 108.0, height / 2.0 - 50.0);
+                click(window, width / 2.0 - 108.0, height / 2.0 - 80.0);
                 assert_eq!(settings.get_custom_color(), "#1234AB");
-                click(window, width / 2.0 + 135.0, height / 2.0 + 245.0);
-                assert_eq!(settings.get_custom_color(), "#73B9FF");
+                click(window, width / 2.0 + 145.0, height / 2.0 + 168.0);
+                assert_eq!(settings.get_custom_color(), "#567DA4");
                 settings.invoke_search("язык".into());
             }
             20 => {
@@ -393,7 +393,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(language.get_selected(), 0);
                 assert_eq!(std::fs::read_to_string(locale_path).unwrap(), "en");
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
-                assert_eq!(restored.player.preferences.custom_color, "#73b9ff");
+                assert_eq!(restored.player.preferences.custom_color, "#567da4");
                 settings.invoke_search("Максимальный размер кэша".into());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Storage);
                 assert_eq!(settings.get_storage_entries().row_count(), 1);
@@ -2707,6 +2707,55 @@ mod menu_tests {
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         assert!(!app.get_creating_playlist());
         assert_eq!(app.get_page(), 3);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn long_queue_scrolls_independently_in_both_drawers() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(0);
+        app.set_now_index(0);
+        app.set_queue_position(0);
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..100).map(|index| crate::QueueRow {
+            index, title: format!("Track {index}").into(), artists: "Fixture".into(), current: index == 0,
+        }).collect::<Vec<_>>())));
+        let played = Rc::new(Cell::new(-1));
+        app.on_play_queue_row({ let played = played.clone(); move |row| played.set(row) });
+        let moved = Rc::new(Cell::new((-1, -1)));
+        app.on_reorder_queue({ let moved = moved.clone(); move |from, to| moved.set((from, to)) });
+        ui.show().unwrap();
+        for fullscreen in [false, true] {
+            app.set_fullscreen_player(fullscreen);
+            ui.global::<Shell>().set_queue_open(!fullscreen);
+            app.set_fullscreen_queue_open(fullscreen);
+            clock.settled_frame(&ui);
+            clock.settled_frame(&ui);
+            let row_at_pointer = || {
+                played.set(-1);
+                click(ui.window(), 900., 310.);
+                assert!(played.get() >= 0);
+                played.get()
+            };
+            let first = row_at_pointer();
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(900., 310.), delta_x: 0., delta_y: -340.,
+            });
+            clock.settled_frame(&ui);
+            let after_wheel = row_at_pointer();
+            assert!(after_wheel > first, "wheel, fullscreen={fullscreen}");
+            drag(ui.window(), 900., 480., 200.);
+            clock.settled_frame(&ui);
+            let after_drag = row_at_pointer();
+            assert!(after_drag > after_wheel, "drag, fullscreen={fullscreen}");
+            assert_eq!(app.get_scroll_offset(), 0.);
+            moved.set((-1, -1));
+            drag(ui.window(), 1114., 310., 378.);
+            assert_eq!(moved.get(), (after_drag, after_drag + 1));
+        }
         ui.hide().unwrap();
     }
 

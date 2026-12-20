@@ -59,14 +59,14 @@ export global Theme {
     in property <color> custom-seed: #9288ad;
     out property <bool> light: preset == 8 || (preset == 9 && Palette.color-scheme != ColorScheme.dark);
     private property <bool> custom: preset == 10;
-    out property <color> accent: custom ? custom-seed : foreground;
+    out property <color> accent: custom ? custom-seed.mix(#bfc0c9, 0.25) : foreground;
     private property <[color]> heading-colors: [
         #ff3b3b, #ff3b3b, #a78bfa, #38bdf8, #f87171, #facc15, #d6b59a, #1ed760
     ];
     out property <color> heading-accent: light ? #ff4d4d.mix(foreground, 0.65)
         : custom ? custom-seed.mix(#fff, 0.78)
         : preset >= 0 && preset < heading-colors.length ? heading-colors[preset] : #ff3b3b;
-    private property <color> custom-surface: custom-seed.mix(#111216, 0.16);
+    private property <color> custom-surface: custom-seed.mix(#111216, 0.08);
     private property <[OryvaPalette]> palettes: [
         { canvas: #000000, surface: #000000, elevated: #09090b, panel: #0b0b0d, border: #161619 },
         { canvas: #000000, surface: #0a0a0a, elevated: #141414, panel: #1a1a1a, border: #1a1a1a },
@@ -78,20 +78,19 @@ export global Theme {
         { canvas: #000000, surface: #121212, elevated: #1f1f1f, panel: #282828, border: #282828 },
     ];
     private property <OryvaPalette> colors: light ? {
-        canvas: #ebebee, surface: #fcfcfd, elevated: #ececf0, panel: #e6e6eb, border: #d9d9df
+        canvas: #e4e4e7, surface: #ffffff, elevated: #e6e6eb, panel: #dedee3, border: #d4d4d8
     } : custom ? {
-        canvas: custom-seed.mix(#0c0d10, 0.10),
+        canvas: custom-seed.mix(#0c0d10, 0.05),
         surface: custom-surface,
-        elevated: custom-seed.mix(#1a1b20, 0.17),
-        panel: custom-seed.mix(#202126, 0.19),
+        elevated: custom-seed.mix(#1a1b20, 0.09),
+        panel: custom-seed.mix(#202126, 0.10),
         border: accent.mix(custom-surface, 0.17)
     } : palettes[preset == 9 ? 1 : clamp(preset, 0, palettes.length - 1)];
-    private property <color> lift: preset >= 2 && preset <= 7 ? heading-accent : #c2c2d0;
-    out property <color> canvas: light ? colors.canvas : lift.mix(colors.canvas, 0.17);
-    out property <color> surface: light ? colors.surface : lift.mix(colors.surface, 0.18);
-    out property <color> elevated: light ? colors.elevated : lift.mix(colors.elevated, 0.19);
-    out property <color> panel: light ? colors.panel : lift.mix(colors.panel, 0.20);
-    out property <color> border: light ? colors.border : lift.mix(colors.border, 0.23);
+    out property <color> canvas: colors.canvas;
+    out property <color> surface: colors.surface;
+    out property <color> elevated: colors.elevated;
+    out property <color> panel: colors.panel;
+    out property <color> border: colors.border;
     out property <color> ink: light ? #000 : #fff;
     out property <color> foreground: light ? #18181b : custom ? #f4f3f6 : #fff;
     out property <color> secondary: light ? #000000a6 : custom ? #c8c7d0 : #ffffffb3;

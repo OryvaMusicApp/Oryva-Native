@@ -2504,9 +2504,15 @@ component QueuePanel inherits Rectangle {
     drop-shadow-color: #0000004d;
     drop-shadow-offset-x: -16px;
     drop-shadow-blur: 36px;
-    // Catch input in gaps and at scroll limits behind all three tabs.
+    // Keep wheel input in the drawer, including its gutters and the reorder grip.
     TouchArea {
-        scroll-event(event) => { return accept; }
+        scroll-event(event) => {
+            if root.tab == 0 && root.dragging < 0 && event.delta-y != 0px {
+                queue-list.content-y = clamp(queue-list.content-y + event.delta-y,
+                    min(0px, queue-list.height - queue-list.content-height), 0px);
+            }
+            return accept;
+        }
     }
     init => { center-current.start(); Comments.active = false; }
     changed current-position => {
@@ -2582,6 +2588,8 @@ component QueuePanel inherits Rectangle {
         x: 10px; y: 103px;
         width: parent.width - 20px; height: parent.height - self.y;
         visible: root.tab == 0;
+        horizontal-scrollbar-policy: always-off;
+        mouse-drag-pan-enabled: true;
         for item[position] in root.queue-model: Rectangle {
             height: 68px;
             z: root.dragging == position ? 1 : 0;
@@ -2603,11 +2611,14 @@ component QueuePanel inherits Rectangle {
         }
     }
     // Keep drags on the grip outside the ListView's touch-scroll recognizer.
-    if Shell.mobile && root.tab == 0: TouchArea {
+    if root.tab == 0: TouchArea {
         x: queue-list.x + queue-list.width - 96px; width: 44px;
         y: queue-list.y; height: queue-list.height;
+        mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
         pointer-event(e) => {
-            if e.kind == PointerEventKind.down { root.move-row(floor((self.mouse-y - queue-list.content-y) / 68px), 0px); }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.move-row(floor((self.mouse-y - queue-list.content-y) / 68px), 0px);
+            }
             if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.release-row(e.kind == PointerEventKind.up); }
         }
         moved => { if self.pressed { root.move-row(root.dragging, self.mouse-y - self.pressed-y); } }
