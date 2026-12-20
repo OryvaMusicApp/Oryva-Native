@@ -4527,6 +4527,7 @@ component VisibleHome inherits Rectangle {
         width: parent.width;
         height: parent.height;
         interactive: !root.vibe-expanded && !App.vibe-settings-open;
+        mouse-drag-pan-enabled: Shell.mobile;
         content-y <=> App.scroll-offset;
         content-height: content-layout.preferred-height;
         content-layout := VerticalLayout {
@@ -6252,8 +6253,8 @@ component MiniButton inherits ChromeButton {
         y: -self.height - 10px; label: root.label; shown: root.tip-ready && root.show-tip;
     }
     radius: 6px;
-    hover-background: self.selected && !self.nav ? (Theme.light ? #dfdfe1 : #292929)
-        : Theme.light ? #0000000d : #ffffff17;
+    selected-background: Theme.ink.transparentize(0.90);
+    hover-background: self.selected && !self.nav ? Theme.ink.transparentize(0.85) : Theme.hover;
 }
 
 component DeviceRow inherits Rectangle {
@@ -6478,11 +6479,12 @@ component OryvaMiniPlayer inherits Rectangle {
     }
     tools := Rectangle {
         x: parent.width - self.width - 18px; y: 14px;
-        width: 269px; height: 36px; border-radius: 8px; background: Theme.light ? #ebebed : #141414;
+        width: 269px; height: 36px; border-radius: 12px;
+        background: Theme.light ? #0000000e : #00000038;
         TouchArea {}
         HorizontalLayout {
             padding: 3px; spacing: 2px;
-            MiniButton { label: "Shuffle"; icon: @image-url("icons/shuffle.svg"); selected: App.shuffle; clicked => { root.close-popovers(); App.toggle-shuffle(); } }
+            MiniButton { radius: tools.border-radius - 3px; label: "Shuffle"; icon: @image-url("icons/shuffle.svg"); selected: App.shuffle; clicked => { root.close-popovers(); App.toggle-shuffle(); } }
             MiniButton {
                 label: App.repeat == 0 ? "Repeat off" : App.repeat == 1 ? "Repeat all" : "Repeat one";
                 icon: App.repeat == 2 ? @image-url("icons/repeat-one.svg") : @image-url("icons/repeat.svg");
@@ -6512,7 +6514,7 @@ component OryvaMiniPlayer inherits Rectangle {
                 width: 7px; height: 30px;
                 Rectangle { width: 1px; height: 16px; background: #ffffff1a; }
             }
-            MiniButton { label: "Queue"; icon: @image-url("icons/queue.svg"); icon-size: 20px;
+            MiniButton { radius: tools.border-radius - 3px; label: "Queue"; icon: @image-url("icons/queue.svg"); icon-size: 20px;
                 clicked => { App.volume-open = false; App.speed-open = false; App.effects-open = false; Shell.queue-open = !Shell.queue-open; }
             }
         }
@@ -8415,7 +8417,7 @@ export component MainWindow inherits Window {
                             }
                             if Auth.sessions.length > 0 && Auth.sessions[0].online: Rectangle {
                                 x: 52px; y: 52px; width: 18px; height: 18px; border-radius: 9px;
-                                background: #00bf87; border-width: 2px; border-color: Theme.light ? Theme.surface : #1c1c1c;
+                                background: #00bf87; border-width: 2px; border-color: Theme.surface;
                             }
                         }
                         VerticalLayout {

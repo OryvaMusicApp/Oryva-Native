@@ -369,10 +369,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_custom_color(), "#1234AB");
                 click(window, right - 94.0, top + 124.0);
                 // Select the second suggested color, then save the draft.
-                click(window, width / 2.0 - 108.0, height / 2.0 - 80.0);
+                click(window, width / 2.0 - 108.0, height / 2.0 - 50.0);
                 assert_eq!(settings.get_custom_color(), "#1234AB");
-                click(window, width / 2.0 + 145.0, height / 2.0 + 168.0);
-                assert_eq!(settings.get_custom_color(), "#567DA4");
+                click(window, width / 2.0 + 135.0, height / 2.0 + 245.0);
+                assert_eq!(settings.get_custom_color(), "#73B9FF");
                 settings.invoke_search("язык".into());
             }
             20 => {
@@ -393,7 +393,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(language.get_selected(), 0);
                 assert_eq!(std::fs::read_to_string(locale_path).unwrap(), "en");
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
-                assert_eq!(restored.player.preferences.custom_color, "#567da4");
+                assert_eq!(restored.player.preferences.custom_color, "#73b9ff");
                 settings.invoke_search("Максимальный размер кэша".into());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Storage);
                 assert_eq!(settings.get_storage_entries().row_count(), 1);
@@ -2421,19 +2421,24 @@ mod menu_tests {
         auth.set_can_delete(false);
         auth.set_deletion_challenge("".into());
         auth.on_request_deletion(|| panic!("unsupported server must not request deletion"));
-        let support = Rc::new(Cell::new(false));
-        settings.on_open_about_link({
-            let support = support.clone();
-            move |index| support.set(index == 1)
-        });
-        click(ui.window(), 710., 563.);
-        slint::platform::update_timers_and_animations();
-        assert_eq!(settings.get_account_dialog(), AccountDialog::Delete);
-        let frame = ui.window().take_snapshot().unwrap();
-        let y = (390..570).find(|y| frame.as_slice()[y * 1200 + 690].r > 225).expect("support button");
-        click(ui.window(), 690., y as f32 + 10.);
-        assert!(support.get());
-        assert_eq!(settings.get_account_dialog(), AccountDialog::Closed);
+        auth.set_can_change_email(false);
+        auth.set_pending_email("".into());
+        settings.on_open_about_link(|_| panic!("account actions must stay in the app"));
+        for (x, y, dialog) in [(710., 563., AccountDialog::Delete), (950., 275., AccountDialog::Email)] {
+            requested.borrow_mut().clear();
+            click(ui.window(), x, y);
+            slint::platform::update_timers_and_animations();
+            let frame = ui.window().take_snapshot().unwrap();
+            assert_eq!(settings.get_account_dialog(), dialog);
+            assert_eq!(&*requested.borrow(), &[""]);
+            let y = (390..570).find(|y| frame.as_slice()[y * 1200 + 690].r > 225).expect("retry button");
+            click(ui.window(), 690., y as f32 + 10.);
+            assert_eq!(&*requested.borrow(), &["", ""]);
+            assert_eq!(settings.get_account_dialog(), dialog);
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        }
+        requested.borrow_mut().clear();
+        auth.invoke_manage_sessions("".into());
         // The current device has no action. The other row requires confirmation.
         click(ui.window(), 950., 450.);
         click(ui.window(), 950., 450.);
@@ -2702,6 +2707,27 @@ mod menu_tests {
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         assert!(!app.get_creating_playlist());
         assert_eq!(app.get_page(), 3);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn desktop_home_scrolls_with_wheel_but_not_mouse_drag() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(0);
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        drag(ui.window(), 850., 330., 160.);
+        clock.settled_frame(&ui);
+        assert_eq!(app.get_scroll_offset(), 0.);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(850., 260.), delta_x: 0., delta_y: -120.,
+        });
+        clock.settled_frame(&ui);
+        assert!(app.get_scroll_offset() < 0.);
         ui.hide().unwrap();
     }
 
