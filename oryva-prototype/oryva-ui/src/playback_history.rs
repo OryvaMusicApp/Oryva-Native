@@ -310,6 +310,16 @@ impl DeliveryState {
 }
 
 #[cfg(test)]
+impl Recorder {
+    // Keep synthetic checkpoints away from the real account outbox.
+    pub(crate) fn in_memory() -> Self {
+        Self { retry_at: Some(Instant::now() + Duration::from_secs(60)), ..Default::default() }
+    }
+
+    pub(crate) fn active_report(&self) -> Option<&Report> { self.active.as_ref() }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -400,10 +410,8 @@ mod tests {
 
     #[test]
     fn repeat_one_preserves_playback_id_and_accumulates_pcm() {
-        let mut recorder = Recorder::default();
+        let mut recorder = Recorder::in_memory();
         recorder.start(Some("hyprr:a"), track(), None, 60_000);
-        // Keep this test strictly in memory, without using the real profile.
-        recorder.retry_at = Some(Instant::now() + Duration::from_secs(60));
         let playback_id = recorder.active.as_ref().unwrap().playback_id.clone();
         recorder.looped(60_000);
         recorder.update(10_000, false, false, false);

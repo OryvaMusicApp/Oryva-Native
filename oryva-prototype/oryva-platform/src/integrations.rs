@@ -141,7 +141,13 @@ fn read(request: reqwest::blocking::RequestBuilder) -> Result<Value, &'static st
     let response = request
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|_| "Could not load the linked account")?;
+        .map_err(|error| {
+            if error.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) {
+                "Provider rate limited. Try again later."
+            } else {
+                "Could not load the linked account"
+            }
+        })?;
     serde_json::from_reader(response.take(16 * 1024 * 1024))
         .map_err(|_| "Invalid provider response")
 }

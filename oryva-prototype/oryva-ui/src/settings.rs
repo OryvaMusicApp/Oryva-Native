@@ -2229,6 +2229,7 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_diagnostics_message("Network access is disabled.".into());
                 return;
             };
+            let playback = state.borrow().desktop.playback_diagnostics;
             settings.set_diagnostics_busy(true);
             let weak = ui.as_weak();
             let folder = saved_folder.clone();
@@ -2248,12 +2249,13 @@ fn install_diagnostics(ui: &MainWindow, state: Rc<RefCell<State>>) {
                         };
                         let passed = checks.iter().filter(|check| check.reachable).count();
                         let time = chrono::Local::now();
-                        let summary = format!("{passed}/{} checks ok · {}", checks.len(), time.format("%-I:%M:%S %p"));
+                        let summary = format!("{passed}/{} reachable · {}", checks.len(), time.format("%-I:%M:%S %p"));
                         settings.set_diagnostics_message(summary.clone().into());
                         let report = serde_json::json!({
                             "platform": std::env::consts::OS,
                             "version": env!("CARGO_PKG_VERSION"),
                             "checks": checks,
+                            "playback": playback,
                         });
                         let _ = slint::spawn_local(async move {
                             let chosen = rfd::AsyncFileDialog::new()

@@ -1,5 +1,6 @@
 //! Bounded, seekable HTTP byte-range source for interactive AAC playback.
-//! One response at a time; no complete-track staging or parallel range fetches.
+//! Keep sequential playback on the first verified response when possible.
+//! Seeks and interrupted transfers can still request individual byte ranges.
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}},
@@ -15,10 +16,13 @@ const STARTUP_BYTES: u64 = 64 * 1024;
 const CACHE_FILL_BLOCK: u64 = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
+// The blocking client's timeout bounds each I/O operation. A request-level
+// timeout would also expire while a paused decoder holds a healthy response.
+pub(crate) const MEDIA_IO_TIMEOUT: Duration = Duration::from_secs(8);
 static CACHE_FILL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
-enum RangeMode { Header, Query }
+enum RangeMode { Header, Query, Whole }
 
 #[derive(Clone)]
 pub(crate) struct RemoteAudio {
@@ -85,7 +89,11 @@ fn range_request(client: &Client, url: &Url, user_agent: &'static str, mode: Ran
     }
     let mut request = client.get(url).header(USER_AGENT, user_agent)
         .header(ACCEPT_ENCODING, "identity").timeout(timeout);
-    if matches!(mode, RangeMode::Header) { request = request.header(RANGE, format!("bytes={interval}")); }
+    if !matches!(mode, RangeMode::Query) { request = request.header(RANGE, format!("bytes={interval}")); }
+    range_response(request)
+}
+
+fn range_response(request: reqwest::blocking::RequestBuilder) -> Result<Response, RangeError> {
     let response = request.send().map_err(|error| {
         if error.is_timeout() { RangeError::Timeout } else { RangeError::Network }
     })?;
@@ -93,6 +101,19 @@ fn range_request(client: &Client, url: &Url, user_agent: &'static str, mode: Ran
         return Err(RangeError::Http(response.status().as_u16()));
     }
     Ok(response)
+}
+
+// A 200 is useful only for the initial open-ended request. Never treat a
+// whole object returned for a nonzero offset as the requested bytes.
+fn initial_range(response: &Response, hint: Option<u64>) -> Option<(u64, u64)> {
+    if response.status().as_u16() == 200 && !response.headers().contains_key(CONTENT_RANGE) {
+        let length = response.content_length()?;
+        if !(1..=MAX_BYTES).contains(&length) || hint.is_some_and(|size| size != length) { return None; }
+        return Some((length - 1, length));
+    }
+    let (_, end, _) = content_range(response)?;
+    let length = valid_range(response, 0, end, hint, RangeMode::Header)?;
+    Some((end, length))
 }
 
 fn valid_range(response: &Response, start: u64, end: u64, hint: Option<u64>, mode: RangeMode) -> Option<u64> {
@@ -114,6 +135,10 @@ fn valid_range(response: &Response, start: u64, end: u64, hint: Option<u64>, mod
 impl RemoteAudio {
     pub(crate) fn len(&self) -> u64 { self.length }
 
+    pub(crate) fn refused_url(&self) -> Option<&Url> {
+        (self.refusal.get() == Some(&403)).then_some(&self.url)
+    }
+
     // Share verified bytes and refusals, never a speculative worker's expiry signal.
     pub(crate) fn independent_reader(&self) -> Self {
         Self { expired_read: Default::default(), denied_read: Default::default(),
@@ -124,18 +149,23 @@ impl RemoteAudio {
         self.expired_read.load(Ordering::Relaxed) && self.refusal.get().is_none()
     }
 
-    // A speculative refusal alone must not restart a working decoder.
-    pub(crate) fn refresh_after_read(&self, submitted_ms: u64) -> bool {
+    // A speculative refusal alone must not restart a working decoder. A
+    // restored position can require random access before the first new PCM.
+    pub(crate) fn refresh_after_read(&self, playback_ms: u64) -> bool {
         self.expired_read() || (self.transfer_failed.load(Ordering::Relaxed) && self.refusal.get().is_none())
-            || (submitted_ms > 0 && self.range_denied())
+            || (playback_ms > 0 && self.range_denied())
     }
 
     pub(crate) fn range_denied(&self) -> bool {
         self.denied_read.load(Ordering::Relaxed) && self.refusal.get() == Some(&403)
     }
 
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.denied_read.load(Ordering::Relaxed) && self.refusal.get() == Some(&429)
+    }
+
     pub(crate) fn terminal_read(&self) -> bool {
-        self.refusal.get().is_some() || self.expired_read()
+        self.denied_read.load(Ordering::Relaxed) || self.expired_read()
     }
 
     pub(crate) fn probe(client: Client, url: Url, user_agent: &'static str,
@@ -145,6 +175,16 @@ impl RemoteAudio {
 
     pub(crate) fn probe_with_timeout(client: Client, url: Url, user_agent: &'static str,
         length_hint: Option<u64>, cancelled: &AtomicBool, timeout: Duration) -> Result<Self, String> {
+        Self::probe_inner(client, url, user_agent, length_hint, cancelled, timeout, false)
+    }
+
+    pub(crate) fn probe_youtube(client: Client, url: Url, user_agent: &'static str,
+        length_hint: Option<u64>, cancelled: &AtomicBool, timeout: Duration) -> Result<Self, String> {
+        Self::probe_inner(client, url, user_agent, length_hint, cancelled, timeout, true)
+    }
+
+    fn probe_inner(client: Client, url: Url, user_agent: &'static str,
+        length_hint: Option<u64>, cancelled: &AtomicBool, timeout: Duration, continuous: bool) -> Result<Self, String> {
         let deadline = Instant::now() + timeout;
         if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
         if length_hint.is_some_and(|len| len == 0 || len > MAX_BYTES) { return Err("Remote audio size is unsupported".into()); }
@@ -157,28 +197,59 @@ impl RemoteAudio {
             // style. Only fall back when a successful response ignored Range.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return Err("Remote audio probe timed out".into()); }
-            let mut response = range_request(&client, &url, user_agent, mode, 0, end, remaining)
-                .map_err(RangeError::message)?;
-            let end = match (length_hint, content_range(&response)) {
-                (None, Some((_, _, total))) => end.min(total - 1),
-                _ => end,
+            let open_ended = continuous && matches!(mode, RangeMode::Header);
+            let mut response = if open_ended {
+                // In particular, a prefetched response may sit unused for the
+                // rest of the preceding song. The client bounds individual I/O.
+                let request = client.get(url.clone()).header(USER_AGENT, user_agent)
+                    .header(ACCEPT_ENCODING, "identity").header(RANGE, "bytes=0-");
+                range_response(request)
+            } else {
+                range_request(&client, &url, user_agent, mode, 0, end, remaining)
+            }.map_err(RangeError::message)?;
+            let interval = if open_ended {
+                initial_range(&response, length_hint)
+            } else {
+                let end = match (length_hint, content_range(&response)) {
+                    (None, Some((_, _, total))) => end.min(total - 1),
+                    _ => end,
+                };
+                valid_range(&response, 0, end, length_hint, mode).map(|length| (end, length))
             };
-            if let Some(length) = valid_range(&response, 0, end, length_hint, mode) {
-                let mut prefix = vec![0; (end + 1) as usize];
-                response.read_exact(&mut prefix)
-                    .map_err(|_| "Remote audio probe did not return the promised bytes")?;
+            if let Some((end, length)) = interval {
+                let mode = if open_ended && response.status().as_u16() == 200 { RangeMode::Whole } else { mode };
+                let next = (end + 1).min(STARTUP_BYTES);
+                let mut prefix = vec![0; next as usize];
+                let mut left = prefix.as_mut_slice();
+                while !left.is_empty() {
+                    if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+                    if Instant::now() >= deadline { return Err("Remote audio probe timed out".into()); }
+                    let Ok(n @ 1..) = response.read(left) else {
+                        return Err("Remote audio probe did not return the promised bytes".into());
+                    };
+                    left = &mut left[n..];
+                }
+                if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+                if Instant::now() >= deadline { return Err("Remote audio probe timed out".into()); }
                 if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
                 let mut cached = RangeCache::new();
-                // A clipped prefix can already cover the entire recording.
                 if let Some(cache) = cached.as_mut() {
-                    if cache.record(0, &prefix).is_err() { cached = None; }
+                    if cache.record(0, &prefix).is_err() {
+                        cached = None;
+                    } else if next <= end {
+                        // Do not drain a speculative selection. The decoder and
+                        // its read-ahead worker share this response on demand.
+                        cache.continuation = Some(Arc::new(Mutex::new(BlockResponse {
+                            response: Box::new(response), next, end,
+                        })));
+                    }
                 }
-                crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={}", prefix.len(), cached.as_ref().is_some_and(|cache| !cache.covered.is_empty())));
+                crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={} continuous={}", prefix.len(), cached.is_some(), next <= end));
                 return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(cached)),
                     refusal: Default::default(), expired_read: Default::default(), denied_read: Default::default(),
                     transfer_failed: Default::default() });
             }
-            if response.status().as_u16() != 200 || length_hint.is_none() { break; }
+            if open_ended || response.status().as_u16() != 200 || length_hint.is_none() { break; }
         }
         Err("Remote audio source does not support verified byte ranges".into())
     }
@@ -403,13 +474,14 @@ struct CacheTarget {
 struct RangeCache {
     file: tempfile::NamedTempFile,
     covered: Vec<(u64, u64)>, // sorted half-open intervals
+    continuation: Option<Arc<Mutex<BlockResponse>>>,
     target: Option<CacheTarget>,
     fill_started: bool,
 }
 impl RangeCache {
     fn new() -> Option<Self> {
         Some(Self { file: tempfile::Builder::new().prefix("oryva-range-").tempfile().ok()?,
-            covered: Vec::new(), target: None, fill_started: false })
+            covered: Vec::new(), continuation: None, target: None, fill_started: false })
     }
     fn read_at(&mut self, pos: u64, out: &mut [u8]) -> io::Result<usize> {
         let Some((_, end)) = self.covered.iter().find(|(start, end)| *start <= pos && pos < *end) else { return Ok(0); };
@@ -446,13 +518,57 @@ impl RemoteAudio {
             self.commit_if_complete(state);
         }
     }
-    fn cached_read(&self, pos: u64, out: &mut [u8]) -> usize {
-        let Ok(mut slot) = self.cached.lock() else { return 0; };
-        let Some(state) = slot.as_mut() else { return 0; };
-        match state.read_at(pos, out) {
-            Ok(n) => n,
-            Err(_) => { *slot = None; 0 }
+    // Keep the sparse file accessible during network I/O. A seek normally
+    // uses a range; if ranges are unavailable we can still consume an already
+    // open body up to the requested position, without a second HTTP request.
+    fn cached_read(&self, pos: u64, out: &mut [u8], cancelled: &AtomicBool) -> usize {
+        let pending = {
+            let Ok(mut slot) = self.cached.lock() else { return 0; };
+            let Some(state) = slot.as_mut() else { return 0; };
+            match state.read_at(pos, out) {
+                Ok(0) => {}
+                Ok(n) => return n,
+                Err(_) => { *slot = None; return 0; }
+            }
+            let Some(pending) = &state.continuation else { return 0; };
+            if state.covered.first() != Some(&(0, pos)) && !matches!(self.mode, RangeMode::Whole)
+                && self.refusal.get() != Some(&403) { return 0; }
+            pending.clone()
+        };
+        let Ok(mut block) = pending.lock() else { return 0; };
+        // The other reader may have just recorded this interval.
+        if cancelled.load(Ordering::Relaxed) { return 0; }
+        if pos < block.next || pos > block.end {
+            return self.cached.lock().ok()
+                .and_then(|mut slot| slot.as_mut()?.read_at(pos, out).ok()).unwrap_or(0);
         }
+        if block.next < pos {
+            let until = Instant::now() + MEDIA_IO_TIMEOUT;
+            let mut gap = vec![0; 32 * 1024];
+            while block.next < pos {
+                if cancelled.load(Ordering::Relaxed) || Instant::now() >= until { return 0; }
+                let size = gap.len().min((pos - block.next) as usize);
+                if self.read_body(&mut block, &mut gap[..size]) == 0 { return 0; }
+            }
+        }
+        self.read_body(&mut block, out)
+    }
+    fn read_body(&self, block: &mut BlockResponse, out: &mut [u8]) -> usize {
+        let size = out.len().min((block.end - block.next + 1) as usize);
+        let n = block.response.read(&mut out[..size]).unwrap_or(0);
+        if n > 0 {
+            self.record_bytes(block.next, &out[..n]);
+            block.next += n as u64;
+        }
+        // An interrupted body leaves the first missing byte to the ordinary
+        // range reader. Never publish an unreceived interval as cached.
+        if n == 0 || block.next > block.end {
+            block.next = block.end + 1;
+            if let Ok(mut slot) = self.cached.lock() && let Some(cache) = slot.as_mut() {
+                cache.continuation = None;
+            }
+        }
+        n
     }
     fn record_bytes(&self, pos: u64, bytes: &[u8]) {
         let Ok(mut slot) = self.cached.lock() else { return; };
@@ -587,11 +703,6 @@ impl Read for RangeSource {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
         if out.is_empty() || self.pos >= self.remote.length { return Ok(0); }
-        let cached = self.remote.cached_read(self.pos, out);
-        if cached > 0 {
-            self.pos += cached as u64;
-            return Ok(cached);
-        }
         let active = self.active.get_mut().map_err(|_| io::Error::other("Remote audio reader unavailable"))?;
         if active.as_ref().is_some_and(|block| self.pos > block.end || self.pos != block.next) { *active = None; }
         // A response can expire during playback or pause. Reopen at the first
@@ -602,16 +713,17 @@ impl Read for RangeSource {
             if retries > 0 {
                 std::thread::sleep(Duration::from_millis(100 * retries));
                 if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
-                // Read-ahead may have filled the hole while the request stalled.
-                let cached = self.remote.cached_read(self.pos, out);
-                if cached > 0 {
-                    self.pos += cached as u64;
-                    return Ok(cached);
-                }
+            }
+            // Read-ahead may have filled the hole while a request stalled.
+            let cached = self.remote.cached_read(self.pos, out, &self.cancelled);
+            if self.cancelled.load(Ordering::Relaxed) { return Err(io::Error::other("Audio stream cancelled")); }
+            if cached > 0 {
+                self.pos += cached as u64;
+                return Ok(cached);
             }
             if active.is_none() {
                 if let Some(&code) = self.remote.refusal.get() {
-                    self.remote.denied_read.store(code == 403, Ordering::Relaxed);
+                    self.remote.denied_read.store(true, Ordering::Relaxed);
                     return Err(io::Error::other(RangeError::Http(code).message()));
                 }
                 if SystemTime::now().duration_since(UNIX_EPOCH)
@@ -642,12 +754,17 @@ impl Read for RangeSource {
                     }
                     Err(RangeError::Http(code @ (401 | 403 | 407 | 429 | 451))) => {
                         let _ = self.remote.refusal.set(code);
-                        self.remote.denied_read.store(code == 403, Ordering::Relaxed);
-                        return Err(io::Error::other(RangeError::Http(code).message()));
+                        // Recheck the cache and any accepted body once. The
+                        // latched refusal prevents any further HTTP attempt.
+                        retries = 0;
+                        continue;
                     }
                     Err(error) => return Err(io::Error::other(error.message())),
                 };
                 if valid_range(&response, self.pos, end, Some(self.remote.length), self.remote.mode).is_none() {
+                    if matches!(self.remote.mode, RangeMode::Whole) {
+                        self.remote.transfer_failed.store(true, Ordering::Relaxed);
+                    }
                     return Err(io::Error::other("Remote audio response returned an invalid range"));
                 }
                 crate::catalog::playback_debug(format_args!("stage=stream_range start={} end={end} retries={retries} elapsed_ms={}", self.pos, started.elapsed().as_millis()));
@@ -700,7 +817,7 @@ impl MediaSource for RangeSource {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{io::{BufRead, BufReader, Write}, net::TcpListener, thread};
 
@@ -715,17 +832,25 @@ mod tests {
         assert!(!expired("https://other.invalid/v?expire=1700000000"));
     }
 
+    // Model an already probed stream so demuxer tests can exercise a
+    // refusal observed by read-ahead without opening a network connection.
+    pub(crate) fn cached_prefix(prefix: &[u8], length: u64, refusal: Option<u16>) -> RemoteAudio {
+        let mut cache = RangeCache::new().unwrap();
+        cache.record(0, prefix).unwrap();
+        let refused = OnceLock::new();
+        if let Some(code) = refusal { refused.set(code).unwrap(); }
+        RemoteAudio {
+            client: Client::new(), url: Url::parse("https://fixture.googlevideo.com/v?expire=1600000000").unwrap(),
+            user_agent: "Oryva test", length, mode: RangeMode::Header,
+            cached: Arc::new(Mutex::new(Some(cache))), mp4_index: Default::default(),
+            refusal: Arc::new(refused), expired_read: Default::default(), denied_read: Default::default(),
+            transfer_failed: Default::default(),
+        }
+    }
+
     #[test]
     fn expired_read_serves_cached_bytes_and_refusals_override_refresh() {
-        let mut cache = RangeCache::new().unwrap();
-        cache.record(0, b"ab").unwrap();
-        let remote = RemoteAudio {
-            client: Client::new(), url: Url::parse("https://fixture.googlevideo.com/v?expire=1600000000").unwrap(),
-            user_agent: "Oryva test", length: 12, mode: RangeMode::Header,
-            cached: Arc::new(Mutex::new(Some(cache))), mp4_index: Default::default(),
-            refusal: Default::default(), expired_read: Default::default(), denied_read: Default::default(),
-            transfer_failed: Default::default(),
-        };
+        let remote = cached_prefix(b"ab", 12, None);
         let mut reader = remote.open(Default::default());
         let mut bytes = [0; 2];
         reader.read_exact(&mut bytes).unwrap();
@@ -737,8 +862,10 @@ mod tests {
         assert!(!other.expired_read());
         other.refusal.set(403).unwrap();
         assert!(!remote.expired_read());
+        assert!(!remote.terminal_read());
         assert!(!remote.refresh_after_read(1000));
         assert!(reader.read(&mut bytes).unwrap_err().to_string().contains("HTTP 403"));
+        assert!(remote.terminal_read());
         assert!(!remote.refresh_after_read(0));
         assert!(remote.refresh_after_read(1000));
         assert!(!other.refresh_after_read(1000));
@@ -831,6 +958,8 @@ mod tests {
         assert_eq!(&bytes, b"efghijkl");
         reader.seek(SeekFrom::Start(1)).unwrap();
         assert!(reader.read(&mut bytes).unwrap_err().to_string().contains("HTTP 429"));
+        assert!(remote.rate_limited());
+        assert!(!remote.independent_reader().rate_limited());
         assert!(!remote.refresh_after_read(1000));
         server.join().unwrap();
     }
@@ -919,6 +1048,162 @@ mod tests {
         reader.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"def");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn youtube_readers_share_the_initial_response_across_the_probe_boundary() {
+        for partial in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/once", listener.local_addr().unwrap())).unwrap();
+            let bytes: Vec<u8> = (0..STARTUP_BYTES + BLOCK + 333).map(|i| (i % 251) as u8).collect();
+            let served = bytes.clone();
+            let (send, play) = std::sync::mpsc::channel();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                drop(listener); // No second request can succeed.
+                let headers = BufReader::new(&socket).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                assert!(headers.iter().any(|line| line.eq_ignore_ascii_case("range: bytes=0-")));
+                let len = served.len();
+                if partial {
+                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{len}\r\n", len - 1).unwrap();
+                } else {
+                    write!(socket, "HTTP/1.1 200 OK\r\n").unwrap();
+                }
+                write!(socket, "Content-Type: audio/mp4\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();
+                socket.write_all(&served[..STARTUP_BYTES as usize]).unwrap();
+                play.recv_timeout(Duration::from_secs(3)).expect("probe waited for the whole file");
+                socket.write_all(&served[STARTUP_BYTES as usize..]).unwrap();
+            });
+            let remote = RemoteAudio::probe_youtube(Client::builder().no_proxy().build().unwrap(),
+                url, "test", Some(bytes.len() as u64), &AtomicBool::new(false), MEDIA_IO_TIMEOUT).unwrap();
+            let mut reader = remote.open(Default::default());
+            let mut data = vec![0; STARTUP_BYTES as usize];
+            reader.read_exact(&mut data).unwrap();
+            assert_eq!(data, &bytes[..STARTUP_BYTES as usize]);
+            let mut parallel = remote.independent_reader().open(Default::default());
+            parallel.seek(SeekFrom::Start(STARTUP_BYTES)).unwrap();
+            let other = thread::spawn(move || {
+                let mut tail = Vec::new();
+                parallel.read_to_end(&mut tail).unwrap();
+                tail
+            });
+            send.send(()).unwrap();
+            reader.read_to_end(&mut data).unwrap();
+            assert_eq!(data, bytes);
+            assert_eq!(other.join().unwrap(), &bytes[STARTUP_BYTES as usize..]);
+            assert!(remote.cached.lock().unwrap().as_ref().unwrap().complete(remote.len()));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn seek_uses_the_open_body_when_the_server_ignores_or_refuses_ranges() {
+        for partial in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/seek", listener.local_addr().unwrap())).unwrap();
+            let bytes: Vec<_> = (0..160_000).map(|i| (i % 251) as u8).collect();
+            let served = bytes.clone();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                if partial {
+                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-159999/160000\r\n").unwrap();
+                } else {
+                    write!(socket, "HTTP/1.1 200 OK\r\n").unwrap();
+                }
+                write!(socket, "Content-Length: 160000\r\nConnection: close\r\n\r\n").unwrap();
+                socket.write_all(&served[..65_536]).unwrap();
+                if partial {
+                    let (mut denied, _) = listener.accept().unwrap();
+                    let headers = BufReader::new(&denied).lines().map(Result::unwrap)
+                        .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                    assert!(headers.iter().any(|line| line.eq_ignore_ascii_case("range: bytes=120000-159999")));
+                    write!(denied, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+                drop(listener);
+                socket.write_all(&served[65_536..]).unwrap();
+            });
+            let timeout = Duration::from_secs(1);
+            let client = Client::builder().no_proxy().timeout(timeout).build().unwrap();
+            let remote = RemoteAudio::probe_youtube(client, url, "test", Some(160_000),
+                &AtomicBool::new(false), timeout).unwrap();
+            // Prefetch may precede the decoder by much more than its I/O budget.
+            if partial { thread::sleep(timeout + Duration::from_millis(50)); }
+            let mut reader = remote.open(Default::default());
+            reader.seek(SeekFrom::Start(120_000)).unwrap();
+            let mut tail = Vec::new();
+            reader.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail, &bytes[120_000..]);
+            assert!(!remote.refresh_after_read(500));
+            assert!(!remote.terminal_read());
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut replay = Vec::new();
+            reader.read_to_end(&mut replay).unwrap();
+            assert_eq!(replay, bytes);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_youtube_response_resumes_at_first_missing_byte_and_latches_refusal() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/broken", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&socket).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                if attempt == 0 {
+                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-69999/70000\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n").unwrap();
+                    socket.write_all(&vec![42; 66000]).unwrap();
+                } else {
+                    assert!(headers.iter().any(|line| line.eq_ignore_ascii_case("range: bytes=66000-69999")));
+                    write!(socket, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+        });
+        let remote = RemoteAudio::probe_youtube(Client::builder().no_proxy().build().unwrap(),
+            url.clone(), "test", None, &AtomicBool::new(false), MEDIA_IO_TIMEOUT).unwrap();
+        let mut reader = remote.open(Default::default());
+        let mut data = Vec::new();
+        assert!(reader.read_to_end(&mut data).unwrap_err().to_string().contains("HTTP 403"));
+        assert_eq!(data, vec![42; 66000]);
+        assert_eq!(remote.refused_url(), Some(&url));
+        assert!(remote.refresh_after_read(100));
+        assert!(!remote.refresh_after_read(0));
+        assert!(reader.read(&mut [0]).unwrap_err().to_string().contains("HTTP 403"));
+        assert!(!remote.cached.lock().unwrap().as_ref().unwrap().complete(remote.len()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn youtube_open_rejects_mismatched_metadata_and_never_retries_refusals() {
+        for (status, range, hint) in [
+            (200, "", 7),
+            (200, "Content-Range: bytes 0-5/6\r\n", 6),
+            (206, "Content-Range: bytes 1-6/7\r\n", 7),
+            (206, "Content-Range: bytes 0-6/7\r\n", 7),
+            (206, "Content-Range: bytes 0-5/67108865\r\n", 6),
+            (403, "", 6), (429, "", 6),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/invalid", listener.local_addr().unwrap())).unwrap();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                write!(socket, "HTTP/1.1 {status} Test\r\n{range}Content-Length: 6\r\nConnection: close\r\n\r\nID3abc").unwrap();
+            });
+            let error = RemoteAudio::probe_youtube(Client::builder().no_proxy().build().unwrap(),
+                url, "test", Some(hint), &AtomicBool::new(false), MEDIA_IO_TIMEOUT).err().unwrap();
+            if status >= 400 { assert_eq!(error, format!("Remote audio range: HTTP {status}")); }
+            else { assert!(error.contains("verified byte ranges")); }
+            server.join().unwrap();
+        }
     }
 
     #[test]

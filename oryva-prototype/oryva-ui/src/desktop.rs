@@ -11,7 +11,7 @@ use oryva_core::{
     player_state::{PlayerEffect, PlayerState, SavedPlayer, Status},
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
 };
-use oryva_platform::catalog::{AudioFile, Catalog};
+use oryva_platform::catalog::{AudioFile, AudioRecovery, Catalog, is_rate_limited as rate_limited};
 
 // Bound outstanding blocking requests across rapid track switches. Do not
 // join a losing HTTP worker on the path to the first audio sample.
@@ -21,9 +21,9 @@ fn report_progress(progress: &AtomicU8, percent: u8) {
 
 fn race_audio<T: Send + 'static>(
     cancelled: &AtomicBool,
-    direct: impl FnOnce(Arc<AtomicBool>) -> Option<T> + Send + 'static,
-    server: impl FnOnce(Arc<AtomicBool>) -> Option<T> + Send + 'static,
-) -> Option<T> {
+    direct: impl FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
+    server: impl FnOnce(Arc<AtomicBool>) -> Result<Option<T>, String> + Send + 'static,
+) -> Option<Result<T, String>> {
     use std::sync::atomic::AtomicUsize;
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     struct Permit;
@@ -32,8 +32,8 @@ fn race_audio<T: Send + 'static>(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let (send, receive) = mpsc::sync_channel(2);
-    let jobs: [Box<dyn FnOnce(Arc<AtomicBool>) -> Option<T> + Send>; 2] =
-        [Box::new(direct), Box::new(server)];
+    let jobs: [Box<dyn FnOnce(Arc<AtomicBool>) -> Result<Option<T>, String> + Send>; 2] =
+        [Box::new(move |stop| direct(stop).map(Some)), Box::new(server)];
     for (name, job) in ["direct", "server"].into_iter().zip(jobs) {
         if cancelled.load(Ordering::Relaxed) { break; }
         let previous = ACTIVE.fetch_add(1, Ordering::Relaxed);
@@ -43,25 +43,78 @@ fn race_audio<T: Send + 'static>(
         let send = send.clone();
         let _ = std::thread::Builder::new().name(format!("oryva-resolve-{name}")).spawn(move || {
             let _permit = permit;
-            if !stop.load(Ordering::Relaxed) && let Some(audio) = job(stop) {
-                let _ = send.send((name, audio));
+            if !stop.load(Ordering::Relaxed) {
+                let _ = send.send((name, job(stop)));
             }
         });
     }
     drop(send);
+    let mut failure = None;
     let winner = loop {
         if cancelled.load(Ordering::Relaxed) { break None; }
         match receive.recv_timeout(Duration::from_millis(25)) {
-            Ok((name, audio)) => {
+            Ok((name, Ok(Some(audio)))) => {
                 playback_debug(format_args!("stage=resolver_winner source={name}"));
-                break Some(audio);
+                break Some(Ok(audio));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            Ok((_, Err(error))) if rate_limited(&error) => break Some(Err(error)),
+            Ok(("direct", Err(error))) => failure = Some(Err(error)),
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break failure,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
     stop.store(true, Ordering::Relaxed);
     winner
+}
+
+// On recovery both sources must supply a verified complete file. Keep the
+// authenticated lookup on its owner-checked worker, with the same cancellation
+// and five-second deadline as first play.
+fn resolve_audio(
+    catalog: Catalog, track: Track, quality: oryva_core::player_state::AudioQuality,
+    account: Option<(mpsc::Sender<crate::account::Command>, String)>,
+    recovery: Option<AudioRecovery>, cancelled: Arc<AtomicBool>, progress: Arc<AtomicU8>,
+) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+    let public = {
+        let catalog = catalog.clone();
+        let track = track.clone();
+        let recovery = recovery.clone();
+        let progress = progress.clone();
+        move |stop: Arc<AtomicBool>| match &recovery {
+            Some(previous) => catalog.recover_track_audio_with_progress(&track, quality, &stop, &progress, previous),
+            None => catalog.playable_track_audio_with_progress(&track, quality, &stop, &progress),
+        }
+    };
+    if let Some((commands, owner)) = account
+        && let Some(id) = oryva_platform::catalog::youtube_video_id(&track.id) {
+        let video_id = id.to_owned();
+        let server = move |stop: Arc<AtomicBool>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (result, response) = mpsc::sync_channel(1);
+            if commands.send(crate::account::Command::PlaybackUrl {
+                owner, video_id, deadline, cancelled: stop.clone(), result,
+            }).is_err() { return Ok(None); }
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match response.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(Some(stream))) => {
+                        let audio = match &recovery {
+                            Some(previous) => catalog.recover_liner_audio(&stream, track.duration_ms, &stop, &progress, previous),
+                            None => catalog.download_liner_audio_with_progress(&stream, track.duration_ms, &stop, Some(&progress)),
+                        };
+                        return audio.map(Some);
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ => break,
+                }
+            }
+            Ok(None)
+        };
+        if let Some(result) = race_audio(&cancelled, public.clone(), server) { return result; }
+    }
+    if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+    public(cancelled)
 }
 
 #[test]
@@ -75,11 +128,25 @@ fn media_race_does_not_wait_for_a_stalled_source() {
             std::thread::sleep(Duration::from_millis(5));
         }
         done.send(stop.load(Ordering::Relaxed)).unwrap();
-        None
-    }, move |_| { ready.recv().unwrap(); Some(42) });
-    assert_eq!(winner, Some(42));
+        Err("cancelled".into())
+    }, move |_| { ready.recv().unwrap(); Ok(Some(42)) });
+    assert_eq!(winner, Some(Ok(42)));
     assert!(finished.recv_timeout(Duration::from_secs(1)).unwrap());
 }
+
+#[test]
+fn media_race_preserves_a_terminal_error_and_does_not_repeat_the_public_chain() {
+    let active = AtomicBool::new(false);
+    let result = race_audio::<u8>(&active, |_| Err("Remote audio range: HTTP 403".into()),
+        |_| Err("Oryva server playback: HTTP 502".into()));
+    assert_eq!(result, Some(Err("Remote audio range: HTTP 403".into())));
+    let result = race_audio::<u8>(&active, |_| Err("YouTube direct audio: HTTP 403".into()),
+        |_| Err("Oryva server playback: HTTP 429".into()));
+    assert_eq!(result, Some(Err("Oryva server playback: HTTP 429".into())));
+    active.store(true, Ordering::Relaxed);
+    assert!(race_audio::<u8>(&active, |_| panic!("cancelled"), |_| panic!("cancelled")).is_none());
+}
+
 use oryva_platform::audio_cache::AudioCache;
 use oryva_platform::catalog::playback_debug;
 use oryva_platform::streaming::StreamingPlayer;
@@ -310,11 +377,12 @@ pub struct Desktop {
     output_monitor: oryva_platform::output_device::OutputDeviceMonitor,
     reopen_output: bool,
     output_retried: bool,
-    // Some consumes the single expiry retry for this load; retain history intent.
+    // Some consumes the single source refresh for this load; retain history intent.
     source_retry_new_history: Option<bool>,
     failed_load: Option<u64>,
     consecutive_failures: usize,
-    range_recovery: Option<(u8, Instant)>,
+    range_recovery: Option<RangeRecovery>,
+    pub(crate) playback_diagnostics: PlaybackDiagnostics,
     last_unmuted_volume: Option<f32>,
     pub sidebar_expanded: bool,
     pub liked_view: i32,
@@ -422,6 +490,47 @@ struct AudioDownload {
     progress: Arc<AtomicU8>,
 }
 
+struct RangeRecovery {
+    progress: u8,
+    since: Instant,
+    source: AudioRecovery,
+}
+
+// Included only in the user-initiated connectivity export. Do not retain
+// errors, URLs, track IDs or titles. Reset when the account changes.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlaybackDiagnostics {
+    range_403: u32,
+    resumed_after_403: u32,
+    recovery_timeouts: u32,
+    failed_loads: u32,
+    failures_with_403: u32,
+    failures_with_502: u32,
+    rate_limits: u32,
+    #[serde(skip)]
+    awaiting_pcm: bool,
+}
+
+impl PlaybackDiagnostics {
+    fn denied_range(&mut self) {
+        self.range_403 += 1;
+        self.awaiting_pcm = true;
+    }
+
+    fn started(&mut self) {
+        if std::mem::take(&mut self.awaiting_pcm) { self.resumed_after_403 += 1; }
+    }
+
+    fn failed(&mut self, error: &str) {
+        self.awaiting_pcm = false;
+        self.failed_loads += 1;
+        self.failures_with_403 += u32::from(error.contains("HTTP 403"));
+        self.failures_with_502 += u32::from(error.contains("HTTP 502"));
+        self.rate_limits += u32::from(rate_limited(error));
+    }
+}
+
 // Blocking media requests cannot always be interrupted while waiting for
 // headers or a socket read. Retire cancelled workers immediately, but retain
 // their receivers until completion to bound resource use during rapid skips.
@@ -499,6 +608,7 @@ impl Desktop {
                 failed_load: None,
                 consecutive_failures: 0,
                 range_recovery: None,
+                playback_diagnostics: Default::default(),
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                 providers: Default::default(),
@@ -559,6 +669,7 @@ impl Desktop {
             failed_load: None,
             consecutive_failures: 0,
             range_recovery: None,
+            playback_diagnostics: Default::default(),
             last_unmuted_volume: None,
             player,
             catalog,
@@ -652,6 +763,7 @@ impl Desktop {
         self.youtube = None;
         self.session_storage = Some(SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.clone()))?);
         self.player_owner = Some(owner);
+        self.playback_diagnostics = Default::default();
         self.last_unmuted_volume = None;
         Ok(true)
     }
@@ -660,6 +772,7 @@ impl Desktop {
         let saved = self.save_session(expanded);
         self.session_storage = None;
         self.player_owner = None;
+        self.playback_diagnostics = Default::default();
         self.audio_cache = None;
         self.downloads = None;
         self.youtube = None;
@@ -1050,11 +1163,18 @@ impl Desktop {
                     }
                     self.audio_progress.store(100, Ordering::Relaxed);
                     self.player.set_status(Status::Playing, None);
-                    self.consecutive_failures = 0;
+                    self.playback_diagnostics.started();
+                    // A playable prefix alone does not end a run of failed
+                    // streams. A completed track or a manual load starts fresh.
+                    if !self.remote_file.as_ref().is_some_and(|file| file.is_streaming()) {
+                        self.consecutive_failures = 0;
+                    }
                     playback_debug(format_args!("stage=playing session={} duration_ms={:.0}", self.player.queue().session(), self.player.duration_ms));
                 } else if audio.finished() {
                     self.failed_load = Some(self.player.queue().session());
-                    self.player.set_status(Status::Error, Some("Audio ended before the first samples".into()));
+                    let error = "Audio ended before the first samples";
+                    self.playback_diagnostics.failed(error);
+                    self.player.set_status(Status::Error, Some(error.into()));
                 }
             }
         }
@@ -1067,6 +1187,7 @@ impl Desktop {
             self.player.position_ms = audio.position().as_millis() as f64;
             if audio.failed() {
                 let device = audio.output_failed();
+                let limited = audio.rate_limited();
                 let submitted = audio.submitted_ms();
                 if audio.needs_source_refresh() && self.refresh_audio_source(false) { return; }
                 if device && !self.output_retried && submitted > 0
@@ -1081,8 +1202,12 @@ impl Desktop {
                 }
                 self.checkpoint_history(true, true, false);
                 self.retire_audio();
-                let message = if device { "Audio output failed" } else { "Could not read or decode audio" };
-                if !device && self.player.status != Status::Paused && submitted == 0 {
+                let message = if device { "Audio output failed" }
+                    else if limited { oryva_platform::streaming::RATE_LIMITED_SOURCE }
+                    else { "Could not read or decode audio" };
+                self.playback_diagnostics.failed(message);
+                if limited { self.cancel_prefetch(); }
+                if !limited && !device && self.player.status != Status::Paused && submitted == 0 {
                     self.failed_load = Some(self.player.queue().session());
                 }
                 self.player.set_status(Status::Error, Some(message.into()));
@@ -1122,7 +1247,9 @@ impl Desktop {
         if session != queue.session() || self.player.status != Status::Error { return false; }
         let failures = self.consecutive_failures + 1;
         // A provider outage should not consume an entire playlist.
-        let stop = failures >= 3 && self.player.error.as_deref().is_some_and(oryva_platform::catalog::youtube_unplayable);
+        let stop = self.player.error.as_deref().is_some_and(rate_limited)
+            || (failures >= 3 && (queue.current().is_some_and(|track| oryva_platform::catalog::youtube_video_id(&track.id).is_some())
+                || self.player.error.as_deref().is_some_and(|error| error.contains("HTTP 403") || error == "Audio recovery timed out")));
         if advance && !stop && failures < queue.entries().len()
             && queue.next_index(false).is_some_and(|next| next != queue.cursor()) {
             self.skip_without_refill(true, false);
@@ -1229,7 +1356,7 @@ impl Desktop {
             PlayerEffect::Seek(position) => {
                 if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
                     if self.player.duration_ms > 0.0 {
-                        let _ = audio.seek((position / self.player.duration_ms) as f32);
+                        audio.seek_to_ms(position as u64);
                     }
                 }
             }
@@ -1385,7 +1512,11 @@ impl Desktop {
         self.source_retry_new_history = Some(new_history);
         self.audio_progress = Arc::new(AtomicU8::new(5));
         self.range_recovery = self.audio.as_ref().is_some_and(|audio| audio.range_denied())
-            .then(|| (5, Instant::now()));
+            .then(|| RangeRecovery {
+                progress: 5, since: Instant::now(),
+                source: self.remote_file.as_ref().map(|file| file.recovery(self.player.position_ms as u64)).unwrap_or_default(),
+            });
+        if self.range_recovery.is_some() { self.playback_diagnostics.denied_range(); }
         playback_debug(format_args!("stage=stream_refresh session={session} position_ms={:.0}", self.player.position_ms));
         if let Some(audio) = &self.audio { self.history.restarted_output(audio.submitted_ms()); }
         self.retire_audio();
@@ -1418,11 +1549,9 @@ impl Desktop {
                 audio.set_effects(prefs.is_eq_enabled, &prefs.eq_gains, prefs.is_reverb_enabled, prefs.reverb_level as f32);
                 audio.set_rate(prefs.playback_rate as f32, prefs.pitch_semitones as f32, prefs.is_pitch_linked);
                 let duration = audio.duration().as_millis() as f64;
-                if duration > 0.0 {
-                    self.player.duration_ms = duration;
-                    if (self.player.position_ms - pending.position_ms).abs() > 0.5 {
-                        let _ = audio.seek((self.player.position_ms / duration) as f32);
-                    }
+                if duration > 0.0 { self.player.duration_ms = duration; }
+                if (self.player.position_ms - pending.position_ms).abs() > 0.5 {
+                    audio.seek_to_ms(self.player.position_ms as u64);
                 }
                 if pending.new_history {
                     if let Some(track) = self.player.queue().current().cloned() {
@@ -1439,9 +1568,10 @@ impl Desktop {
             Err(error) => {
                 if error == oryva_platform::streaming::EXPIRED_PROGRESSIVE_SOURCE
                     && self.refresh_audio_source(pending.new_history) { return; }
+                self.playback_diagnostics.failed(&error);
                 self.history.update(0, true, true, false);
                 playback_debug(format_args!("stage=device_failed session={session} error={error}"));
-                if ["open audio:", "probe audio:", "no supported audio track", "unsupported audio sample rate",
+                if !rate_limited(&error) && ["open audio:", "probe audio:", "no supported audio track", "unsupported audio sample rate",
                     "read audio packet:", "decode audio packet:", "No decodable audio samples found",
                     oryva_platform::streaming::EXPIRED_PROGRESSIVE_SOURCE].iter().any(|prefix| error.starts_with(prefix)) {
                     self.failed_load = Some(session);
@@ -1473,7 +1603,7 @@ impl Desktop {
     fn maybe_prefetch_audio(&mut self) {
         if self.player.status != Status::Playing || self.catalog.is_none() ||
             self.audio_fixture.is_some() || self.audio_request.is_some() ||
-            self.audio_downloads.active.is_some() { return; }
+            self.audio_downloads.active.is_some() || self.audio.as_ref().is_some_and(StreamingPlayer::failed) { return; }
         let queue = self.player.queue();
         let next = queue.next_index(true).and_then(|index| queue.entries().get(index as usize))
             .filter(|track| queue.current().is_some_and(|current| current.id != track.id))
@@ -1517,7 +1647,7 @@ impl Desktop {
 
     fn spawn_audio_download(&self, session: u64, track: Track, progress: Arc<AtomicU8>) -> Result<AudioDownload, String> {
         let id = track.id.clone();
-        let retry_without_ranges = session != 0 && self.range_recovery.is_some();
+        let recovery = self.range_recovery.as_ref().filter(|_| session != 0).map(|retry| retry.source.clone());
         let catalog = self.catalog.clone();
         let account = self.account_commands.clone().zip(self.player_owner.clone());
         let account_first = self.youtube_account_first(&id);
@@ -1538,16 +1668,25 @@ impl Desktop {
         std::thread::Builder::new().name("oryva-audio-fetch".into()).spawn(move || {
             let started = Instant::now();
             playback_debug(format_args!("stage=fetch session={session} track={id:?} quality={quality:?}"));
-            let cached = downloads.as_ref().and_then(|files| crate::downloads::get(files, &id, quality))
-                .or_else(|| cache.as_ref().and_then(|cache| {
-                cache.get_playable(&id, quality).or_else(|| {
-                    // The direct YouTube AAC path currently falls back from
-                    // High to Standard. Reuse that actual-quality cache entry.
-                    if quality == oryva_core::player_state::AudioQuality::High && oryva_platform::catalog::youtube_video_id(&id).is_some() {
-                        cache.get_playable(&id, oryva_core::player_state::AudioQuality::Standard)
-                    } else { None }
+            let recovering = recovery.is_some();
+            let cached = if let Some(previous) = &recovery {
+                // Prefer any local quality that decodes at the resume point.
+                [downloads.as_ref(), cache.as_ref()].into_iter().flatten().find_map(|files| {
+                    std::iter::once(quality)
+                        .chain(crate::downloads::QUALITIES.into_iter().filter(|q| *q != quality))
+                        .find_map(|q| previous.cached_audio(files, &id, q))
                 })
-            }));
+            } else {
+                downloads.as_ref().and_then(|files| crate::downloads::get(files, &id, quality))
+                    .or_else(|| cache.as_ref().and_then(|cache| {
+                        cache.get_playable(&id, quality).or_else(|| {
+                            // High can resolve to a Standard AAC cache entry.
+                            if quality == oryva_core::player_state::AudioQuality::High && oryva_platform::catalog::youtube_video_id(&id).is_some() {
+                                cache.get_playable(&id, oryva_core::player_state::AudioQuality::Standard)
+                            } else { None }
+                        })
+                    }))
+            };
             playback_debug(format_args!("stage=cache session={session} track={id:?} hit={} elapsed_ms={}", cached.is_some(), started.elapsed().as_millis()));
             if cached.is_some() { report_progress(&worker_progress, 85); }
             if flag.load(Ordering::Relaxed) {
@@ -1557,78 +1696,48 @@ impl Desktop {
             let mut store_quality = None;
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
-                (None, Some(catalog)) if retry_without_ranges => {
-                    // Both account resolvers return range streams. A successful
-                    // probe can still fail again at the original byte offset.
-                    catalog.download_audio_with_quality_and_progress(&id, quality, &flag, &worker_progress)
-                        .map(|(audio, actual)| {
-                            store_quality = Some(actual);
-                            audio
-                        })
-                }
                 (None, Some(catalog)) => {
                     // Preserve explicit account-first playback before racing
                     // independent Oryva and public direct media resolvers.
-                    let linked = youtube.as_ref().and_then(|access|
-                        catalog.linked_youtube_audio_with_progress(access, &id, quality, &flag, Some(worker_progress.as_ref())));
-                    let direct = if let Some((audio, _)) = linked {
-                        Some(audio)
-                    } else if session != 0 && account.is_some() && oryva_platform::catalog::youtube_video_id(&id).is_some() {
-                        // Account-first: an authorized YouTube account stream
-                        // wins over the public direct fallback.
+                    let preferred = || -> Result<Option<AudioFile>, String> {
+                        if recovery.is_some() || session == 0 || oryva_platform::catalog::youtube_video_id(&id).is_none() {
+                            return Ok(None);
+                        }
+                        if let Some(access) = &youtube {
+                            match catalog.try_linked_youtube_audio(access, &id, quality, &flag, Some(&worker_progress)) {
+                                Ok((audio, _)) => return Ok(Some(audio)),
+                                Err(error) if rate_limited(&error) || flag.load(Ordering::Relaxed) => return Err(error),
+                                Err(_) => {}
+                            }
+                        }
                         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
-                        let account_stream = account.as_ref().filter(|_| account_first).and_then(|(_, owner)|
-                            catalog.youtube_account_stream_with_progress(owner, &track, quality, &flag, Some(worker_progress.as_ref())));
-                        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
-                        let account_stream: Option<AudioFile> = None;
-                        account_stream
-                    } else { None };
-                    if let Some(audio) = direct { Ok(audio) } else {
-                    let resolved = account.filter(|_| session != 0 && !flag.load(Ordering::Relaxed)).and_then(|(commands, owner)| {
-                        let video_id = oryva_platform::catalog::youtube_video_id(&id)?;
-                        let video_id = video_id.to_owned();
-                        let public = catalog.clone();
-                        let candidate = track.clone();
-                        let server = catalog.clone();
-                        let duration = track.duration_ms;
-                        let race_progress = worker_progress.clone();
-                        let direct_progress = race_progress.clone();
-                        let server_progress = race_progress;
-                        race_audio(&flag,
-                            move |stop| public.prefetch_track_audio_with_progress(&candidate, quality, &stop, &direct_progress).ok(),
-                            move |stop| {
-                                let deadline = Instant::now() + Duration::from_secs(5);
-                                let (result, response) = mpsc::sync_channel(1);
-                                commands.send(crate::account::Command::PlaybackUrl {
-                                    owner, video_id, deadline, cancelled: stop.clone(), result,
-                                }).ok()?;
-                                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                                    match response.recv_timeout(Duration::from_millis(50)) {
-                                        Ok(Ok(Some(stream))) => return server.download_liner_audio_with_progress(
-                                            &stream, duration, &stop, Some(&server_progress)).ok(),
-                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                        _ => break,
-                                    }
-                                }
-                                None
-                            })
-                    });
-                    resolved.map(Ok).unwrap_or_else(|| {
-                        if session == 0 { catalog.prefetch_track_audio_with_progress(&track, quality, &flag, &worker_progress) }
-                        else { catalog.playable_track_audio_with_progress(&track, quality, &flag, &worker_progress) }
-                    })
-                        .map(|(audio, retrieved_quality)| {
+                        if let Some((_, owner)) = account.as_ref().filter(|_| account_first) {
+                            match catalog.try_youtube_account_stream(owner, &track, quality, &flag, Some(&worker_progress)) {
+                                Ok(audio) => return Ok(Some(audio)),
+                                Err(error) if rate_limited(&error) || flag.load(Ordering::Relaxed) => return Err(error),
+                                Err(_) => {}
+                            }
+                        }
+                        Ok(None)
+                    };
+                    preferred().and_then(|direct| {
+                        if let Some(audio) = direct { return Ok(audio); }
+                        let resolved = if session == 0 {
+                            catalog.prefetch_track_audio_with_progress(&track, quality, &flag, &worker_progress)
+                        } else {
+                            resolve_audio(catalog, track, quality, account, recovery, flag.clone(), worker_progress.clone())
+                        };
+                        resolved.map(|(audio, retrieved_quality)| {
                             store_quality = Some(retrieved_quality);
                             audio
                         })
-                    }
+                    })
                 }
                 (None, None) => Err("Audio is unavailable offline".into()),
             };
             let audio = audio.or_else(|error| {
-                use oryva_core::player_state::AudioQuality;
-                let fallback = cache.as_ref().filter(|_| !flag.load(Ordering::Relaxed)).and_then(|cache| {
-                    [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low].into_iter()
+                let fallback = cache.as_ref().filter(|_| !recovering && !flag.load(Ordering::Relaxed)).and_then(|cache| {
+                    crate::downloads::QUALITIES.into_iter()
                         .filter(|candidate| *candidate != quality)
                         .find_map(|candidate| cache.get_playable(&id, candidate))
                 });
@@ -1690,6 +1799,7 @@ impl Desktop {
                 }
                 Err(error) => {
                     eprintln!("Remote playback: {error}");
+                    self.playback_diagnostics.failed(&error);
                     if self.source_retry_new_history == Some(false) { self.history.update(0, true, true, false); }
                     // Account prompts and provider throttling require user action or time.
                     if !rate_limited(&error) && !error.contains("LOGIN_REQUIRED") && error != "Audio load cancelled" {
@@ -1699,13 +1809,15 @@ impl Desktop {
                 }
             }
         }
-        if let Some((previous, since)) = self.range_recovery
-            && self.player.status == Status::Loading {
-            let percent = self.audio_loading_percent();
-            if percent > previous {
-                self.range_recovery = Some((percent, Instant::now()));
-            } else if since.elapsed() >= RANGE_RECOVERY_IDLE {
+        if let Some(recovery) = &mut self.range_recovery && self.player.status == Status::Loading {
+            let percent = self.audio_progress.load(Ordering::Relaxed);
+            if recovery.source.take_progress() || percent > recovery.progress {
+                recovery.progress = percent;
+                recovery.since = Instant::now();
+            } else if recovery.since.elapsed() >= RANGE_RECOVERY_IDLE {
                 self.cancel_audio_request();
+                self.playback_diagnostics.recovery_timeouts += 1;
+                self.playback_diagnostics.failed("Audio recovery timed out");
                 if self.source_retry_new_history == Some(false) { self.history.update(0, true, true, false); }
                 self.failed_load = Some(self.player.queue().session());
                 self.player.set_status(Status::Error, Some("Audio recovery timed out".into()));
@@ -1729,6 +1841,7 @@ impl Desktop {
 
     fn cancel_audio_request(&mut self) {
         self.range_recovery = None;
+        self.playback_diagnostics.awaiting_pcm = false;
         if let Some(pending) = self.audio_opening.take() { self.audio_lifecycle.cancel(pending); }
         self.audio_request = None;
         self.adopted_prefetch = None;
@@ -1806,6 +1919,81 @@ mod audio_download_tests {
     }
 
     #[test]
+    #[ignore = "requires a configured output device (CI uses ALSA null)"]
+    fn actual_output_transport_desktop_recovers_prefetched_audio_without_advancing() {
+        use oryva_platform::catalog::audio_test_fixtures::{denied_stream_and_replacement, recovery_track};
+        for (start_ms, seek) in [(0, false), (0, true), (7_500, false)] {
+            let (catalog, file, server) = denied_stream_and_replacement();
+            let mut desktop = Desktop::open(Path::new("."), None, false, Some(catalog), false).unwrap();
+            desktop.player.preferences.autoplay_similar = false;
+            desktop.player_owner = Some("fixture:listener".into());
+            desktop.history = crate::playback_history::Recorder::in_memory();
+            let track = recovery_track();
+            // Supply a completed look-ahead. Everything from adoption through
+            // device teardown, re-resolution, and PCM runs via Desktop::tick.
+            let (sender, _) = start(&mut desktop.audio_downloads, 0);
+            desktop.prefetch = Some(Prefetch {
+                id: track.id.clone(), quality: desktop.player.preferences.audio_quality,
+                download: desktop.audio_downloads.active.take().unwrap(),
+            });
+            sender.send(Ok(Arc::new(file))).unwrap();
+            drop(sender);
+            let next = Track { id: "local:next".into(), ..Default::default() };
+            desktop.play_tracks_at(vec![track.clone(), next], 0, "test", f64::from(start_ms));
+            let session = desktop.player.queue().session();
+            assert!(desktop.adopted_prefetch.is_some());
+            let mut saw_pcm = false;
+            let mut interrupted = None;
+            let mut playback_id = None;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                desktop.tick(true);
+                assert!(!desktop.handle_failed_load(true), "{:?}", desktop.player.error);
+                assert_ne!(desktop.player.status, Status::Error, "{:?}", desktop.player.error);
+                assert_eq!(desktop.player.queue().session(), session);
+                assert_eq!(desktop.player.queue().current().unwrap().id, track.id);
+                assert_eq!(desktop.player.queue().entries()[1].id, "local:next");
+                if let Some(report) = desktop.history.active_report() {
+                    let original = playback_id.get_or_insert_with(|| report.playback_id.clone());
+                    assert_eq!(&report.playback_id, original);
+                    assert_eq!(report.track.id, track.id);
+                    assert_eq!(report.loop_count, 0);
+                }
+                if !saw_pcm && desktop.player.status == Status::Playing && desktop.player.position_ms >= 300.0 {
+                    saw_pcm = true;
+                    if seek { desktop.seek(0.5); }
+                }
+                if desktop.range_recovery.is_some() {
+                    assert!(saw_pcm || start_ms > 0);
+                    assert_eq!(desktop.player.status, Status::Loading);
+                    interrupted = Some((desktop.player.position_ms as u64, desktop.history.active_report().unwrap().played_ms));
+                }
+                if desktop.playback_diagnostics.resumed_after_403 == 1
+                    && desktop.audio.as_ref().is_some_and(|audio| audio.submitted_ms() >= 400) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "desktop did not resume: {:?}", desktop.player.status);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (at, prior_pcm) = interrupted.expect("missing recovery transition");
+            if seek || start_ms > 0 { assert_eq!(at, 7_500); } else { assert!((3_500..4_100).contains(&at)); }
+            if start_ms > 0 { assert_eq!(prior_pcm, 0); }
+            let audio = desktop.audio.as_ref().unwrap();
+            assert!(audio.output_active());
+            let played = desktop.history.active_report().unwrap().played_ms - prior_pcm;
+            // The decoder can advance one 144 ms WAV packet between UI reads.
+            assert!((desktop.player.position_ms as u64).abs_diff(at + played) <= 144);
+            assert!(played.abs_diff(audio.submitted_ms()) <= 144);
+            assert!(!desktop.remote_file.as_ref().unwrap().is_streaming());
+            assert_eq!(desktop.source_retry_new_history, Some(false));
+            assert_eq!(desktop.playback_diagnostics.range_403, 1);
+            assert_eq!(desktop.playback_diagnostics.failed_loads, 0);
+            assert_eq!(server.join().unwrap().len(), 5);
+            println!("DESKTOP_AUDIO_RECOVERY_OK start_ms={start_ms} seek={seek} resume_ms={at} session_unchanged=true history_unchanged=true pcm=true");
+        }
+    }
+
+    #[test]
     fn loading_progress_is_monotonic_and_reserves_full_for_playback() {
         let progress = AtomicU8::new(3);
         report_progress(&progress, 42);
@@ -1838,18 +2026,58 @@ mod audio_download_tests {
     }
 
     #[test]
-    fn youtube_unplayable_stops_automatic_skips_at_three() {
-        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
-        let tracks = (0..8).map(|i| Track { id: format!("yt:abcdefghij{i}"), ..Default::default() }).collect();
-        desktop.play_tracks(tracks, 0, "test");
-        for expected in [1, 2, 2] {
-            desktop.failed_load = Some(desktop.player.queue().session());
-            desktop.player.set_status(Status::Error, Some("YouTube direct player: UNPLAYABLE (no supported direct audio)".into()));
-            assert!(desktop.handle_failed_load(true));
-            assert_eq!(desktop.player.queue().cursor(), expected);
+    fn youtube_outages_stop_automatic_skips_at_three() {
+        for error in [
+            "YouTube direct player: UNPLAYABLE (no supported direct audio)",
+            "YouTube direct audio: HTTP 403; Oryva YouTube audio: HTTP 502; Invidious audio: HTTP 403",
+            "Audio recovery timed out",
+        ] {
+            let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+            let tracks = (0..8).map(|i| Track { id: format!("yt:abcdefghij{i}"), ..Default::default() }).collect();
+            desktop.play_tracks(tracks, 0, "test");
+            for expected in [1, 2, 2] {
+                desktop.failed_load = Some(desktop.player.queue().session());
+                desktop.player.set_status(Status::Error, Some(error.into()));
+                assert!(desktop.handle_failed_load(true));
+                assert_eq!(desktop.player.queue().cursor(), expected);
+            }
+            assert_eq!(desktop.player.status, Status::Error);
+            assert!(!desktop.handle_failed_load(true));
         }
+    }
+
+    #[test]
+    fn rate_limited_prefetch_neither_relaunches_nor_skips_the_track() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let tracks = ["yt:abcdefghij1", "yt:abcdefghij2"].map(|id| Track { id: id.into(), ..Default::default() });
+        desktop.play_tracks(tracks.to_vec(), 0, "test");
+        desktop.player.set_status(Status::Loading, None);
+        let session = desktop.player.queue().session();
+        let (sender, _) = start(&mut desktop.audio_downloads, session);
+        desktop.adopted_prefetch = Some((session, Instant::now()));
+        sender.send(Err("Remote audio range: HTTP 429".into())).unwrap();
+        desktop.poll_audio_download();
         assert_eq!(desktop.player.status, Status::Error);
         assert!(!desktop.handle_failed_load(true));
+        assert!(desktop.audio_request.is_none() && desktop.audio_downloads.active.is_none());
+        assert_eq!(desktop.player.queue().cursor(), 0);
+    }
+
+    #[test]
+    fn playback_export_counts_resumed_pcm_once_and_contains_no_failure_text() {
+        let mut counters = PlaybackDiagnostics::default();
+        counters.denied_range();
+        assert_eq!(counters.resumed_after_403, 0);
+        counters.started();
+        counters.started();
+        counters.denied_range();
+        counters.failed("HTTP 403; HTTP 502; https://example.invalid/synthetic?track=fixture");
+        counters.started();
+        counters.failed("Remote audio range: HTTP 429");
+        assert_eq!(serde_json::to_value(counters).unwrap(), serde_json::json!({
+            "range403": 2, "resumedAfter403": 1, "recoveryTimeouts": 0, "failedLoads": 2,
+            "failuresWith403": 1, "failuresWith502": 1, "rateLimits": 1,
+        }));
     }
 
     #[test]
@@ -1861,13 +2089,18 @@ mod audio_download_tests {
         let session = desktop.player.queue().session();
         let (sender, cancelled) = start(&mut desktop.audio_downloads, session);
         desktop.audio_progress.store(55, Ordering::Relaxed);
-        desktop.range_recovery = Some((5, Instant::now() - RANGE_RECOVERY_IDLE));
+        desktop.range_recovery = Some(RangeRecovery {
+            progress: 5, since: Instant::now() - RANGE_RECOVERY_IDLE, source: AudioRecovery::default(),
+        });
         desktop.poll_audio_download();
         assert_eq!(desktop.player.status, Status::Loading);
-        desktop.range_recovery = Some((55, Instant::now() - RANGE_RECOVERY_IDLE));
+        assert_eq!(desktop.range_recovery.as_ref().unwrap().progress, 55);
+        desktop.range_recovery.as_mut().unwrap().since = Instant::now() - RANGE_RECOVERY_IDLE;
         desktop.poll_audio_download();
         assert!(cancelled.load(Ordering::Relaxed));
         assert_eq!(desktop.player.status, Status::Error);
+        assert_eq!(desktop.playback_diagnostics.recovery_timeouts, 1);
+        assert_eq!(desktop.playback_diagnostics.failed_loads, 1);
         sender.send(Err("late".into())).unwrap();
         assert!(desktop.handle_failed_load(true));
         desktop.poll_audio_download();
@@ -1937,10 +2170,6 @@ mod audio_download_tests {
         assert!(!set.can_start());
         assert_eq!(set.retired.len(), MAX_AUDIO_WORKERS - 1);
     }
-}
-
-fn rate_limited(error: &str) -> bool {
-    error.contains("HTTP 429") || error.contains("rate limited")
 }
 
 // Zero in existing Native snapshots explicitly disables caching. Do not turn

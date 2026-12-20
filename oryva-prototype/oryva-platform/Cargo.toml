@@ -5,6 +5,10 @@ description = "Oryva platform adapters: audio, media session, notifications, key
 publish = false
 edition = "2024"
 
+[features]
+# Share the synthetic HTTP provider with the desktop integration test.
+audio-test-fixtures = []
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

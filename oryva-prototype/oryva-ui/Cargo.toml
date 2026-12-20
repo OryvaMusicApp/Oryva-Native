@@ -60,6 +60,10 @@ path = "../oryva-audio"
 [dependencies.oryva-platform]
 path = "../oryva-platform"
 
+[dev-dependencies.oryva-platform]
+path = "../oryva-platform"
+features = ["audio-test-fixtures"]
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06", "renderer-femtovg", "compat-1-18"] }

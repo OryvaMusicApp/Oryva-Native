@@ -22,13 +22,23 @@ use oryva_audio::{Equalizer, Limiter, Reverb, normalize_eq_gains, RateConfig, Ra
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
-type RemoteSeek = (crate::remote_audio::RemoteAudio, Arc<AtomicBool>, bool);
+struct RemoteSeek {
+    audio: crate::remote_audio::RemoteAudio,
+    cancelled: Arc<AtomicBool>,
+    index: RemoteIndex,
+}
+
+enum RemoteIndex {
+    Standard,
+    FragmentedMp4,
+    Deferred(&'static str),
+}
 
 const SEEK_NONE: u64 = u64::MAX;
 const ACTIVE: u32 = 0;
@@ -37,7 +47,9 @@ const FAILED: u32 = 2;
 const OUTPUT_FAILED: u32 = 3;
 const REFRESH_READ: u32 = 4;
 const DENIED_RANGE: u32 = 5;
+const RATE_LIMITED: u32 = 6;
 pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
+pub const RATE_LIMITED_SOURCE: &str = "Remote audio: HTTP 429";
 
 struct Shared {
     output_id: String,
@@ -59,6 +71,13 @@ struct Shared {
 }
 
 impl Shared {
+    fn needs_refresh(&self, remote: &crate::remote_audio::RemoteAudio) -> bool {
+        // A seek on a restored session can be the first read outside the
+        // startup prefix. Keep its target even if no new samples played yet.
+        let progress = self.submitted_ms.load(Ordering::Relaxed).max(self.position_ms.load(Ordering::SeqCst));
+        remote.refresh_after_read(progress)
+    }
+
     fn consumed_pcm(&self) {
         let elapsed = self.opened_at.elapsed();
         if self.first_output_us.load(Ordering::Relaxed) == 0 {
@@ -120,7 +139,18 @@ fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
     })
 }
 
+// Symphonia 0.5 can panic on a truncated WebM seek table. Discard the
+// parser on unwind; never continue reading from its partially updated state.
+fn guard_audio_reader<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .map_err(|_| "Audio reader failed on invalid or incomplete media".to_owned())?
+}
+
 fn open_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<AudioSource, String> {
+    guard_audio_reader(|| probe_media_source(source, extension))
+}
+
+fn probe_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<AudioSource, String> {
     let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = extension {
@@ -137,23 +167,86 @@ fn open_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> R
     let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
     if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
     let channels = track.codec_params.channels.map(|channels| channels.count()).unwrap_or(2).max(1);
+    // WebM usually counts milliseconds, even for 48 kHz Opus. Using the PCM
+    // rate here would clamp a resumed track to 1/48 of its actual duration.
+    let time_base = track.codec_params.time_base.unwrap_or_else(|| TimeBase::new(1, sample_rate));
     let duration = track.codec_params.n_frames
-        .map(|frames| Duration::from_secs_f64(frames as f64 / sample_rate as f64))
-        .unwrap_or(Duration::ZERO);
+        .map(|ticks| Duration::from(time_base.calc_time(ticks))).unwrap_or_default();
     let track_id = track.id;
     Ok(AudioSource { format, decoder, track_id, sample_rate, channels, duration })
+}
+
+// Symphonia seeks to the tail for WebM cues, Ogg duration or MP4 atoms
+// during construction. Start with the accepted response and build the
+// optional seek index only if the user actually requests random access.
+fn open_remote_source(remote: &mut RemoteSeek, extension: Option<&str>) -> Result<AudioSource, String> {
+    let hint = match extension {
+        Some("m4a") => RemoteIndex::FragmentedMp4,
+        Some("webm") => RemoteIndex::Deferred("webm"),
+        Some("ogg") => RemoteIndex::Deferred("ogg"),
+        _ => return open_media_source(Box::new(remote.audio.open(remote.cancelled.clone())), extension),
+    };
+    let seekable = Arc::new(AtomicBool::new(false));
+    let reader = remote.audio.open_with_seekability(remote.cancelled.clone(), seekable.clone());
+    match open_media_source(Box::new(reader), extension) {
+        Ok(source) => {
+            seekable.store(true, Ordering::Relaxed);
+            remote.index = hint;
+            Ok(source)
+        }
+        Err(error) if remote.audio.terminal_read() => Err(error),
+        Err(error) => {
+            // Some files store required metadata after the audio data.
+            crate::catalog::playback_debug(format_args!("stage=stream_probe_seekable_fallback error={error}"));
+            open_media_source(Box::new(remote.audio.open(remote.cancelled.clone())), extension)
+        }
+    }
 }
 
 /// Verify that downloaded/cached data actually contains decodable PCM before
 /// reporting a successful transfer. No device is opened; probe work is bounded
 /// and a valid first packet is not a claim that the entire recording is intact.
 pub fn validate_audio_file(path: &Path) -> Result<(), String> {
-    let AudioSource { mut format, mut decoder, track_id, .. } = open_source(path)?;
+    validate_audio_file_at(path, 0)
+}
+
+fn seek_ms(format: &mut dyn FormatReader, track_id: u32, ms: u64) -> Result<u64, String> {
+    let time = Time::from(Duration::from_millis(ms));
+    format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) })
+        .map(|seeked| seeked.required_ts).map_err(|error| error.to_string())
+}
+
+fn preroll_frames(target: u64, packet_ts: u64, base: TimeBase, rate: u64, frames: usize) -> usize {
+    let delta = u128::from(target.saturating_sub(packet_ts));
+    let skip = (delta * u128::from(base.numer) * u128::from(rate)).div_ceil(u128::from(base.denom));
+    skip.min(frames as u128) as usize
+}
+
+// A replacement must decode at the interrupted position. A decodable intro
+// alone would win the resolver race and then immediately end playback.
+pub(crate) fn validate_audio_file_at(path: &Path, position_ms: u64) -> Result<(), String> {
+    let source = open_source(path)?;
+    guard_audio_reader(|| validate_source_at(source, position_ms))
+}
+
+fn validate_source_at(source: AudioSource, position_ms: u64) -> Result<(), String> {
+    let AudioSource { mut format, mut decoder, track_id, sample_rate, duration, .. } = source;
+    let time_base = format.tracks().iter().find(|track| track.id == track_id)
+        .and_then(|track| track.codec_params.time_base).unwrap_or_else(|| TimeBase::new(1, sample_rate));
+    let target = if position_ms == 0 { 0 } else {
+        if !duration.is_zero() && Duration::from_millis(position_ms) >= duration {
+            return Err("Audio ends before the resume position".into());
+        }
+        let target = seek_ms(format.as_mut(), track_id, position_ms)
+            .map_err(|error| format!("audio seek failed: {error}"))?;
+        decoder.reset();
+        target
+    };
     for _ in 0..128 {
         let packet = format.next_packet().map_err(|error| format!("read audio packet: {error}"))?;
         if packet.track_id() != track_id { continue; }
         match decoder.decode(&packet) {
-            Ok(audio) if audio.frames() > 0 => return Ok(()),
+            Ok(audio) if audio.frames() > preroll_frames(target, packet.ts(), time_base, sample_rate.into(), audio.frames()) => return Ok(()),
             Ok(_) | Err(SymphoniaError::DecodeError(_)) => {}
             Err(error) => return Err(format!("decode audio packet: {error}")),
         }
@@ -222,32 +315,16 @@ impl StreamingPlayer {
         };
         self.stop_thread();
         let extension = file.path().extension().and_then(|value| value.to_str());
-        // Symphonia 0.5's ISO MP4 reader scans every top-level atom if the
-        // source advertises seekability during construction. For fragmented
-        // fast-start MP4, open incrementally and then enable random access
-        // for its normal packet/seek path. Non-fast-start files still use
-        // the ordinary seekable probe if the incremental probe fails.
         let started = std::time::Instant::now();
-        let source = if extension == Some("m4a") {
-            let seekable = Arc::new(AtomicBool::new(false));
-            match open_media_source(Box::new(remote.open_with_seekability(cancelled.clone(), seekable.clone())), extension) {
-                Ok(source) => {
-                    seekable.store(true, Ordering::Relaxed);
-                    crate::catalog::playback_debug(format_args!("stage=stream_probe_incremental elapsed_ms={}", started.elapsed().as_millis()));
-                    Ok(source)
-                }
-                Err(error) if remote.terminal_read() => Err(error),
-                Err(error) => {
-                    crate::catalog::playback_debug(format_args!("stage=stream_probe_seekable_fallback error={error}"));
-                    open_media_source(Box::new(remote.open(cancelled.clone())), extension)
-                }
-            }
-        } else {
-            open_media_source(Box::new(remote.open(cancelled.clone())), extension)
-        }.map_err(|error| if remote.refresh_after_read(0) { EXPIRED_PROGRESSIVE_SOURCE.into() } else { error })?;
-        self.remote_cancel = Some(cancelled.clone());
-        let remote_seek = Some((remote, cancelled, extension == Some("m4a")));
-        self.start_source(file.path(), position_ms, false, source, remote_seek)
+        let mut remote = RemoteSeek { audio: remote, cancelled: cancelled.clone(), index: RemoteIndex::Standard };
+        let source = open_remote_source(&mut remote, extension).map_err(|error| {
+            if remote.audio.rate_limited() { RATE_LIMITED_SOURCE.into() }
+            else if remote.audio.refresh_after_read(0) { EXPIRED_PROGRESSIVE_SOURCE.into() }
+            else { error }
+        })?;
+        crate::catalog::playback_debug(format_args!("stage=stream_probe_incremental elapsed_ms={}", started.elapsed().as_millis()));
+        self.remote_cancel = Some(cancelled);
+        self.start_source(file.path(), position_ms, false, source, Some(remote))
     }
 
     fn open_file_at(&mut self, path: &Path, position_ms: u64, playing: bool) -> Result<(), String> {
@@ -284,12 +361,12 @@ impl StreamingPlayer {
             .name("oryva-audio-decode".into())
             .spawn(move || {
                 let output_started = std::time::Instant::now();
-                let progressive = remote_seek.as_ref().map(|(remote, _, _)| remote.clone());
+                let progressive = remote_seek.as_ref().map(|remote| remote.audio.clone());
                 let result = match OutputSink::open(worker_child, sample_rate, channels, &shared) {
                     Ok(mut output) => {
                         crate::catalog::playback_debug(format_args!("stage=output_open elapsed_s={:.3}", output_started.elapsed().as_secs_f64()));
                         if ready_tx.send(Ok(())).is_err() { return; }
-                        decode_loop(format, decoder, track_id, sample_rate.into(), &mut output, &shared, remote_seek)
+                        guard_audio_reader(|| decode_loop(format, decoder, track_id, sample_rate.into(), &mut output, &shared, remote_seek))
                     }
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
@@ -302,10 +379,15 @@ impl StreamingPlayer {
                 let outcome = match result {
                     Ok(()) => EOF,
                     Err(error) => {
-                        eprintln!("audio stream failed: {error}");
-                        if let Some(remote) = progressive.filter(|remote| remote.refresh_after_read(shared.submitted_ms.load(Ordering::Relaxed))) {
+                        if progressive.as_ref().is_some_and(|remote| remote.rate_limited()) {
+                            RATE_LIMITED
+                        } else if let Some(remote) = progressive.filter(|remote| shared.needs_refresh(remote)) {
+                            crate::catalog::playback_debug(format_args!("stage=stream_interrupted error={error}"));
                             if remote.range_denied() { DENIED_RANGE } else { REFRESH_READ }
-                        } else { FAILED }
+                        } else {
+                            eprintln!("audio stream failed: {error}");
+                            FAILED
+                        }
                     }
                 };
                 // Preserve a device failure already reported by the callback or writer.
@@ -390,7 +472,7 @@ impl StreamingPlayer {
     }
 
     pub fn failed(&self) -> bool {
-        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED | REFRESH_READ | DENIED_RANGE)
+        matches!(self.shared.outcome.load(Ordering::SeqCst), FAILED | OUTPUT_FAILED | REFRESH_READ | DENIED_RANGE | RATE_LIMITED)
     }
 
     pub fn needs_source_refresh(&self) -> bool {
@@ -399,6 +481,10 @@ impl StreamingPlayer {
 
     pub fn range_denied(&self) -> bool {
         self.shared.outcome.load(Ordering::SeqCst) == DENIED_RANGE
+    }
+
+    pub fn rate_limited(&self) -> bool {
+        self.shared.outcome.load(Ordering::SeqCst) == RATE_LIMITED
     }
 
     pub fn output_failed(&self) -> bool {
@@ -445,12 +531,20 @@ impl StreamingPlayer {
         if self.duration.is_zero() {
             return Err("unknown duration".into());
         }
-        let target = (self.duration.as_millis() as f32 * fraction.clamp(0.0, 1.0)) as u64;
+        self.seek_to_ms((self.duration.as_millis() as f32 * fraction.clamp(0.0, 1.0)) as u64);
+        Ok(())
+    }
+
+    /// Fragmented AAC or an incremental Ogg probe can lack a declared
+    /// duration. The desktop already knows the target on the catalog timeline.
+    pub fn seek_to_ms(&self, position_ms: u64) {
+        let target = if self.duration.is_zero() { position_ms } else {
+            position_ms.min(self.duration.as_millis() as u64)
+        };
         self.shared.seeking.store(true, Ordering::SeqCst);
         self.shared.seek_ms.store(target, Ordering::SeqCst);
-        crate::catalog::playback_debug(format_args!("stage=seek_request position_ms={target}"));
         self.shared.position_ms.store(target, Ordering::SeqCst);
-        Ok(())
+        crate::catalog::playback_debug(format_args!("stage=seek_request position_ms={target}"));
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -714,8 +808,7 @@ impl PcmEffects {
 // to this segment, so translate the requested timestamp before accurate seek.
 fn indexed_seek(remote: &RemoteSeek, target_ms: u64, track_id: u32, sample_rate: u64)
     -> Result<Option<(AudioSource, u64, u64)>, String> {
-    let (remote, cancelled, mp4) = remote;
-    if !*mp4 { return Ok(None); }
+    let RemoteSeek { audio: remote, cancelled, index: RemoteIndex::FragmentedMp4 } = remote else { return Ok(None); };
     let seekable = Arc::new(AtomicBool::new(false));
     let Some((source, base_ms)) = remote.indexed_mp4_at(target_ms, cancelled.clone(), seekable.clone())? else { return Ok(None); };
     let mut source = open_media_source(Box::new(source), Some("m4a"))?;
@@ -723,12 +816,9 @@ fn indexed_seek(remote: &RemoteSeek, target_ms: u64, track_id: u32, sample_rate:
     if source.track_id != track_id || u64::from(source.sample_rate) != sample_rate {
         return Err("Indexed MP4 track parameters changed".into());
     }
-    let relative = target_ms.saturating_sub(base_ms);
-    let time = Time::new(relative / 1000, (relative % 1000) as f64 / 1000.0);
-    let seeked = source.format.seek(symphonia::core::formats::SeekMode::Accurate,
-        symphonia::core::formats::SeekTo::Time { time, track_id: Some(track_id) })
+    let target = seek_ms(source.format.as_mut(), track_id, target_ms.saturating_sub(base_ms))
         .map_err(|error| format!("Indexed MP4 seek failed: {error}"))?;
-    Ok(Some((source, seeked.required_ts, base_ms)))
+    Ok(Some((source, target, base_ms)))
 }
 
 fn decode_loop(
@@ -738,7 +828,7 @@ fn decode_loop(
     sample_rate: u64,
     output: &mut OutputSink,
     shared: &Shared,
-    remote_seek: Option<RemoteSeek>,
+    mut remote_seek: Option<RemoteSeek>,
 ) -> Result<(), String> {
     let mut using_index = false;
     let mut seek_started: Option<std::time::Instant> = None;
@@ -767,10 +857,20 @@ fn decode_loop(
             if output_started { output.reset(shared)?; }
             shared.last_output.store(0, Ordering::Release);
             let seek_start = std::time::Instant::now();
+            if let Some(remote) = &mut remote_seek && let RemoteIndex::Deferred(extension) = remote.index {
+                let reader = remote.audio.open(remote.cancelled.clone());
+                let source = open_media_source(Box::new(reader), Some(extension))?;
+                if source.track_id != track_id || u64::from(source.sample_rate) != sample_rate {
+                    return Err("Remote audio track parameters changed".into());
+                }
+                format = source.format;
+                decoder = source.decoder;
+                remote.index = RemoteIndex::Standard;
+            }
             let fast = match remote_seek.as_ref() {
                 Some(remote) => match indexed_seek(remote, seek, track_id, sample_rate) {
                     Ok(result) => result,
-                    Err(error) if shared.stop.load(Ordering::Relaxed) || remote.0.terminal_read() || error.contains("HTTP 429") => return Err(error),
+                    Err(error) if shared.stop.load(Ordering::Relaxed) || remote.audio.terminal_read() || error.contains("HTTP 429") => return Err(error),
                     Err(error) => {
                         crate::catalog::playback_debug(format_args!("stage=seek_index_failed error={error}"));
                         None
@@ -788,7 +888,7 @@ fn decode_loop(
                 if using_index {
                     // The current reader's timestamps are fragment-relative.
                     // Restore the full timeline before a normal fallback seek.
-                    if let Some((remote, cancelled, _)) = &remote_seek {
+                    if let Some(RemoteSeek { audio: remote, cancelled, .. }) = &remote_seek {
                         let seekable = Arc::new(AtomicBool::new(false));
                         let source = open_media_source(Box::new(remote.open_with_seekability(cancelled.clone(), seekable.clone())), Some("m4a"))
                             .or_else(|_| open_media_source(Box::new(remote.open(cancelled.clone())), Some("m4a")))?;
@@ -799,10 +899,7 @@ fn decode_loop(
                     using_index = false;
                 }
                 crate::catalog::playback_debug(format_args!("stage=seek_fallback position_ms={seek}"));
-                let time = Time::new(seek / 1000, (seek % 1000) as f64 / 1000.0);
-                format.seek(symphonia::core::formats::SeekMode::Accurate,
-                    symphonia::core::formats::SeekTo::Time { time, track_id: Some(track_id) })
-                    .map(|seeked| seeked.required_ts).map_err(|error| error.to_string())
+                seek_ms(format.as_mut(), track_id, seek)
             };
             if let Ok(target_ts) = result {
                 seek_target_ts = Some(target_ts);
@@ -824,7 +921,12 @@ fn decode_loop(
                 started = std::time::Instant::now();
                 pause_started = None;
             } else if let Err(error) = result {
-                shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
+                // Keep the user's requested position if a missing range
+                // interrupted a seek and the replacement will perform it.
+                if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE
+                    && !remote_seek.as_ref().is_some_and(|remote| shared.needs_refresh(&remote.audio)) {
+                    shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
+                }
                 return Err(format!("audio seek failed: {error}"));
             }
         }
@@ -866,7 +968,7 @@ fn decode_loop(
             // A new seek supersedes a failed packet read. Reposition the
             // demuxer rather than retrying a partially consumed packet.
             Err(SymphoniaError::IoError(_)) if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE
-                && remote_seek.as_ref().is_some_and(|remote| !remote.0.terminal_read()) => continue,
+                && remote_seek.as_ref().is_some_and(|remote| !remote.audio.terminal_read()) => continue,
             Err(error) => return Err(format!("read packet: {error}")),
         };
         if packet.track_id() != track_id {
@@ -889,12 +991,8 @@ fn decode_loop(
                 // Accurate seek reaches the packet at/before the requested
                 // timestamp, not necessarily its exact first sample. Discard
                 // decoder preroll before submitting PCM to the output stream.
-                let skip = seek_target_ts.map_or(0, |target: u64| {
-                    let delta = u128::from(target.saturating_sub(packet.ts()));
-                    let frames = (delta * u128::from(time_base.numer) * u128::from(sample_rate))
-                        .div_ceil(u128::from(time_base.denom));
-                    frames.min(total_frames as u128) as usize
-                });
+                let skip = seek_target_ts.map_or(0, |target|
+                    preroll_frames(target, packet.ts(), time_base, sample_rate, total_frames));
                 if skip >= total_frames { continue; }
                 seek_target_ts = None;
                 let frames = total_frames - skip;
@@ -929,8 +1027,8 @@ fn decode_loop(
                 }
                 if submitted_frames == 0 {
                     crate::catalog::playback_debug(format_args!("stage=first_pcm frames={output_frames} sample_rate={sample_rate} channels={channels}"));
-                    if let Some((remote, cancelled, _)) = &remote_seek {
-                        remote.fill_in_background(cancelled.clone(), shared.seeking.clone());
+                    if let Some(remote) = &remote_seek {
+                        remote.audio.fill_in_background(remote.cancelled.clone(), shared.seeking.clone());
                     }
                 }
                 written_frames += frames as u64;
@@ -991,12 +1089,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncated_webm_seek_table_returns_an_error_without_unwinding() {
+        let file = tempfile::Builder::new().suffix(".webm").tempfile().unwrap();
+        let bytes = include_bytes!("test-silence.webm");
+        std::fs::write(file.path(), &bytes[..111]).unwrap();
+        assert!(validate_audio_file(file.path()).is_err());
+        assert!(validate_audio_file_at(file.path(), 80).is_err());
+        assert!(open_source(file.path()).is_err());
+        std::fs::write(file.path(), bytes).unwrap();
+        validate_audio_file_at(file.path(), 80).unwrap();
+    }
+
+    #[test]
     fn native_decoder_accepts_synthetic_webm_opus() {
         // 150 ms stereo silence generated with ffmpeg anullsrc + libopus.
         let mut file = tempfile::Builder::new().suffix(".webm").tempfile().unwrap();
         file.write_all(include_bytes!("test-silence.webm")).unwrap();
         file.flush().unwrap();
         validate_audio_file(file.path()).unwrap();
+        assert_eq!(open_source(file.path()).unwrap().duration.as_millis(), 158);
+        validate_audio_file_at(file.path(), 80).unwrap();
+        assert!(validate_audio_file_at(file.path(), 200).is_err());
+    }
+
+    #[test]
+    fn webm_starts_without_requesting_the_cues_at_the_end() {
+        let bytes = include_bytes!("test-silence.webm");
+        // The SeekHead points to Cues after the first audio cluster. A
+        // speculative read of that tail was refused, but the intro is valid.
+        let cues = bytes.windows(4).rposition(|b| b == b"\x1c\x53\xbb\x6b").unwrap();
+        let audio = crate::remote_audio::tests::cached_prefix(&bytes[..cues], bytes.len() as u64, Some(403));
+        let mut remote = RemoteSeek { audio, cancelled: Default::default(), index: RemoteIndex::Standard };
+        let mut source = open_remote_source(&mut remote, Some("webm")).unwrap();
+        let packet = source.format.next_packet().unwrap();
+        assert!(source.decoder.decode(&packet).unwrap().frames() > 0);
+        assert!(!remote.audio.terminal_read());
+        assert!(matches!(remote.index, RemoteIndex::Deferred("webm")));
+        assert_eq!(source.duration.as_millis(), 158);
     }
 
     #[test]
@@ -1068,7 +1197,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let remote = crate::remote_audio::RemoteAudio::probe(reqwest::blocking::Client::new(),
             reqwest::Url::parse(&format!("http://{address}/synthetic")).unwrap(), "Oryva test", Some(size), &cancel).unwrap();
-        let remote = (remote, cancel, true);
+        let remote = RemoteSeek { audio: remote, cancelled: cancel, index: RemoteIndex::FragmentedMp4 };
         for (ms, expected_base) in [(500, 464), (50, 0)] {
             let (mut source, _, base) = indexed_seek(&remote, ms, 0, 44100).unwrap().unwrap();
             assert_eq!(base, expected_base);
@@ -1122,6 +1251,8 @@ mod tests {
         }
         let file = producer.join().unwrap();
         validate_audio_file(file.path()).unwrap();
+        validate_audio_file_at(file.path(), 150).unwrap();
+        assert!(validate_audio_file_at(file.path(), 1_000).is_err());
     }
 
     #[test]

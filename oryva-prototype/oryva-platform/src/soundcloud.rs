@@ -230,8 +230,8 @@ impl SoundCloud {
 
     pub(crate) fn new() -> Result<Self, String> {
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(6))
+            .connect_timeout(crate::remote_audio::MEDIA_IO_TIMEOUT)
+            .timeout(Duration::from_secs(12))
             .user_agent(USER_AGENT)
             .redirect(Policy::custom(|attempt| {
                 let url = attempt.url();
@@ -681,7 +681,7 @@ fn stage_hls_part(mut response: impl Read, expected: Option<u64>, deadline: Inst
     Ok(Some((part, size)))
 }
 
-pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool, limit: Option<Instant>, progressive: bool, progress: Option<&AtomicU8>)
+pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &AtomicBool, limit: Option<Instant>, mode: crate::catalog::AudioLoad<'_>, progress: Option<&AtomicU8>)
     -> Result<crate::catalog::AudioFile, String> {
     let started = Instant::now();
     let deadline = (started + Duration::from_secs(60)).min(limit.unwrap_or(started + Duration::from_secs(60)));
@@ -703,20 +703,22 @@ pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &A
         .map_err(|_| "Cannot create SoundCloud HLS audio")?;
     // A mapped AAC VOD can be decoded with just init + the first fragment.
     // Leave the tail dormant for look-ahead until the player opens it.
-    let tail = if progressive && map && suffix == ".m4a" && media.len() > 2
+    let tail = if mode.progressive() && map && suffix == ".m4a" && media.len() > 2
         && let Some(duration) = duration {
         Some((media.split_off(2), duration))
     } else { None };
     let segment_count = media.len().max(1);
     let mut completed = 0usize;
+    let deadline = if mode.recovering() { started + Duration::from_secs(45) } else { deadline };
     let total = append_hls(&client, &media, output.as_file_mut(), 0, deadline, cancelled, |_| {
+        mode.received_audio();
         completed += 1;
         let percent = 20u8.saturating_add((completed.min(segment_count) * 65 / segment_count) as u8);
         crate::catalog::report_load_progress(progress, percent);
         Ok(())
     })?;
     remaining(deadline, cancelled)?;
-    crate::streaming::validate_audio_file(output.path()).map_err(|error| format!("SoundCloud HLS unsupported audio: {error}"))?;
+    mode.validate(output.path()).map_err(|error| format!("SoundCloud HLS unsupported audio: {error}"))?;
     crate::catalog::report_load_progress(progress, 89);
     let stream = tail.map(|(parts, duration)| crate::catalog::AudioStream::Hls(
         HlsAudio::new(client, parts, duration, total)));
