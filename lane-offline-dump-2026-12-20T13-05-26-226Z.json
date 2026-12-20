@@ -1,0 +1,267 @@
+{
+  "generatedAt": "2026-12-20T13:05:26.226Z",
+  "app": {
+    "version": "1.8.21",
+    "platform": "Win32",
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Oryva/1.8.21 Chrome/152.0.7977.169 Electron/44.12.1 Safari/537.36",
+    "language": "ru",
+    "onLine": true
+  },
+  "endpoints": {
+    "api": "https://lane-account-api.nidenseekn.workers.dev",
+    "covers": "https://covers.tryliner.fun",
+    "link": "https://lane-app.site"
+  },
+  "summary": {
+    "ok": 14,
+    "fail": 4,
+    "total": 19
+  },
+  "checks": [
+    {
+      "id": "device",
+      "status": "ok",
+      "detail": "online"
+    },
+    {
+      "id": "api",
+      "host": "lane-account-api.nidenseekn.workers.dev",
+      "status": "ok",
+      "detail": "HTTP 200",
+      "latencyMs": 475
+    },
+    {
+      "id": "covers",
+      "host": "covers.tryliner.fun",
+      "status": "fail",
+      "detail": "signal is aborted without reason"
+    },
+    {
+      "id": "link",
+      "host": "lane-app.site",
+      "status": "ok",
+      "detail": "HTTP 200",
+      "latencyMs": 230
+    },
+    {
+      "id": "control",
+      "host": "music.youtube.com",
+      "status": "fail",
+      "detail": "signal is aborted without reason"
+    },
+    {
+      "id": "control",
+      "host": "soundcloud.com",
+      "status": "fail",
+      "detail": "signal is aborted without reason"
+    },
+    {
+      "id": "dns",
+      "host": "lane-account-api.nidenseekn.workers.dev",
+      "status": "ok",
+      "detail": "104.21.52.36",
+      "latencyMs": 0
+    },
+    {
+      "id": "dns",
+      "host": "covers.tryliner.fun",
+      "status": "ok",
+      "detail": "172.67.193.20",
+      "latencyMs": 0
+    },
+    {
+      "id": "dns",
+      "host": "lane-app.site",
+      "status": "ok",
+      "detail": "104.21.16.1",
+      "latencyMs": 0
+    },
+    {
+      "id": "tcp",
+      "host": "lane-account-api.nidenseekn.workers.dev",
+      "status": "ok",
+      "latencyMs": 219
+    },
+    {
+      "id": "tcp",
+      "host": "covers.tryliner.fun",
+      "status": "ok",
+      "latencyMs": 217
+    },
+    {
+      "id": "tcp",
+      "host": "lane-app.site",
+      "status": "ok",
+      "latencyMs": 218
+    },
+    {
+      "id": "tls",
+      "host": "lane-account-api.nidenseekn.workers.dev",
+      "status": "ok",
+      "detail": "TLSv1.3 · nidenseekn.workers.dev",
+      "latencyMs": 445
+    },
+    {
+      "id": "tls",
+      "host": "covers.tryliner.fun",
+      "status": "fail",
+      "detail": "timed out",
+      "latencyMs": 5236
+    },
+    {
+      "id": "tls",
+      "host": "lane-app.site",
+      "status": "ok",
+      "detail": "TLSv1.3 · lane-app.site",
+      "latencyMs": 447
+    },
+    {
+      "id": "control",
+      "host": "google",
+      "status": "ok",
+      "detail": "HTTP 204",
+      "latencyMs": 178
+    },
+    {
+      "id": "control",
+      "host": "cloudflare",
+      "status": "ok",
+      "detail": "ip 217.145.x.x · RU",
+      "latencyMs": 122
+    },
+    {
+      "id": "trace",
+      "host": "lane-account-api.nidenseekn.workers.dev",
+      "status": "ok",
+      "detail": "14 hops",
+      "latencyMs": 17978
+    },
+    {
+      "id": "platform",
+      "status": "skip",
+      "detail": "win32 x64"
+    }
+  ],
+  "failures": [],
+  "machine": {
+    "dns": [
+      {
+        "host": "lane-account-api.nidenseekn.workers.dev",
+        "ok": true,
+        "addresses": [
+          "104.21.52.36"
+        ],
+        "ms": 0,
+        "resolvers": [
+          "192.168.0.1"
+        ]
+      },
+      {
+        "host": "covers.tryliner.fun",
+        "ok": true,
+        "addresses": [
+          "172.67.193.20"
+        ],
+        "ms": 0,
+        "resolvers": [
+          "192.168.0.1"
+        ]
+      },
+      {
+        "host": "lane-app.site",
+        "ok": true,
+        "addresses": [
+          "104.21.16.1"
+        ],
+        "ms": 0,
+        "resolvers": [
+          "192.168.0.1"
+        ]
+      }
+    ],
+    "tcp": [
+      {
+        "host": "lane-account-api.nidenseekn.workers.dev",
+        "port": 443,
+        "ok": true,
+        "ms": 219
+      },
+      {
+        "host": "covers.tryliner.fun",
+        "port": 443,
+        "ok": true,
+        "ms": 217
+      },
+      {
+        "host": "lane-app.site",
+        "port": 443,
+        "ok": true,
+        "ms": 218
+      }
+    ],
+    "tls": [
+      {
+        "host": "lane-account-api.nidenseekn.workers.dev",
+        "ms": 445,
+        "ok": true,
+        "protocol": "TLSv1.3",
+        "authorized": true,
+        "subject": "nidenseekn.workers.dev",
+        "issuer": "Let's Encrypt"
+      },
+      {
+        "host": "covers.tryliner.fun",
+        "ms": 5236,
+        "ok": false,
+        "error": "timed out"
+      },
+      {
+        "host": "lane-app.site",
+        "ms": 447,
+        "ok": true,
+        "protocol": "TLSv1.3",
+        "authorized": true,
+        "subject": "lane-app.site",
+        "issuer": "Let's Encrypt"
+      }
+    ],
+    "controls": [
+      {
+        "name": "google",
+        "ms": 178,
+        "ok": true,
+        "status": 204
+      },
+      {
+        "name": "cloudflare",
+        "ms": 122,
+        "ok": true,
+        "status": 200,
+        "detail": "ip 217.145.x.x · RU"
+      }
+    ],
+    "trace": {
+      "host": "lane-account-api.nidenseekn.workers.dev",
+      "ok": true,
+      "hops": [
+        "����஢�� ������� � lane-account-api.nidenseekn.workers.dev [104.21.52.36]",
+        "� ���ᨬ���� �᫮� ��릪�� 12:",
+        "1    <1 ��    <1 ��    <1 ��  192.168.0.1",
+        "2     *        *        *     �ॢ�襭 ���ࢠ� �������� ��� �����.",
+        "3     2 ms     3 ms     2 ms  212.188.23.38",
+        "4     5 ms     5 ms     5 ms  212.188.23.37",
+        "5     5 ms     5 ms     5 ms  212.188.56.25",
+        "6    15 ms    16 ms    16 ms  212.188.42.8",
+        "7     *        *        *     �ॢ�襭 ���ࢠ� �������� ��� �����.",
+        "8    16 ms    16 ms    17 ms  195.34.50.240",
+        "9    17 ms    16 ms    15 ms  195.34.50.18",
+        "10    16 ms    16 ms    17 ms  195.34.50.48",
+        "11    21 ms    17 ms    22 ms  195.34.50.17",
+        "12     *        *        *     �ॢ�襭 ���ࢠ� �������� ��� �����."
+      ],
+      "ms": 17978
+    },
+    "platform": "win32 x64"
+  },
+  "playback": []
+}
