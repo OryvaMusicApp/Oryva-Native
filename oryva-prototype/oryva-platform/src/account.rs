@@ -1315,13 +1315,14 @@ impl AccountClient {
             if let Some(cursor) = &cursor {
                 url.query_pairs_mut().append_pair("cursor", cursor);
             }
+            // Retry just this cursor once on a dropped body. Earlier pages
+            // remain staged and the previous complete snapshot stays live.
             let page: Page<LikedSong> = match self.get(url.clone()) {
-                Ok(page) => page,
-                Err(error) => {
-                    library.cancel_refresh(token);
-                    return Err(error);
-                }
-            };
+                Err(Error::Network | Error::Timeout) => self.get(url.clone()),
+                result => result,
+            }.inspect_err(|_| {
+                library.cancel_refresh(token);
+            })?;
             let result = library.push_page(
                 token,
                 cursor.as_deref(),
@@ -1568,6 +1569,7 @@ fn send_status<T: DeserializeOwned>(
     expected: Option<u16>,
 ) -> Result<T, Error> {
     let deleting_account = method == Method::DELETE && url.path() == "/v1/me/account";
+    let likes_page = method == Method::GET && url.path() == "/v1/me/library/tracks";
     let new_account_login = method == Method::POST
         && url.as_str().strip_prefix(ACCOUNT_API) == Some("/v1/auth/login");
     let mut request = client
@@ -1609,6 +1611,14 @@ fn send_status<T: DeserializeOwned>(
     }
     if status.as_u16() == 204 {
         return serde_json::from_value(Value::Null).map_err(|_| Error::InvalidResponse);
+    }
+    // reqwest's json() reports both a dropped body and a schema mismatch
+    // as decode errors. Only a transport failure warrants another GET.
+    if likes_page {
+        let bytes = response.bytes().map_err(|error| {
+            if error.is_timeout() { Error::Timeout } else { Error::Network }
+        })?;
+        return serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse);
     }
     response.json().map_err(|error| {
         if error.is_timeout() {
@@ -1845,6 +1855,31 @@ mod tests {
             code: Some(code),
             retry_after: Some(Duration::from_secs(41)),
         })
+    }
+
+    #[test]
+    fn likes_retries_the_interrupted_cursor_only() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = fixture_client();
+        client.test_origin = Some(format!("http://{}", listener.local_addr().unwrap()));
+        client.http = Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let server = std::thread::spawn(move || {
+            for (index, body) in [r#"{"revision":"r1"}"#, r#"{"items":[],"nextCursor":"abc"}"#,
+                r#"{"items":"#, r#"{"items":[]}"#].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap().contains("cursor=abc"), index >= 2);
+                lines.find(|line| line.is_empty()).unwrap();
+                let len = body.len() + usize::from(index == 2);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+        });
+        let mut library = LikedLibrary::default();
+        assert!(client.update_likes("fixture", &mut library).unwrap());
+        assert_eq!(library.snapshot().unwrap().revision(), Some("r1"));
+        server.join().unwrap();
     }
 
     #[test]

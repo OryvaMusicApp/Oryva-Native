@@ -50,7 +50,7 @@ def measure(folder, mode, env, seconds, run=""):
     options = dict(env, ORYVA_SLINT_DATA_DIR=str(folder / label),
                    ORYVA_UI_DURATION_MS=str((seconds + 6) * 1000),
                    ALSA_CONFIG_PATH=str(folder / f"{mode}.conf"),
-                   ORYVA_UI_SCENARIO="idle" if mode == "idle" else "vibe-playback")
+                   ORYVA_UI_SCENARIO="idle" if mode == "idle" else env["ORYVA_UI_SCENARIO"])
     with log.open("w") as stream, worker(
         [ROOT / "target/release/oryva-native"], env=options, stdout=stream, stderr=sp.STDOUT
     ) as app:
@@ -89,6 +89,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--soak", action="store_true", help="three sequential 30 minute clocked playback runs")
     parser.add_argument("--paced-only", action="store_true", help="omit unclocked diagnostics")
+    parser.add_argument("--background", action="store_true", help="simulate focus loss during playback")
     args = parser.parse_args()
     soak = args.soak
     seconds = 1800 if soak else 6
@@ -98,6 +99,7 @@ def main():
     assets = ROOT / "oryva-ui/assets"
     env = dict(PATH=os.environ["PATH"], HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                PIPEWIRE_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"], WAYLAND_DISPLAY="bench",
+               ORYVA_UI_SCENARIO="background-playback" if args.background else "vibe-playback",
                ORYVA_UI_WINDOW_SIZE="1200x780", ORYVA_UI_OFFLINE="1", ORYVA_UI_PROFILE="1",
                ORYVA_PLAYBACK_DEBUG="1", ORYVA_UI_ASSETS=str(assets),
                ORYVA_UI_HOME_SNAPSHOT=str(assets / "home-fixture"), ORYVA_UI_AUDIO_FILE=str(folder / "tone.wav"))

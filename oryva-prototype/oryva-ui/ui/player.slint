@@ -3,6 +3,7 @@ import { Language } from "language.slint";
 
 // Keep the hit area fixed while the icon and mini-player plate grow.
 export component TransportButton inherits Rectangle {
+    in property <bool> animate-loading: true;
     in property <bool> mini;
     in property <bool> dock;
     in property <bool> playing;
@@ -47,7 +48,7 @@ export component TransportButton inherits Rectangle {
     if loading: Image {
         source: @image-url("icons/transport-loading.svg"); colorize: root.ink;
         width: root.mini ? 16px : 31.5px; height: self.width;
-        transform-rotation: mod(animation-tick() / 1ms, 1000) * 0.36deg;
+        transform-rotation: root.animate-loading ? mod(animation-tick() / 1ms, 1000) * 0.36deg : 0deg;
     }
 }
 

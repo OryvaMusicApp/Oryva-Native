@@ -1080,7 +1080,12 @@ impl VibeView {
                 if resumed { renderer.pulse = 0.0; renderer.glow_age = 0; }
                 if pulse != req.pulse { pulse = req.pulse; renderer.trigger_like(); }
                 let adaptive = matches!(req.mode, VibeRenderMode::Retimed | VibeRenderMode::Layered);
-                let scale = if adaptive { quality.scale() } else { 1.0 };
+                // Only downsample the blurred layers; keep the fine strands sharp.
+                let scale = if !adaptive { 1.0 } else if req.playback_active {
+                    quality.scale().min(0.85)
+                } else {
+                    quality.scale().min(0.72)
+                };
                 let resized = renderer.resize_stage(req.width, req.height, scale, req.bleed);
                 let updated = renderer.tick(dt, req.playing, req.levels);
                 let image = (updated || resized || resumed).then(|| (renderer.render_live(resized || resumed), renderer.phase()));

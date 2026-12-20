@@ -62,16 +62,31 @@ pub fn fetch_artwork(
     };
     // Recover a dropped connection once, within the original time budget.
     // Never immediately repeat rate limits, redirects or permanent HTTP errors.
-    let started = std::time::Instant::now();
-    let response = match request().send() {
-        Ok(response) => response,
-        Err(e) if !e.is_timeout() && !e.is_builder() && !e.is_redirect()
-            && started.elapsed() < Duration::from_secs(12) => {
-            std::thread::sleep(Duration::from_millis(180));
-            request().timeout(Duration::from_secs(3)).send().map_err(|_| "Cover request failed after retry")?
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut retry = false;
+    let (response, bytes) = loop {
+        if retry { std::thread::sleep(Duration::from_millis(180)); }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() { return Err("Cover request timed out".into()); }
+        let response = match request().timeout(remaining).send() {
+            Ok(response) => response,
+            Err(e) if !retry && !e.is_builder() && !e.is_redirect() => {
+                retry = true;
+                continue;
+            }
+            Err(e) if e.is_timeout() => return Err("Cover request timed out".into()),
+            Err(_) => return Err("Cover request failed".into()),
+        };
+        if response.status() != StatusCode::OK { break (response, Vec::new()); }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        if response.by_ref().take(MAX_ENTRY as u64 + 1).read_to_end(&mut bytes).is_err() {
+            if retry { return Err("Could not read cover".into()); }
+            retry = true;
+            continue;
         }
-        Err(e) if e.is_timeout() => return Err("Cover request timed out".into()),
-        Err(_) => return Err("Cover request failed".into()),
+        if bytes.len() > MAX_ENTRY { return Err("Cover exceeds the download limit".into()); }
+        break (response, bytes);
     };
     match response.status() {
         StatusCode::NOT_MODIFIED if conditional.is_some() => return Ok(None),
@@ -85,9 +100,6 @@ pub fn fetch_artwork(
             let value = response.headers().get(name)?.to_str().ok()?;
             (condition(value)? == expected).then(|| value.to_owned())
         }).filter(|_| response.url().as_str() == url).unwrap_or_default();
-    let mut bytes = Vec::new();
-    response.take(MAX_ENTRY as u64 + 1).read_to_end(&mut bytes).map_err(|_| "Could not read cover")?;
-    if bytes.len() > MAX_ENTRY { return Err("Cover exceeds the download limit".into()); }
     Ok(Some((bytes, validator)))
 }
 
@@ -279,6 +291,13 @@ fn conditional_get_round_trips_only_owner_scoped_validators() {
                 .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
             assert_eq!(headers.iter().any(|h| h.eq_ignore_ascii_case("if-none-match: \"v1\"")), conditional);
             if conditional {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\na").unwrap();
+                drop(stream);
+                let (mut stream, _) = server.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let headers = BufReader::new(&stream).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                assert!(headers.iter().any(|h| h.eq_ignore_ascii_case("if-none-match: \"v1\"")));
                 stream.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n").unwrap();
             } else {
                 stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();

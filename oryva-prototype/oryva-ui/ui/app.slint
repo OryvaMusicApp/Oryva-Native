@@ -247,7 +247,10 @@ export global App {
     private property <duration> sampled-at;
     changed progress => { sampled-at = animation-tick(); }
     changed playing => { sampled-at = animation-tick(); }
-    out property <float> paint-progress: playing && !player-loading && duration-seconds > 0
+    // In the background the transport still publishes position every 250 ms.
+    // Avoid requesting a full window repaint at display refresh rate.
+    in property <bool> window-focused: true;
+    out property <float> paint-progress: window-focused && playing && !player-loading && duration-seconds > 0
         ? min(1, progress + clamp((animation-tick() - sampled-at) / 1s, 0, 0.25) * playback-rate / duration-seconds)
         : progress;
 
@@ -3187,7 +3190,7 @@ component FullscreenLyrics inherits Rectangle {
 component OrbitDots inherits Rectangle {
     in property <color> dot-color: Theme.light ? #111 : #fff;
     width: 96px; height: self.width;
-    property <angle> angle: App.reduced-motion ? 180deg : mod(animation-tick() / 1ms, 1150) * 360deg / 1150;
+    property <angle> angle: App.reduced-motion || !App.window-focused ? 180deg : mod(animation-tick() / 1ms, 1150) * 360deg / 1150;
     for side in [1, -1]: Rectangle {
         property <float> shade: App.reduced-motion ? (side == 1 ? 0 : 0.8) : (1 - side * cos(root.angle)) / 2;
         width: root.width * (10 - (App.reduced-motion ? 0 : self.shade * 2.4)) / 24;
@@ -3475,6 +3478,7 @@ component FullscreenPlayer inherits Rectangle {
                     clicked => { App.prev-track(); }
                 }
                 TransportButton {
+                    animate-loading: App.window-focused;
                     playing: App.playing; loading: App.player-loading;
                     clicked => { App.play-pause(); }
                 }
@@ -7011,7 +7015,7 @@ component MobileMiniPlayer inherits Rectangle {
             clicked => { App.toggle-like(App.now-index); }
         }
         ChromeButton { width: 36px; height: 40px; icon-size: 22px; label: Language.t("Previous"); icon: @image-url("icons/previous.svg"); clicked => { App.prev-track(); } }
-        TransportButton { width: 40px; dock: true; loading: App.player-loading; playing: App.playing; clicked => { App.play-pause(); } }
+        TransportButton { width: 40px; dock: true; animate-loading: App.window-focused; loading: App.player-loading; playing: App.playing; clicked => { App.play-pause(); } }
         ChromeButton { width: 36px; height: 40px; icon-size: 22px; label: Language.t("Next"); icon: @image-url("icons/next.svg"); clicked => { App.next-track(); } }
     }
     Rectangle {
@@ -7110,7 +7114,7 @@ component OryvaMiniPlayer inherits Rectangle {
         x: (parent.width - self.width) / 2; y: 15px; width: 110px; height: 34px;
         TouchArea {}
         MiniButton { x: 0px; label: "Previous"; icon: @image-url("icons/previous.svg"); clicked => { root.close-popovers(); App.prev-track(); } }
-        TransportButton { mini: true; loading: App.player-loading; playing: App.playing; clicked => { root.close-popovers(); App.play-pause(); } }
+        TransportButton { mini: true; animate-loading: App.window-focused; loading: App.player-loading; playing: App.playing; clicked => { root.close-popovers(); App.play-pause(); } }
         MiniButton { x: 80px; label: "Next"; icon: @image-url("icons/next.svg"); clicked => { root.close-popovers(); App.next-track(); } }
     }
     tools := Rectangle {
@@ -7535,13 +7539,13 @@ export component MainWindow inherits Window {
         interval: 180ms;
         triggered => { self.stop(); }
     }
-    private property <bool> animate-vibe: window-visible && !Auth.locked && App.page == 0
+    private property <bool> animate-vibe: window-visible && App.window-focused && !Auth.locked && App.page == 0
         && !App.fullscreen-player && !App.vibe-settings-open && !Shell.settings-open
         && !Shell.search-open && home-scroll > -vibe-height && !vibe-resume.running;
     changed animate-vibe => { App.vibe-tick(self.animate-vibe); }
     Timer {
         running: root.animate-vibe;
-        interval: 8ms;
+        interval: App.playing ? 33ms : 42ms;
         triggered => { App.vibe-tick(true); }
     }
     out property <length> vibe-bleed: vibe-expanded ? surface.home-bleed : 0px;

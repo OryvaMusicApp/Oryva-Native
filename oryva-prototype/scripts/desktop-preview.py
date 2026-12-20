@@ -101,10 +101,29 @@ def main():
         elif win:
             nsis = Path(os.environ["ProgramFiles(x86)"]) / "NSIS/makensis.exe"
             shutil.copyfile(root / "oryva-ui/ui/icons/oryva.ico", stage / "oryva.ico")
-            for mode in ("setup", "portable"):
-                subprocess.run([nsis, "/NOCD", f"/DOUTPUT={output / stem}-{mode}.exe",
-                                f"/D{mode.upper()}", root / "scripts/preview.nsi"],
-                               cwd=stage, check=True)
+            # Only remove files shipped by this build, even in a custom directory.
+            files = sorted((stage / base / "assets").rglob("*"), reverse=True)
+            (stage / "remove-assets.nsh").write_text("".join(
+                ('RMDir' if path.is_dir() else 'Delete') +
+                f' "$INSTDIR\\{path.relative_to(stage / base)}"\n' for path in files
+            ) + 'RMDir "$INSTDIR\\assets"\n', encoding="utf-8-sig")
+            subprocess.run([nsis, "/NOCD", f"/DOUTPUT={output / stem}-setup.exe",
+                            root / "scripts/preview.nsi"], cwd=stage, check=True)
+            portable = output / f"{stem}-portable.zip"
+            prefix = portable.stem + "/"
+            with zipfile.ZipFile(portable, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
+                for name in package.namelist():
+                    bundle.write(stage / name, prefix + name.removeprefix(base))
+                bundle.mkdir(prefix + "data/")
+                bundle.writestr(prefix + "portable.txt", "Oryva Native Preview\r\n")
+                bundle.writestr(prefix + "README.md",
+                    "Распакуйте папку целиком. Профиль и кэш находятся в data. "
+                    "Не передавайте эту папку другим людям. Учётные данные защищены Windows; "
+                    "на другом компьютере может потребоваться повторный вход.\n")
+            with zipfile.ZipFile(portable) as bundle:
+                if bundle.testzip() or not all(prefix + p in bundle.namelist()
+                        for p in (binary.name, "data/", "portable.txt", "assets/interface.tsv")):
+                    raise SystemExit("Portable archive verification failed")
         else:
             linux_packages(stage, output, stem)
     sums = []

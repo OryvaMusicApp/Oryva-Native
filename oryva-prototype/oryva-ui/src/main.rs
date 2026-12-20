@@ -22,6 +22,8 @@ mod collections;
 mod backdrop;
 mod covers;
 mod desktop;
+#[cfg(windows)]
+mod window_region;
 mod discord;
 #[cfg(target_os = "linux")]
 mod mpris;
@@ -1459,7 +1461,7 @@ fn run_ui(
     };
     #[cfg(not(all(target_os = "android", feature = "android-fixture")))]
     let audio_fixture = std::env::var_os("ORYVA_UI_AUDIO_FILE").map(PathBuf::from)
-        .or_else(|| matches!(options.scenario.as_str(), "playback" | "vibe-playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
+        .or_else(|| matches!(options.scenario.as_str(), "playback" | "vibe-playback" | "background-playback" | "visible-smoke" | "likes-smoke" | "audio-transport-smoke")
             .then(|| options.assets.join("data/oryva-fixture.wav")));
     let parity = std::env::var("ORYVA_UI_PARITY").as_deref() == Ok("1");
     let explicit_home_snapshot = std::env::var_os("ORYVA_UI_HOME_SNAPSHOT").map(PathBuf::from);
@@ -2461,6 +2463,8 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
             let weak = ui.as_weak();
             let state = _state.clone();
             let paste_modifier = std::cell::Cell::new(false);
+            #[cfg(windows)]
+            let region = window_region::Region::default();
             ui.window().on_winit_window_event(move |_window, event| {
                 use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
                 match event {
@@ -2489,6 +2493,9 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
                     _ => {}
                 }
                 if let Some(ui) = weak.upgrade() {
+                    if let WindowEvent::Focused(focused) = event {
+                        ui.global::<App>().set_window_focused(*focused);
+                    }
                     if matches!(event, WindowEvent::Focused(true)) && ui.window().is_visible() {
                         overlay::restore(&ui);
                     }
@@ -2509,6 +2516,11 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
                         }
                         if shell.get_edge_to_edge() != maximized {
                             shell.set_edge_to_edge(maximized);
+                        }
+                        #[cfg(windows)]
+                        if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                            | WindowEvent::RedrawRequested) {
+                            _window.with_winit_window(|native| region.sync(native, maximized));
                         }
                     }
                 }
@@ -3878,10 +3890,13 @@ fn install_timers(
                         phase = 2;
                     }
                 }
-                "vibe-playback" if phase == 0 => {
+                "vibe-playback" | "background-playback" if phase == 0 => {
                     let mut state = state.borrow_mut();
                     state.play_catalog(&[0], 0, "my-vibe");
                     publish_player(&ui, &mut state);
+                    if scenario == "background-playback" {
+                        app.set_window_focused(false);
+                    }
                     phase = 1;
                 }
                 "playback" => {

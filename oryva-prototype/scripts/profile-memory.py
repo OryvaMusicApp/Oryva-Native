@@ -14,6 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = {"idle": 4500, "library": 4500, "settings-profile": 12000}
 
 
+def render_ns(pid):
+    clients = {}
+    for fd in Path(f"/proc/{pid}/fdinfo").glob("*"):
+        try:
+            fields = dict(line.split(":", 1) for line in fd.read_text().splitlines() if ":" in line)
+        except OSError:
+            continue
+        if "drm-client-id" in fields and "drm-engine-render" in fields:
+            key = (fields.get("drm-pdev"), fields["drm-client-id"])
+            clients[key] = int(fields["drm-engine-render"].split()[0])
+    return sum(clients.values()) if clients else None
+
+
 def measure(binary, scenario):
     duration = SCENARIOS[scenario]
     with tempfile.TemporaryDirectory() as profile, tempfile.TemporaryFile() as log:
@@ -22,6 +35,7 @@ def measure(binary, scenario):
             ORYVA_UI_ASSETS=str(ROOT / "oryva-ui/assets"),
             ORYVA_UI_HOME_SNAPSHOT=str(ROOT / "oryva-ui/assets/home-fixture"),
             ORYVA_UI_PROFILE="1", ORYVA_UI_OFFLINE="1", ORYVA_SLINT_DATA_DIR=profile,
+            ORYVA_UI_VIBE_TIMING="1",
             ORYVA_UI_WINDOW_SIZE="1100x705", ORYVA_UI_SCENARIO=scenario,
             ORYVA_UI_DURATION_MS=str(duration),
         )
@@ -39,7 +53,12 @@ def measure(binary, scenario):
                     except (FileNotFoundError, ProcessLookupError):
                         break
                     if metrics:
-                        samples.append((elapsed, *(int(metrics[k]) / 1024 for k in ("Pss", "Rss", "SwapPss", "Pss_Anon"))))
+                        try:
+                            fields = rollup.with_name("stat").read_text().rsplit(")", 1)[1].split()
+                        except (FileNotFoundError, ProcessLookupError):
+                            break
+                        cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+                        samples.append((elapsed, *(int(metrics[k]) / 1024 for k in ("Pss", "Rss", "SwapPss", "Pss_Anon")), cpu, render_ns(proc.pid)))
                     time.sleep(0.1)
                 proc.wait(timeout=2)
             except BaseException:
@@ -52,11 +71,17 @@ def measure(binary, scenario):
             raise RuntimeError(f"{scenario} failed: {output[-1800:]}")
         # Compare the same settled window, including scrolling and tab changes.
         settled = [s for s in samples if 2 <= s[0] <= duration / 1000]
-        if not settled:
+        if len(settled) < 2:
             raise RuntimeError("No memory samples; check access to /proc/pid/smaps_rollup")
+        cpu = 100 * (settled[-1][5] - settled[0][5]) / (settled[-1][0] - settled[0][0])
+        first, last = settled[0], settled[-1]
+        gpu = ((last[6] - first[6]) / 1e7 / (last[0] - first[0])
+               if None not in (first[6], last[6]) and last[6] >= first[6] else float("nan"))
+        textures = re.findall(r"^VIBE_FRAME .*texture_bytes=(\d+)", output, re.M)
         return (statistics.median(s[1] for s in settled), max(s[1] for s in samples),
                 statistics.median(s[2] for s in settled), max(s[3] for s in samples),
-                statistics.median(s[4] for s in settled), len(samples))
+                statistics.median(s[4] for s in settled), len(samples), cpu,
+                len(textures), sum(map(int, textures)) / 1024**2, gpu)
 
 
 def main():
@@ -73,7 +98,7 @@ def main():
         with path.open("rb") as binary:
             while binary.read(1024 * 1024):
                 pass
-    print("MiB: scenario, binary, run, settled PSS, sampled peak PSS, settled RSS, peak SwapPss, settled anonymous PSS, samples")
+    print("MiB: scenario, binary, run, settled PSS, sampled peak PSS, settled RSS, peak SwapPss, settled anonymous PSS, samples, CPU % of one core, total Vibe frames, total texture MiB, DRM render %")
     for scenario in SCENARIOS:
         results = {path.resolve(): [] for path in args.binaries}
         for run in range(args.runs):

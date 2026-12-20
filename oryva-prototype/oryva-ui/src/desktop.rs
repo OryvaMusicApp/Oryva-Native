@@ -1986,7 +1986,8 @@ pub(crate) fn profile_dir() -> Result<PathBuf, Box<dyn Error>> {
         return Ok(path.join("oryva-slint"));
     }
     #[cfg(target_os = "windows")]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let base = oryva_platform::portable_data().map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"));
     #[cfg(target_os = "android")]

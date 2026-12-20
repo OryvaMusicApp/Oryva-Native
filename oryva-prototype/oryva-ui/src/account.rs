@@ -209,6 +209,10 @@ fn dirs_for_lock() -> Option<std::path::PathBuf> {
 
 #[cfg(not(target_os = "android"))]
 fn dirs_for_lock() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some(data) = oryva_platform::portable_data() {
+        return Some(data.join(".oryva-native"));
+    }
     if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
     } else {

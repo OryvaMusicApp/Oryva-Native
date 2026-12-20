@@ -121,25 +121,47 @@ pub trait KeyringAdapter: Send + Sync {
 
 pub struct KeyringImpl;
 
+/// Resolve the marker once so removing it mid-session cannot switch profiles.
+#[cfg(windows)]
+pub fn portable_data() -> Option<&'static std::path::Path> {
+    static DATA: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let root = exe.parent()?;
+        root.join("portable.txt").is_file().then(|| root.join("data"))
+    }).as_deref()
+}
+
+#[cfg(not(target_os = "android"))]
+fn vault_entry(service: &str, user: &str) -> keyring::Result<keyring::Entry> {
+    #[cfg(windows)]
+    if let Some(path) = portable_data() {
+        use sha2::{Digest, Sha256};
+        let id = Sha256::digest(path.as_os_str().as_encoded_bytes());
+        return keyring::Entry::new(&format!("{service}.portable.{id:x}"), user);
+    }
+    keyring::Entry::new(service, user)
+}
+
 #[cfg(target_os = "android")]
 mod android_vault;
 
 #[cfg(not(target_os = "android"))]
 impl KeyringAdapter for KeyringImpl {
     fn set_password(&self, service: &str, user: &str, password: &str) -> Result<(), String> {
-        keyring::Entry::new(service, user)
+        vault_entry(service, user)
             .and_then(|entry| entry.set_password(password))
             .map_err(|e| e.to_string())
     }
     fn get_password(&self, service: &str, user: &str) -> Result<Option<String>, String> {
-        match keyring::Entry::new(service, user).and_then(|entry| entry.get_password()) {
+        match vault_entry(service, user).and_then(|entry| entry.get_password()) {
             Ok(password) => Ok(Some(password)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
     fn delete_password(&self, service: &str, user: &str) -> Result<(), String> {
-        match keyring::Entry::new(service, user).and_then(|entry| entry.delete_credential()) {
+        match vault_entry(service, user).and_then(|entry| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.to_string()),
         }

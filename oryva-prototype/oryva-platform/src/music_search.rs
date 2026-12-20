@@ -1,5 +1,5 @@
 //! Catalog-only YouTube Music search through the public Oryva web transport.
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, io::Read, time::{Duration, Instant}};
 
 use oryva_core::catalog::{
     Album, AlbumCredit, Artist, ArtistCredit, Cover, Playlist, SearchResult, Track,
@@ -41,15 +41,45 @@ pub(super) fn search(
     if let Some(params) = params {
         payload["params"] = params.into();
     }
-    let request = client
-        .post(origin.join(PROXY_PATH).expect("valid Oryva origin"))
-        .timeout(Duration::from_secs(6))
-        .json(&payload);
-    let response: Value = super::json(request, "YouTube Music search")?;
+    let response = search_response(client, origin, &payload)?;
     Ok(map(&response)
         .into_iter()
         .filter(|item| kind == "all" || identity(item).0 == kind)
         .collect())
+}
+
+// A read-only POST. Keep the existing deadline across both attempts and
+// request compressed JSON to reduce exposure to mid-body disconnects.
+fn search_response(client: &Client, origin: &Url, payload: &Value) -> Result<Value, String> {
+    use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING};
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    for attempt in 0..2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { break; }
+        let mut request = client.post(origin.join(PROXY_PATH).expect("valid Oryva origin"))
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "gzip")
+            .timeout(remaining).json(payload);
+        if attempt != 0 { request = request.header(CONNECTION, "close"); }
+        let response = super::send(request, "YouTube Music search")?;
+        let gzip = response.headers().get(CONTENT_ENCODING)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let mut bytes = Vec::new();
+        let read = if gzip {
+            flate2::read::GzDecoder::new(response.take(LIMIT + 1)).take(LIMIT + 1).read_to_end(&mut bytes)
+        } else {
+            response.take(LIMIT + 1).read_to_end(&mut bytes)
+        };
+        if bytes.len() as u64 > LIMIT { return Err("YouTube Music search: response too large".into()); }
+        if read.is_err() { continue; }
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => return Ok(value),
+            Err(error) if error.is_eof() => continue,
+            Err(_) => return Err("YouTube Music search: invalid catalog response".into()),
+        }
+    }
+    Err("YouTube Music search: interrupted response".into())
 }
 
 fn values(value: &Value) -> &[Value] {
@@ -500,6 +530,38 @@ pub(super) fn ordered_music(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_search_recovers_with_compressed_response() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let headers = reader.by_ref().lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                assert!(headers.iter().any(|h| h.eq_ignore_ascii_case("accept-encoding: gzip")));
+                let mut body = [0; 2];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"{}");
+                if attempt == 0 {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"ok\":").unwrap();
+                } else {
+                    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+                    gzip.write_all(br#"{"ok":true}"#).unwrap();
+                    let bytes = gzip.finish().unwrap();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                    stream.write_all(&bytes).unwrap();
+                }
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        assert_eq!(search_response(&client, &origin, &json!({})).unwrap(), json!({"ok":true}));
+        server.join().unwrap();
+    }
 
     #[test]
     fn artist_search_keeps_top_and_distinct_namesakes() {
