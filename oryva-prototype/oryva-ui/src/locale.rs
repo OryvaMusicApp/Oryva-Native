@@ -101,6 +101,21 @@ fn release_date(language: usize, raw: &str) -> SharedString {
         .replace("{y}", &day.year().to_string()).into()
 }
 
+fn member_since(language: usize, raw: &str) -> SharedString {
+    let date = release_date(language, raw);
+    if let Some((head, tail)) = date.split_once(' ') {
+        match COPY.lines().next().unwrap().split('\t').nth(language) {
+            Some("ru" | "ru-x-flip") => return format!("в Oryva с {tail}").into(),
+            Some("uk") => return format!("в Oryva з {tail}").into(),
+            Some("en") => if let Some((_, year)) = tail.split_once(", ") {
+                return format!("On Oryva since {head} {year}").into();
+            },
+            _ => {}
+        }
+    }
+    format!("{}: {date}", lookup(language, "Registration date")).into()
+}
+
 fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
     format_stat(language, raw, if duration { Stat::Minutes } else { Stat::Number })
 }
@@ -183,6 +198,7 @@ pub(super) fn install(ui: &MainWindow) {
     language.on_profile_stat(|i, raw, duration| profile_stat(i as usize, &raw, duration));
     language.on_play_count(|i, raw| format_stat(i as usize, &raw, Stat::Plays));
     language.on_release_date(|i, raw| release_date(i as usize, &raw));
+    language.on_member_since(|i, raw| member_since(i as usize, &raw));
     language.on_song_count(|i, count| media_count(i as usize, count, false));
     language.on_track_count(|i, count| media_count(i as usize, count, true));
     language.on_match_count(|i, count, total| {

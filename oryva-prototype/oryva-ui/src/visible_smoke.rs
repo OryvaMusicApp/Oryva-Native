@@ -439,7 +439,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(prefs.device_name, "Fixture");
                 assert_eq!(prefs.download_limit_gb, 20);
                 assert!(prefs.yandex_also_like && !prefs.youtube_library);
-                println!("SETTINGS_SMOKE_OK playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true cache_limit=true");
+                settings.invoke_search("сменить почту".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Account);
+                println!("SETTINGS_SMOKE_OK account=true playback=true search=true theme_menu=true theme_color=true library=true equalizer=true shortcuts=true nav_scroll=true persistence=true quality=true overlay=true overlay_shortcuts=true language=true cache_limit=true");
                 if global_smoke {
                     assert!(settings.get_global_available(), "no global shortcut backend");
                     settings.invoke_set_toggle(crate::SettingsToggle::GlobalShortcuts, true);
@@ -684,7 +686,8 @@ pub fn start_account(ui: &MainWindow) -> Timer {
         }
         if !auth.get_locked() || auth.get_busy() || auth.get_recoverable() { return; }
         if submitted {
-            assert_eq!(auth.get_message().as_str(), "Enter your email and password.");
+            assert_eq!(auth.get_message().as_str(), "Enter a valid email address.");
+            assert_eq!(auth.get_step(), crate::AuthStep::Login);
             assert!(!ui.global::<Shell>().get_search_open());
             assert_eq!(ui.global::<App>().get_track_count(), 0);
             println!("ACCOUNT_SMOKE_OK");
@@ -2160,6 +2163,13 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
     if std::env::var_os("ORYVA_SLINT_DATA_DIR").is_none() {
         return Err("home-account-smoke requires an isolated data directory".into());
     }
+    let expected_security = match std::env::var("ORYVA_TEST_SECURITY").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        Ok(_) => return Err("ORYVA_TEST_SECURITY must be 0 or 1".into()),
+        Err(_) => None,
+    };
+    let mut panel_requested = false;
     let restore = std::env::var("ORYVA_TEST_RESTORE").as_deref() == Ok("1");
     let mut credentials = if restore {
         None
@@ -2208,13 +2218,44 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
             println!("HOME_ACCOUNT_STAGE login=true");
         }
         if settings_only {
-            assert!(!auth.get_name().is_empty());
-            app.invoke_nav(4);
-            assert!(ui.global::<Shell>().get_settings_open());
             let settings = ui.global::<crate::Settings>();
-            settings.invoke_search("privacy".into());
-            assert_eq!(settings.get_page(), crate::SettingsPage::Profile);
-            assert!(auth.get_privacy().row_count() > 0);
+            if !panel_requested {
+                assert!(!auth.get_name().is_empty());
+                app.invoke_nav(4);
+                assert!(ui.global::<Shell>().get_settings_open());
+                settings.invoke_search("privacy".into());
+                assert_eq!(settings.get_page(), crate::SettingsPage::Profile);
+                assert!(auth.get_privacy().row_count() > 0);
+                if expected_security.is_some() {
+                    assert!(auth.get_can_reset() && !auth.get_joined().is_empty());
+                    settings.invoke_search("change email".into());
+                    assert_eq!(settings.get_page(), crate::SettingsPage::Account);
+                    // The view may initialize on the next frame. The callback
+                    // coalesces this read with any already pending panel load.
+                    auth.invoke_manage_sessions("".into());
+                    assert!(auth.get_loading_sessions());
+                    panel_requested = true;
+                    return;
+                }
+            }
+            if let Some(enabled) = expected_security {
+                if auth.get_loading_sessions() { return; }
+                assert!(auth.get_session_error().is_empty());
+                assert_eq!(auth.get_can_delete(), enabled);
+                assert_eq!(auth.get_can_change_email(), enabled);
+                let sessions = auth.get_sessions();
+                if enabled {
+                    let current = sessions.row_data(0).expect("current session");
+                    assert!(current.current && current.online);
+                    assert!(!current.time.is_empty() && !current.seen_date.is_empty() && !current.seen_time.is_empty());
+                    assert!(current.platform.eq_ignore_ascii_case(std::env::consts::OS));
+                    assert!(current.title.contains(env!("CARGO_PKG_VERSION")));
+                    assert_eq!(sessions.iter().filter(|row| row.current).count(), 1);
+                } else {
+                    assert_eq!(sessions.row_count(), 0);
+                }
+                println!("SETTINGS_SECURITY_SMOKE_OK enabled={enabled} devices={enabled}");
+            }
             println!("SETTINGS_ACCOUNT_SMOKE_OK login=true profile=true privacy=true");
             let _ = slint::quit_event_loop();
             return;
@@ -2269,6 +2310,203 @@ mod menu_tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(self.0.clone())
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct SnapshotClock(Rc<Cell<Duration>>);
+
+    impl Platform for SnapshotClock {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(Default::default()))
+        }
+
+        fn duration_since_start(&self) -> Duration {
+            self.0.get()
+        }
+    }
+
+    impl SnapshotClock {
+        fn install() -> Self {
+            let clock = Self::default();
+            slint::platform::set_platform(Box::new(clock.clone())).unwrap();
+            clock
+        }
+
+        fn settled_frame(&self, ui: &MainWindow) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+            // Render the initial state, fire the 16 ms timer, then finish the 220 ms reveal.
+            let frame = |ms| {
+                self.0.set(self.0.get() + Duration::from_millis(ms));
+                slint::platform::update_timers_and_animations();
+                ui.window().take_snapshot().unwrap()
+            };
+            frame(0);
+            frame(32);
+            frame(300)
+        }
+    }
+
+    #[test]
+    fn account_dialogs_open_and_escape_keeps_settings_open() {
+        use crate::{AccountDialog, Settings, SettingsPage};
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_locked(false);
+        auth.set_can_reset(true);
+        auth.set_can_delete(true);
+        auth.set_can_change_email(true);
+        auth.set_email("listener@example.invalid".into());
+        let requested = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        auth.on_manage_sessions({
+            let requested = requested.clone();
+            move |id| {
+                requested.borrow_mut().push(id.to_string());
+            }
+        });
+        auth.set_sessions(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::SessionRow { id: "desktop".into(), current: true, online: true,
+                title: "Linux · Oryva".into(), platform: "Linux".into(), ..Default::default() },
+            crate::SessionRow { id: "phone".into(), current: false, online: true,
+                title: "Android · Oryva".into(), platform: "Android".into(), ..Default::default() },
+        ])));
+        let settings = ui.global::<Settings>();
+        settings.set_about_links_available(true);
+        settings.set_title("Account".into());
+        settings.set_description("Email, password and devices.".into());
+        settings.set_page(SettingsPage::Account);
+        let shell = ui.global::<Shell>();
+        shell.set_settings_open(true);
+        ui.show().unwrap();
+        ui.window().take_snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(32));
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+        assert_eq!(&*requested.borrow(), &[""]);
+        assert_eq!(settings.get_page(), SettingsPage::Account);
+        for (x, y, dialog) in [(950., 275., AccountDialog::Email), (950., 327., AccountDialog::Password),
+            (710., 563., AccountDialog::Delete)] {
+            click(ui.window(), x, y);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(settings.get_account_dialog(), dialog);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                let frame = ui.window().take_snapshot().unwrap();
+                image::RgbaImage::from_raw(frame.width(), frame.height(),
+                    frame.as_slice().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
+                    .unwrap().save(std::path::PathBuf::from(dir).join(format!("account-{dialog:?}.png"))).unwrap();
+            }
+            if dialog == AccountDialog::Password {
+                auth.set_password_challenge("fixture".into());
+                slint::platform::update_timers_and_animations();
+            }
+            if dialog == AccountDialog::Email {
+                auth.set_pending_email("new@example.invalid".into());
+                slint::platform::update_timers_and_animations();
+            }
+            if dialog == AccountDialog::Delete {
+                auth.set_deletion_challenge("fixture".into());
+                slint::platform::update_timers_and_animations();
+            }
+            ui.window().take_snapshot().unwrap();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+            assert_eq!(settings.get_account_dialog(), AccountDialog::Closed);
+            assert!(shell.get_settings_open());
+        }
+        // A server without deletion must never offer an OTP even when password reset works.
+        auth.set_can_delete(false);
+        auth.set_deletion_challenge("".into());
+        auth.on_request_deletion(|| panic!("unsupported server must not request deletion"));
+        let support = Rc::new(Cell::new(false));
+        settings.on_open_about_link({
+            let support = support.clone();
+            move |index| support.set(index == 1)
+        });
+        click(ui.window(), 710., 563.);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(settings.get_account_dialog(), AccountDialog::Delete);
+        let frame = ui.window().take_snapshot().unwrap();
+        let y = (390..570).find(|y| frame.as_slice()[y * 1200 + 690].r > 225).expect("support button");
+        click(ui.window(), 690., y as f32 + 10.);
+        assert!(support.get());
+        assert_eq!(settings.get_account_dialog(), AccountDialog::Closed);
+        // The current device has no action. The other row requires confirmation.
+        click(ui.window(), 950., 450.);
+        click(ui.window(), 950., 450.);
+        assert_eq!(&*requested.borrow(), &[""]);
+        click(ui.window(), 950., 508.);
+        assert_eq!(&*requested.borrow(), &[""]);
+        click(ui.window(), 950., 508.);
+        assert_eq!(&*requested.borrow(), &["", "phone"]);
+        click(ui.window(), 820., 387.);
+        assert_eq!(&*requested.borrow(), &["", "phone"]);
+        click(ui.window(), 820., 387.);
+        assert_eq!(&*requested.borrow(), &["", "phone", "revoke-others"]);
+        click(ui.window(), 970., 387.);
+        assert_eq!(&*requested.borrow(), &["", "phone", "revoke-others", ""]);
+        assert_eq!(settings.get_page(), SettingsPage::Account);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn pending_deletion_requires_a_separate_restore_click_and_cancel_returns_to_login() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        crate::locale::install(&ui);
+        let language = ui.global::<crate::Language>();
+        language.set_selected(2);
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_locked(true);
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        for (y, text) in [(337., "listener@example.invalid"), (418., "fixture-only")] {
+            click(ui.window(), 715., y);
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        }
+        auth.set_delete_date("2026-12-26".into());
+        auth.set_delete_time("15:12 (UTC+01:00)".into());
+        assert!(language.invoke_release_date(language.get_selected(), auth.get_delete_date()).contains("26 декабря 2026"));
+        auth.set_step(crate::AuthStep::RestoreAccount);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        auth.on_restore_account({
+            let requests = requests.clone();
+            move |email, password| {
+                requests.borrow_mut().push(email == "listener@example.invalid" && password == "fixture-only");
+            }
+        });
+        let login_password_empty = Rc::new(Cell::new(None));
+        auth.on_login({
+            let empty = login_password_empty.clone();
+            move |_, password| empty.set(Some(password.is_empty()))
+        });
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::RgbaImage::from_raw(frame.width(), frame.height(),
+                frame.as_slice().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect())
+                .unwrap().save(std::path::PathBuf::from(dir).join("account-restore.png")).unwrap();
+        }
+        let y = (350..580).find(|y| (780..930).all(|x| frame.as_slice()[y * 1200 + x].r > 210))
+            .expect("visible restore button");
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+        assert_eq!(login_password_empty.get(), None);
+        assert!(requests.borrow().is_empty());
+        click(ui.window(), 810., y as f32 + 16.);
+        assert_eq!(&*requests.borrow(), &[true], "restore must use the original login fields once");
+        click(ui.window(), 606., y as f32 + 16.);
+        clock.settled_frame(&ui);
+        assert_eq!(auth.get_step(), crate::AuthStep::Login);
+        assert!(auth.get_delete_date().is_empty() && auth.get_delete_time().is_empty());
+        assert_eq!(login_password_empty.get(), None);
+        click(ui.window(), 750., 510.);
+        assert_eq!(login_password_empty.get(), Some(true), "cancel must clear the previous password");
+        assert_eq!(requests.borrow().len(), 1);
+        ui.hide().unwrap();
     }
 
     #[test]

@@ -5,12 +5,12 @@
 import { Button, CheckBox, Slider, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 import { ChromeButton, MobileNav, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
 import { OryvaMenu, SortPopup, MenuItem, MenuSurface } from "menu.slint";
-import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption } from "login.slint";
+import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption, SessionRow } from "login.slint";
 import { Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
-import { ProfileField, ProfilePrivacy, ProfileSettings, ProfileCrop, ImportReview, ImportChoice } from "settings.slint";
+import { ProfileField, ProfilePrivacy, ProfileSettings, AccountSettings, ProfileCrop, ImportReview, ImportChoice } from "settings.slint";
 export { ImportChoice }
-export { Auth, AuthStep, PrivacyOption }
+export { Auth, AuthStep, PrivacyOption, SessionRow }
 import { Language } from "language.slint";
 import { TransportButton, PlayerFrame, QualityMenu } from "player.slint";
 export { Language }
@@ -619,6 +619,7 @@ export global App {
 // ---------------------------------------------------------------------------
 
 component CoverArt inherits Rectangle {
+    out property <bool> missing: artwork.source.width == 0;
     in property <bool> reveal;
     in property <int> track-index: -1;
     in property <length> radius: 8px;
@@ -8398,6 +8399,37 @@ export component MainWindow inherits Window {
                 double-click-queues: App.double-click-queues;
                 changed-track-click(value) => { App.set-double-click-queues(value); }
                 open-local-tracks => { root.close-settings(); App.nav(10); }
+                if Settings.page == SettingsPage.Account: VerticalLayout {
+                    spacing: 24px;
+                    if Auth.enabled: HorizontalLayout {
+                        spacing: 16px; cross-axis-alignment: center;
+                        Rectangle {
+                            width: 64px; height: 64px;
+                            avatar := CoverArt {
+                                width: 64px; height: 64px; radius: 12px;
+                                cover-slot: App.account-profile.avatar-slot;
+                                if avatar.missing: Text {
+                                    text: Settings.initial(Auth.name); font-size: 26px; font-weight: 600;
+                                    color: Theme.foreground; horizontal-alignment: center; vertical-alignment: center;
+                                }
+                            }
+                            if Auth.sessions.length > 0 && Auth.sessions[0].online: Rectangle {
+                                x: 52px; y: 52px; width: 18px; height: 18px; border-radius: 9px;
+                                background: #00bf87; border-width: 2px; border-color: Theme.light ? Theme.surface : #1c1c1c;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center; spacing: 4px;
+                            Text { text: Auth.name; color: Theme.foreground; font-size: 23px; font-weight: 650; overflow: elide; }
+                            Text {
+                                text: (Auth.username == "" ? "" : "@" + Auth.username) + (Auth.joined == "" ? "" :
+                                    (Auth.username == "" ? "" : " · ") + Language.member-since(Language.selected, Auth.joined));
+                                color: Theme.tertiary; font-size: 12px; wrap: word-wrap;
+                            }
+                        }
+                    }
+                    AccountSettings {}
+                }
                 if Settings.page == SettingsPage.Profile: VerticalLayout {
                     spacing: 16px;
                     if Auth.enabled && Auth.crop.width == 0: ProfileView { own: true; }

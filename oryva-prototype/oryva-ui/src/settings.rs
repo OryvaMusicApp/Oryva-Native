@@ -133,6 +133,7 @@ const GROUPS: &[(&str, &[SettingsPage])] = &[
         "Application",
         &[
             SettingsPage::Profile,
+            SettingsPage::Account,
             SettingsPage::Storage,
             SettingsPage::About,
         ],
@@ -1016,10 +1017,14 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
             "Show what you're listening to on Discord with album art, artist badge and progress bar.",
             "rich presence artwork timeline дискорд",
         ),
+        SettingsPage::Account => (
+            "Account", "Email, password and devices.",
+            "registration delete account почта пароль регистрация удалить аккаунт устройства",
+        ),
         SettingsPage::Profile => (
             "Profile",
             "Your profile and appearance.",
-            "avatar name email biography statistics public sign out privacy sync профиль приватность аккаунт",
+            "avatar name biography statistics public sign out privacy sync профиль приватность",
         ),
         SettingsPage::Storage => (
             "Cache & Storage",
@@ -1069,6 +1074,9 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                         SettingsPage::Playback => matches_playback_translation(0, &query),
                         SettingsPage::Overlay => matches_settings_translation(OVERLAY_SEARCH, 1..3, &query),
                         SettingsPage::Audio => matches_settings_translation(AUDIO_SEARCH, 1..7, &query),
+                        SettingsPage::Account => matches(&query, &[title, description, keywords])
+                            || [title, description, "Registration date", "Change email", "Password", "Reset password", "Delete account", "Devices"]
+                                .iter().any(|text| crate::locale::matches(text, &query)),
                         _ => matches(&query, &[title, description, keywords]),
                     };
                     (tab_matches || translated_tabs.contains(&title)
@@ -1600,6 +1608,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             .collect(),
     ));
     settings.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
+    settings.set_account_platform(match std::env::consts::OS {
+        "linux" => "Linux", "macos" => "macOS", "android" => "Android", "windows" => "Windows",
+        "ios" => "iOS", other => other,
+    }.into());
+    settings.on_initial(|name| name.trim().chars().next().unwrap_or('O').to_uppercase().to_string().into());
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
         settings.set_about_links_available(true);
@@ -2144,8 +2157,9 @@ mod tests {
                 .iter()
                 .map(|group| group.tabs.row_count())
                 .collect::<Vec<_>>(),
-            [3, 2, 5, 3]
+            [3, 2, 5, 4]
         );
+        assert_eq!(groups("сменить почту", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Account);
         let matched = groups("  ЭКВАЛАЙЗЕР  ", false);
         assert_eq!(matched.len(), 1);
         assert_eq!(

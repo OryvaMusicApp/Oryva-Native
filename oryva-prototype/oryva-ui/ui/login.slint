@@ -9,7 +9,12 @@ export struct PrivacyOption {
     checked: bool,
 }
 
-export enum AuthStep { Login, Register, Profile, Verify, Code, NewPassword }
+export enum AuthStep { Login, Register, Profile, Verify, Code, NewPassword, RestoreAccount }
+
+export struct SessionRow {
+    id: string, title: string, platform: string, current: bool, online: bool,
+    time: string, seen-date: string, seen-time: string,
+}
 
 export global Auth {
     in-out property <AuthStep> step;
@@ -18,6 +23,7 @@ export global Auth {
     in-out property <bool> reset-available;
     in-out property <bool> reset;
     in-out property <bool> reset-done;
+    in-out property <bool> deletion-scheduled;
     in-out property <string> challenge;
     in-out property <string> issued-email;
     in-out property <string> code;
@@ -38,6 +44,27 @@ export global Auth {
     in-out property <string> display-name;
     in-out property <string> username;
     in-out property <string> email;
+    in property <string> joined;
+    in property <bool> can-reset;
+    in property <bool> can-delete;
+    in property <bool> can-change-email;
+    in property <string> password-challenge;
+    in property <int> password-deadline;
+    callback change-password(bool, string, string, string);
+    in property <[SessionRow]> sessions;
+    in property <bool> loading-sessions;
+    in property <string> session-error;
+    callback manage-sessions(string);
+    in-out property <string> pending-email;
+    in property <string> old-challenge;
+    in property <string> new-challenge;
+    in property <int> email-deadline;
+    callback request-email(string, string);
+    callback verify-email(string, string);
+    in property <string> deletion-challenge;
+    in property <int> deletion-deadline;
+    callback request-deletion();
+    callback confirm-deletion(string);
     in-out property <string> bio;
     in-out property <[PrivacyOption]> privacy;
     in property <string> media-message;
@@ -48,6 +75,9 @@ export global Auth {
     callback pick-media(bool);
     callback save-crop(int, int, int, int);
     callback login(string, string);
+    callback restore-account(string, string);
+    in-out property <string> delete-date;
+    in-out property <string> delete-time;
     callback retry();
     callback logout();
     callback set-privacy(int, bool);
@@ -59,6 +89,7 @@ export component AccountButton inherits Rectangle {
     in property <bool> tab;
     in property <bool> form-button;
     in property <bool> verification;
+    in property <bool> compact;
     in property <bool> resend;
     in property <bool> themed-link;
     in property <bool> link: root.themed-link;
@@ -67,12 +98,12 @@ export component AccountButton inherits Rectangle {
     in property <bool> primary;
     in property <bool> enabled: true;
     callback clicked;
-    height: 40px;
+    height: Shell.settings-open && !root.link ? 44px : 40px;
     border-radius: 10px;
     border-width: 1px;
     border-color: keys.has-focus ? (root.themed-link ? Theme.secondary : #ffffff60) : transparent;
     opacity: root.enabled ? 1 : 0.6;
-    background: root.link ? transparent : Shell.settings-open ? (primary ? #d9d9dd : #29292b) : root.verification ? (primary ? (hit.has-hover ? white : #f4f4f5) : (hit.has-hover ? #3a3a40 : #303035)) :
+    background: root.link ? transparent : Shell.settings-open ? (primary ? (hit.has-hover ? #e4e4e7 : white) : (hit.has-hover ? #39393b : #2c2c2e)) : root.verification ? (primary ? (hit.has-hover ? white : #f4f4f5) : (hit.has-hover ? #3a3a40 : #303035)) :
         primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : root.tab ? (hit.has-hover ? #242426 : #19191a) : (hit.has-hover ? #333335 : #29292b);
     animate background, border-color { duration: 150ms; }
     accessible-role: button;
@@ -87,7 +118,7 @@ export component AccountButton inherits Rectangle {
         color: root.themed-link ? (hit.has-hover ? Theme.foreground : Theme.tertiary)
             : root.primary ? root.primary-ink : root.resend ? white : root.link ? (hit.has-hover ? white : #ffffffbf)
             : root.tab ? (hit.has-hover ? white : #ffffffb3) : #ffffffd9;
-        font-size: root.resend ? 14px : root.link ? 12px : root.verification ? (root.primary ? 15px : 21px) : root.form-button ? 14px : 13px;
+        font-size: root.compact ? 13px : root.resend ? 14px : root.link ? 12px : root.verification ? (root.primary ? 15px : 21px) : root.form-button ? 14px : 13px;
         font-weight: root.link ? 400 : root.form-button || root.tab ? 500 : 600;
         horizontal-alignment: root.resend ? left : root.link ? right : center;
         overflow: elide;
@@ -110,7 +141,7 @@ export component AccountButton inherits Rectangle {
     }
 }
 
-component LoginField inherits Rectangle {
+export component LoginField inherits Rectangle {
     out property <bool> editing: self.visible && editor.has-focus;
     in property <string> label;
     in property <string> placeholder;
@@ -126,8 +157,8 @@ component LoginField inherits Rectangle {
     public function activate() { editor.focus(); }
     public function conceal() { root.revealed = false; }
     height: digits ? 56px : verification ? 48px : 44px;
-    background: verification ? #151517 : #111112;
-    border-radius: verification ? 10px : 8px;
+    background: Shell.settings-open ? #2c2c2e : verification ? #151517 : #111112;
+    border-radius: verification || Shell.settings-open ? 10px : 8px;
     border-width: (verification ? editor.has-focus : root.invalid) ? 2px : 1px;
     border-color: verification ? (editor.has-focus ? white : #71717a) : root.invalid ? #ff2020 : editor.has-focus ? #ffffff36 : #ffffff26;
     animate border-color { duration: 150ms; }
@@ -162,7 +193,7 @@ component LoginField inherits Rectangle {
         accepted => { root.accepted(); }
         edited => {
             if root.digits && Auth.filter-code(self.text) != self.text { self.text = Auth.filter-code(self.text); }
-            Auth.message = ""; Auth.reset-done = false;
+            Auth.message = ""; Auth.reset-done = false; Auth.deletion-scheduled = false;
         }
     }
     if root.secret && !root.verification: Rectangle {
@@ -208,7 +239,8 @@ export component LoginScreen inherits Rectangle {
     private property <bool> request: step == AuthStep.Verify;
     private property <bool> verifying: step == AuthStep.Code;
     private property <bool> changing: step == AuthStep.NewPassword;
-    private property <bool> email-flow: request || verifying || changing;
+    private property <bool> restoring-account: step == AuthStep.RestoreAccount;
+    private property <bool> email-flow: request || verifying || changing || restoring-account;
     private property <bool> reuse: request && Auth.countdown > 0 && Auth.issued-email == Auth.normalize-email(address.text);
     private property <bool> error: !Auth.busy && Auth.message != "";
     private property <bool> forgot: signing-in && Auth.reset-available && !Auth.recoverable;
@@ -224,18 +256,24 @@ export component LoginScreen inherits Rectangle {
         Auth.countdown = 0;
         Auth.code = "";
         Auth.reset = false;
+        Auth.delete-date = "";
+        Auth.delete-time = "";
     }
     function select-mode(mode: AuthStep) {
         if !Auth.busy && !Auth.recoverable && mode != root.step && !(root.profile && mode == AuthStep.Register) {
             Auth.message = "";
             Auth.reset-done = false;
+            Auth.deletion-scheduled = false;
             confirmation.text = "";
             Auth.step = mode;
         }
     }
     function back() {
         Auth.message = "";
-        if root.changing {
+        if root.restoring-account {
+            root.clear-secrets();
+            Auth.step = AuthStep.Login;
+        } else if root.changing {
             Auth.step = AuthStep.Code;
         } else if root.profile {
             Auth.step = AuthStep.Register;
@@ -261,7 +299,7 @@ export component LoginScreen inherits Rectangle {
                 Auth.login(address.text, secret.text);
             } else if root.request {
                 Auth.send-code(address.text);
-            } else {
+            } else if !root.restoring-account {
                 Auth.advance(address.text, secret.text, confirmation.text);
             }
         }
@@ -299,6 +337,7 @@ export component LoginScreen inherits Rectangle {
             Auth.name-draft = "";
             Auth.step = AuthStep.Login;
             Auth.reset-done = false;
+            Auth.deletion-scheduled = false;
         }
     }
     property <bool> ready: Auth.locked && !Auth.busy && !Auth.recoverable;
@@ -371,8 +410,9 @@ export component LoginScreen inherits Rectangle {
             width: parent.width - self.x - (brand.visible ? 36px : 16px);
             y: (parent.height - self.height) / 2;
             height: self.button-y + (root.email-flow ? 48px : 44px);
-            private property <length> first-y: root.registering ? 116px : root.reset-done ? 85px + status.preferred-height : 82px;
-            private property <length> button-y: (root.profile ? display-name.y + 64px : root.registering ? 342px :
+            private property <length> first-y: root.registering ? 116px : root.reset-done || Auth.deletion-scheduled ? 85px + status.preferred-height : 82px;
+            private property <length> button-y: (root.restoring-account ? deadline.y + deadline.height + 28px :
+                root.profile ? display-name.y + 64px : root.registering ? 342px :
                 root.request ? (Auth.reset ? 136px : info.y + info.height + 16px) : root.verifying ? code.y + 120px :
                 root.changing ? confirmation.y + 64px : self.first-y + 145px + (root.forgot ? 24px : 0px))
                 + (root.error ? (root.email-flow ? message.height + 34px : max(7px, message.height - 8px)) : 0px);
@@ -398,15 +438,39 @@ export component LoginScreen inherits Rectangle {
                 }
             }
             status := Text {
-                visible: root.profile || root.reset-done;
+                visible: root.profile || root.reset-done || Auth.deletion-scheduled;
                 x: 0px; y: root.profile ? 91px : 58px; width: parent.width; wrap: word-wrap;
-                text: Language.t(root.profile ? "Set up your profile" : "Password updated. Sign in with your new password.");
+                text: Language.t(root.profile ? "Set up your profile" : Auth.deletion-scheduled ?
+                    "Deletion scheduled. Sign in within 7 days to restore your account." : "Password updated. Sign in with your new password.");
                 color: #ffffffbf; font-size: root.profile ? 13px : 14px;
             }
             if root.request || root.verifying || root.changing: Text {
                 x: 0px; y: 0px;
                 text: Language.t(root.changing ? "New password" : root.request && Auth.reset ? "Forgot your password?" : "Verify your email");
                 font-size: 22px; font-weight: 600; color: white;
+            }
+            restore-heading := Text {
+                visible: root.restoring-account;
+                x: 0px; y: 0px; width: parent.width; height: self.preferred-height;
+                text: Language.t("Account scheduled for deletion"); color: white; wrap: word-wrap;
+                font-size: 22px; font-weight: 600;
+            }
+            restore-address := Text {
+                visible: root.restoring-account;
+                x: 0px; y: restore-heading.height + 12px; width: parent.width; height: self.preferred-height;
+                text: address.text; color: #dedee3; font-size: 14px; overflow: elide;
+            }
+            restore-info := Text {
+                visible: root.restoring-account;
+                x: 0px; y: restore-address.y + restore-address.height + 22px; width: parent.width; height: self.preferred-height;
+                text: Language.t("Restore your account before the date below to keep your profile, playlists, likes and history. After that, deletion is permanent.");
+                color: #dedee3; wrap: word-wrap; font-size: 14px;
+            }
+            deadline := Text {
+                visible: root.restoring-account;
+                x: 0px; y: restore-info.y + restore-info.height + 12px; width: parent.width; height: self.preferred-height;
+                text: Language.release-date(Language.selected, Auth.delete-date) + " · " + Auth.delete-time;
+                color: white; font-weight: 600; font-size: 15px; wrap: word-wrap;
             }
             info := Text {
                 visible: (root.request && !Auth.reset) || root.verifying;
@@ -485,18 +549,25 @@ export component LoginScreen inherits Rectangle {
                 font-size: root.email-flow ? 14px : 12px; wrap: word-wrap; width: parent.width - 2 * self.x; height: self.preferred-height;
             }
             if !root.signing-in && !root.registering: AccountButton {
-                x: 0px; y: form.button-y + (root.email-flow ? 0px : 4px); height: root.email-flow ? 48px : 36px; width: root.email-flow ? 48px : 110px;
-                verification: root.email-flow; description: Language.t("Back");
-                form-button: true; label: root.email-flow ? "←" : "←  " + self.description; enabled: root.ready; clicked => { root.back(); }
+                x: 0px; y: form.button-y + (root.email-flow ? 0px : 4px); height: root.email-flow ? 48px : 36px;
+                width: root.restoring-account && form.width >= 326px ? 98px : root.email-flow ? 48px : 110px;
+                verification: root.email-flow; description: Language.t(root.restoring-account ? "Cancel" : "Back");
+                form-button: true; label: root.restoring-account && form.width >= 326px ? self.description : root.email-flow ? "←" : "←  " + self.description;
+                compact: root.restoring-account && form.width >= 326px;
+                enabled: root.ready; clicked => { root.back(); }
             }
             if !Auth.recoverable: AccountButton {
-                x: root.signing-in || root.registering ? 0px : root.email-flow ? 56px : 120px;
+                x: root.signing-in || root.registering ? 0px : root.restoring-account && form.width >= 326px ? 106px : root.email-flow ? 56px : 120px;
                 y: form.button-y; width: parent.width - self.x;
-                label: Language.t(Auth.busy ? Auth.message : root.signing-in ? "Sign in" : root.request && !root.reuse ? "Send code" :
+                label: Language.t(Auth.busy ? Auth.message : root.restoring-account ? "Restore account" :
+                    root.signing-in ? "Sign in" : root.request && !root.reuse ? "Send code" :
                     root.changing ? "Save new password" : root.profile || (root.verifying && !Auth.reset) ? "Create account" : "Continue");
                 verification: root.email-flow;
                 primary: true; form-button: true; height: root.email-flow ? 48px : 44px; enabled: root.ready;
-                clicked => { root.submit(); }
+                clicked => {
+                    if root.restoring-account { Auth.restore-account(address.text, secret.text); }
+                    else { root.submit(); }
+                }
             }
             if Auth.recoverable: HorizontalLayout {
                 y: form.button-y; height: 40px; spacing: 8px;

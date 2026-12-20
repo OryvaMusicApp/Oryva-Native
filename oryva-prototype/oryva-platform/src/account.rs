@@ -20,13 +20,13 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 use crate::{KeyringAdapter, KeyringImpl};
 
 // Deployed service origins, independent of the desktop product name.
-pub(crate) const ACCOUNT_API: &str = "https://lane-account-api.nidenseekn.workers.dev";
+pub(crate) const ACCOUNT_API: &str = "https://api.oryva.ink";
 pub(crate) const LEGACY_API: &str = "https://lane-app.site";
 const VAULT_SERVICE: &str = "site.oryva-app.native";
 const VAULT_ENTRY: &str = "account-session-v1";
 // Same version-client convention as 1.8.21. Development builds report the
 // actual crate version rather than claiming the pending stable release.
-const CLIENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
+pub const CLIENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -120,9 +120,7 @@ pub struct EmailReceipt {
 
 impl EmailReceipt {
     fn validate(self) -> Result<Self, Error> {
-        if self.challenge.len() != 36 || self.retry_after > 3600
-            || !self.challenge.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
-        {
+        if !security::valid_id(&self.challenge) || self.retry_after > 3600 {
             return Err(Error::InvalidResponse);
         }
         Ok(self)
@@ -133,6 +131,9 @@ pub struct Verification {
     pub challenge: String,
     pub code: Zeroizing<String>,
 }
+
+mod security;
+pub use security::{AccountPanel, AccountSession, EmailPair};
 
 pub struct Registration {
     pub email: String,
@@ -158,6 +159,10 @@ impl Registration {
 
 #[derive(Clone, Debug)]
 pub enum Error {
+    PendingDeletion {
+        deletion_id: String,
+        delete_at: chrono::DateTime<chrono::FixedOffset>,
+    },
     Network,
     Timeout,
     InvalidResponse,
@@ -176,6 +181,12 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
+    AccountPendingDeletion,
+    SessionNotFound,
+    SessionRefreshRequired,
+    InvalidCurrentPassword,
+    FeatureUnavailable,
+    EmailUnavailable,
     EmailAlreadyUsed,
     UsernameTaken,
     InvalidUsername,
@@ -194,6 +205,7 @@ pub enum ErrorCode {
 impl Error {
     pub fn message(&self) -> &'static str {
         match self {
+            Self::PendingDeletion { .. } => "Account scheduled for deletion",
             Self::Network => {
                 "Unable to reach the Oryva server. Check your connection and try again."
             }
@@ -206,7 +218,9 @@ impl Error {
             Self::Proof => "The sign-in check could not be completed. Try again.",
             Self::Expired => "Your session has expired. Sign in again.",
             Self::Vault => "The system credential store is unavailable. Unlock it and try again.",
-            Self::Http { code: Some(ErrorCode::EmailAlreadyUsed), .. } => "This email is already in use.",
+            Self::Http { code: Some(ErrorCode::InvalidCurrentPassword), .. } => "Current password is incorrect.",
+            Self::Http { code: Some(ErrorCode::FeatureUnavailable), .. } => "The requested data is unavailable on this Oryva server.",
+            Self::Http { code: Some(ErrorCode::EmailAlreadyUsed | ErrorCode::EmailUnavailable), .. } => "This email is already in use.",
             Self::Http { code: Some(ErrorCode::UsernameTaken), .. } => "This username is already taken. Please choose another.",
             Self::Http { code: Some(ErrorCode::InvalidUsername), .. } => "Username must be 3-30 lowercase letters, numbers, or underscores.",
             Self::Http { code: Some(ErrorCode::InvalidEmailCode), .. } => "The code is incorrect or expired.",
@@ -242,6 +256,8 @@ pub struct LinerAudioStream {
 }
 
 pub struct AccountClient {
+    #[cfg(test)]
+    test_origin: Option<String>,
     http: Client,
     legacy_login: Client,
     vault: Box<dyn KeyringAdapter>,
@@ -251,6 +267,14 @@ pub struct AccountClient {
     session_dirty: bool,
     // Scoped to the current refresh token. Never extend on successive failures.
     recovery_until: Option<Instant>,
+}
+
+/// The server has already revoked the session. A locked vault can delay only
+/// removal of the local copy, never the sign-out itself.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VaultCleanup {
+    Cleared,
+    Pending,
 }
 
 pub mod comments;
@@ -269,6 +293,8 @@ impl AccountClient {
                 .https_only(true)
         };
         Ok(Self {
+            #[cfg(test)]
+            test_origin: None,
             http: client().build().map_err(|_| Error::Network)?,
             legacy_login: client()
                 .cookie_store(true)
@@ -489,13 +515,23 @@ impl AccountClient {
         unreachable!()
     }
 
-    fn expire<T>(&mut self) -> Result<T, Error> {
+    pub fn forget_revoked_session(&mut self) -> VaultCleanup {
         self.session = None;
         self.refresh_cooldown = None;
         self.recovery_until = None;
         self.session_dirty = false;
-        self.delete_saved()?;
-        Err(Error::Expired)
+        if self.delete_saved().is_ok() {
+            VaultCleanup::Cleared
+        } else {
+            VaultCleanup::Pending
+        }
+    }
+
+    fn expire<T>(&mut self) -> Result<T, Error> {
+        Err(match self.forget_revoked_session() {
+            VaultCleanup::Cleared => Error::Expired,
+            VaultCleanup::Pending => Error::Vault,
+        })
     }
 
     fn refresh(&mut self) -> Result<(), Error> {
@@ -508,7 +544,7 @@ impl AccountClient {
         let response = send(
             &self.http,
             Method::POST,
-            endpoint(session.backend.origin(), &["v1", "auth", "refresh"]),
+            self.api_url(&["v1", "auth", "refresh"])?,
             None,
             Some(json!({ "refreshToken": session.tokens.refresh_token })),
         );
@@ -593,6 +629,12 @@ impl AccountClient {
         url: Url,
         body: Option<Value>,
     ) -> Result<T, Error> {
+        self.request_status(method, url, body, None)
+    }
+
+    fn request_status<T: DeserializeOwned>(
+        &mut self, method: Method, url: Url, body: Option<Value>, expected: Option<u16>,
+    ) -> Result<T, Error> {
         let expiry = self.session.as_ref().ok_or(Error::Expired)?.tokens.expiry();
         let now = now_ms();
         let mut refreshed = false;
@@ -605,23 +647,32 @@ impl AccountClient {
         }
         let request = |client: &Self| {
             let session = client.session.as_ref().ok_or(Error::Expired)?;
-            send(
+            send_status(
                 &client.http,
                 method.clone(),
                 url.clone(),
                 Some(&session.tokens.access_token),
                 body.clone(),
+                expected,
             )
         };
+        if expected.is_some() && refreshed { self.save_session()?; }
         let mut result = request(self);
-        if !refreshed && matches!(result, Err(Error::Http { status: 401, .. })) {
+        let needs_refresh = matches!(result, Err(Error::Http { status: 401, .. }))
+            || matches!(result, Err(Error::Http {
+                status: 409, code: Some(ErrorCode::SessionRefreshRequired), ..
+            }));
+        if !refreshed && needs_refresh {
             self.refresh()?;
+            if expected.is_some() { self.save_session()?; }
             result = request(self);
         }
         result
     }
 
     fn api_url(&self, path: &[&str]) -> Result<Url, Error> {
+        #[cfg(test)]
+        if let Some(origin) = &self.test_origin { return Ok(endpoint(origin, path)); }
         Ok(endpoint(
             self.session
                 .as_ref()
@@ -1457,6 +1508,16 @@ fn send<T: DeserializeOwned>(
     bearer: Option<&str>,
     body: Option<Value>,
 ) -> Result<T, Error> {
+    send_status(client, method, url, bearer, body, None)
+}
+
+fn send_status<T: DeserializeOwned>(
+    client: &Client, method: Method, url: Url, bearer: Option<&str>, body: Option<Value>,
+    expected: Option<u16>,
+) -> Result<T, Error> {
+    let deleting_account = method == Method::DELETE && url.path() == "/v1/me/account";
+    let new_account_login = method == Method::POST
+        && url.as_str().strip_prefix(ACCOUNT_API) == Some("/v1/auth/login");
     let mut request = client
         .request(method, url)
         .header("Accept", "application/json")
@@ -1477,25 +1538,16 @@ fn send<T: DeserializeOwned>(
     })?;
     let status = response.status();
     if !status.is_success() {
-        #[derive(Deserialize)]
-        struct Rejection {
-            code: Option<ErrorCode>,
-        }
         let retry_after = response
             .headers()
             .get("retry-after")
             .and_then(|header| header.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
             .map(|seconds| Duration::from_secs(seconds.min(3600)));
-        let code = response
-            .json::<Rejection>()
-            .ok()
-            .and_then(|error| error.code);
-        return Err(Error::Http {
-            status: status.as_u16(),
-            code,
-            retry_after,
-        });
+        return Err(security::rejection(status.as_u16(), new_account_login, response.json().ok(), retry_after));
+    }
+    if expected.is_some_and(|code| code != status.as_u16()) || (deleting_account && status.as_u16() != 204) {
+        return Err(Error::InvalidResponse);
     }
     if status.as_u16() == 204 {
         return serde_json::from_value(Value::Null).map_err(|_| Error::InvalidResponse);
@@ -1631,6 +1683,7 @@ fn solve(challenge: Challenge) -> Result<Value, Error> {
 
 #[cfg(test)]
 mod tests {
+    mod security_contract;
     use super::*;
 
     #[derive(Default)]
@@ -1691,6 +1744,41 @@ mod tests {
         client.session_dirty = true;
         client.save_session().unwrap();
         client
+    }
+
+    #[test]
+    fn revoked_session_cannot_be_restored_while_vault_cleanup_is_pending() {
+        struct LockedVault(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl KeyringAdapter for LockedVault {
+            fn set_password(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                panic!("revoked credentials must never be saved")
+            }
+            fn get_password(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                assert!(!self.0.load(std::sync::atomic::Ordering::SeqCst));
+                Ok(None)
+            }
+            fn delete_password(&self, _: &str, _: &str) -> Result<(), String> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("locked".into());
+                }
+                Ok(())
+            }
+        }
+        let locked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut client = fixture_client();
+        client.vault = Box::new(LockedVault(locked.clone()));
+        client.session_dirty = true;
+        client.refresh_cooldown = Some((Instant::now(), Error::Timeout));
+        client.recovery_until = Some(Instant::now() + Duration::from_secs(120));
+        assert_eq!(client.forget_revoked_session(), VaultCleanup::Pending);
+        assert!(!client.has_session() && client.forget_pending && !client.session_dirty);
+        assert!(client.refresh_cooldown.is_none() && client.recovery_until.is_none());
+        client.save_session().unwrap();
+        assert!(matches!(client.restore(), Err(Error::Vault)));
+        assert!(!client.has_session());
+        locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(client.restore().unwrap().is_none());
+        assert!(!client.forget_pending);
     }
 
     fn rejection(status: u16, code: ErrorCode) -> Result<Tokens, Error> {
@@ -1818,6 +1906,8 @@ mod tests {
         assert!(receipt(id, -1).is_none());
         assert!(receipt("short", 0).is_none());
         assert!(receipt(&"z".repeat(36), 0).is_none());
+        assert!(receipt(&"-".repeat(36), 0).is_none());
+        assert!(receipt("0000000-00000-0000-0000-000000000000", 0).is_none());
     }
 
     #[test]

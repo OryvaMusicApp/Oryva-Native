@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct User {
     pub id: String,
     pub email: Option<String>,
+    #[serde(alias = "created_at", alias = "registeredAt", alias = "registered_at", alias = "joinedAt")]
+    pub created_at: Option<serde_json::Value>,
     pub username: Option<String>,
     pub display_name: Option<String>,
     pub avatar_url: Option<String>,
@@ -44,6 +46,8 @@ pub struct Privacy {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
+    #[serde(alias = "created_at", alias = "registeredAt", alias = "registered_at", alias = "joinedAt")]
+    pub created_at: Option<serde_json::Value>,
     #[serde(default)]
     pub id: String,
     #[serde(default)]

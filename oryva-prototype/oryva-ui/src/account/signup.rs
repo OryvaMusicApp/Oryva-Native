@@ -59,7 +59,7 @@ pub(super) fn execute(client: &mut AccountClient, action: Action) -> Result<User
     }
 }
 
-fn now_seconds() -> i32 {
+pub(super) fn now_seconds() -> i32 {
     // Keep the deadline in whole seconds, so sleep or a blocked event loop
     // doesn't extend the server's retry interval.
     SystemTime::now()
@@ -129,7 +129,7 @@ pub(super) fn auth_message(error: &Error) -> &'static str {
     }
 }
 
-fn validate_email(email: &str) -> Result<(), &'static str> {
+pub(super) fn validate_email(email: &str) -> Result<(), &'static str> {
     let invalid = "Enter a valid email address.";
     let (name, domain) = email.split_once('@').ok_or(invalid)?;
     if name.is_empty()
@@ -395,10 +395,34 @@ mod tests {
         auth.invoke_advance(email.into(), "".into(), "".into());
         assert_eq!(auth.get_step(), AuthStep::NewPassword);
         assert!(rx.try_recv().is_err());
+        let draft = "synthetic input";
+        auth.invoke_advance(email.into(), draft.into(), "".into());
+        assert!(rx.try_recv().is_err());
+        auth.invoke_advance(email.into(), draft.into(), draft.into());
+        assert!(matches!(rx.try_recv(), Ok(Command::Signup(Action::Reset(address, _, verification)))
+            if address == email && verification.code.as_str() == "001234"));
+        assert!(!auth.get_reset_done());
+        apply(&auth, Response::Failed(Error::Http {
+            status: 400, code: Some(ErrorCode::InvalidEmailCode), retry_after: None,
+        }));
+        assert!(!auth.get_reset_done());
+        assert_eq!(auth.get_step(), AuthStep::Code);
+        assert!(auth.get_code().is_empty());
         auth.set_step(AuthStep::Verify);
         auth.invoke_send_code("changed@example.test".into());
         assert!(
             matches!(rx.try_recv(), Ok(Command::Signup(Action::RequestCode(address, true))) if address == "changed@example.test")
         );
+        apply(&auth, Response::Issued("changed@example.test".into(), EmailReceipt {
+            challenge: "second".into(), retry_after: 30,
+        }));
+        auth.set_code("123456".into());
+        auth.invoke_advance("changed@example.test".into(), "".into(), "".into());
+        auth.invoke_advance("changed@example.test".into(), draft.into(), draft.into());
+        assert!(matches!(rx.try_recv(), Ok(Command::Signup(Action::Reset(_, _, verification)))
+            if verification.challenge == "second"));
+        apply(&auth, Response::Reset);
+        assert!(auth.get_reset_done());
+        assert_eq!(auth.get_step(), AuthStep::Login);
     }
 }

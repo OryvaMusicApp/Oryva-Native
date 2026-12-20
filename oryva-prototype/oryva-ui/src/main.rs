@@ -1696,6 +1696,34 @@ fn run_ui(
         "settings-yandex-screenshot" => Some(SettingsPage::Yandex),
         "settings-connect-screenshot" | "settings-peers-screenshot" => Some(SettingsPage::Connect),
         "settings-discord-screenshot" => Some(SettingsPage::Discord),
+        "settings-account-screenshot" | "settings-password-screenshot" if !account_enabled => {
+            let auth = ui.global::<Auth>();
+            auth.set_enabled(true);
+            auth.set_name("Listener".into());
+            auth.set_username("listener".into());
+            auth.set_email("listener@example.invalid".into());
+            auth.set_joined("2026-10-12".into());
+            auth.set_can_reset(true);
+            auth.set_sessions(slint::ModelRc::new(slint::VecModel::from(vec![SessionRow {
+                id: "fixture".into(),
+                title: concat!("Linux · Oryva ", env!("CARGO_PKG_VERSION")).into(),
+                platform: "Linux".into(),
+                current: true,
+                online: true,
+                time: "2026-11-24".into(),
+                ..Default::default()
+            }])));
+            if options.scenario == "settings-password-screenshot" {
+                auth.set_password_challenge("fixture".into());
+                let weak = ui.as_weak();
+                Timer::single_shot(Duration::from_millis(1000), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.global::<Settings>().set_account_dialog(AccountDialog::Password);
+                    }
+                });
+            }
+            Some(SettingsPage::Account)
+        }
         "settings-profile-screenshot" => Some(SettingsPage::Profile),
         "settings-storage-screenshot" => Some(SettingsPage::Storage),
         "settings-about-screenshot" => Some(SettingsPage::About),
