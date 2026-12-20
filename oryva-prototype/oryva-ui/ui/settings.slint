@@ -1175,9 +1175,14 @@ component DonationAddress inherits Rectangle {
         x: root.width - self.width - 14px; y: (root.height - self.height) / 2;
         width: 34px; height: 34px; corner-radius: 9px;
         description: Language.t(copied.running ? "Copied" : "Copy") + " · " + root.network;
-        icon: copied.running ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
-        icon-size: 18px; centered-icon: true;
-        text-color: copied.running ? #00bf87 : Theme.foreground;
+        // Center the glyph against the square, independently of label metrics.
+        Image {
+            width: 18px; height: 18px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: copied.running ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
+            colorize: copied.running ? #00bf87 : Theme.foreground;
+        }
         background: self.hovered ? Theme.active : Theme.hover;
         clicked => { source.select-all(); source.copy(); copied.stop(); copied.start(); }
     }

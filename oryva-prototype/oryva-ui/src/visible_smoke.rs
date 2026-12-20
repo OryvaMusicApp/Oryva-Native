@@ -2749,6 +2749,31 @@ mod menu_tests {
         let snapshot = |label: &str| {
             let frame = clock.settled_frame(&ui);
             if matches!(label, "networks" | "copied" | "reset") {
+                // Compare rendered glyph and button bounds, including the confirmation state.
+                for network in 0..4 {
+                    let cy = 315 + 77 * network;
+                    let bounds = |threshold: u8| {
+                        let (mut left, mut top, mut right, mut bottom) = (1200, 780, 0, 0);
+                        for y in cy - 25..cy + 25 {
+                            for x in 776..826 {
+                                let p = frame.as_slice()[y * frame.width() as usize + x];
+                                if p.r.max(p.g).max(p.b) >= threshold {
+                                    left = left.min(x);
+                                    top = top.min(y);
+                                    right = right.max(x + 1);
+                                    bottom = bottom.max(y + 1);
+                                }
+                            }
+                        }
+                        assert!(left < right && top < bottom, "missing icon or button: {label} {network}");
+                        (left + right, top + bottom)
+                    };
+                    let button = bounds(22);
+                    let glyph = bounds(110);
+                    assert_eq!(button.1, 2 * cy, "button off center: {label} {network}");
+                    assert!(glyph.0.abs_diff(button.0) <= 1 && glyph.1.abs_diff(button.1) <= 1,
+                        "off-center icon: {label} {network}, doubled centers {glyph:?} vs {button:?}");
+                }
                 let green = frame.as_slice().chunks_exact(frame.width() as usize)
                     .skip(298).take(34).flat_map(|row| &row[784..818])
                     .any(|p| p.g > 110 && p.r < 80 && p.b < p.g);
