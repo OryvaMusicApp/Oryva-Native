@@ -46,6 +46,7 @@ impl Grant {
                 expires_in: (self.expires_at / 1000).saturating_sub(issued),
                 scope: None,
             },
+            cookie: None,
         })
     }
 }

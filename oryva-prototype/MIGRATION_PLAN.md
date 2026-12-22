@@ -845,7 +845,7 @@ Linux debug, оба вызова Deezer вместе: max RSS 16640 KiB, CPU use
 |---|---|---|
 | YouTube | WEB → WEB_REMIX, playlist/list и одиночное видео. Библиотека и лайки через отдельный вход. Приватный аккаунт и восстановление не проверены. | Прямые ID, первый по порядку. Новые карточки и курсоры; oEmbed + watch next одиночного видео отдельно не принят. |
 | SoundCloud | Публичные sets, короткие ссылки, профиль/likes; hydration, resolve, next_href и дозагрузка ID. В эталоне этой ветки нет входа для закрытых наборов. | `sc:` ID, запрос недостающих без повторов. Лайки и недоступные треки на больших списках не проверены. |
-| Spotify | Ссылки playlist/album/track, короткие ссылки, Exportify. На ПК PKCE при конфигурации client ID, иначе WebView. OAuth pages для личных списков, альбомов и likes не проверены. Android без аналогичного входа. | Поиск в каталоге, уникальные ID. Нет полного Pathfinder, embed может дать только первые 100; CSV теряет часть полей. Приватные плейлисты, отказ в доступе, 429 и повтор входа требуют проверки. |
+| Spotify | Ссылки playlist/album/track, короткие ссылки, Exportify. При заданном client ID — PKCE (OAuth pages для личных списков, альбомов и likes не проверены). Без client ID ПК и Android входят как Electron: встроенный WebView отдаёт cookie `sp_dc`, Rust получает web player token по TOTP и вызывает Web API/Pathfinder; скрейпинг DOM в WebView удалён. Реальный вход и приватные импорты на устройстве не проверены. | Поиск в каталоге, уникальные ID. Нет полного Pathfinder, embed может дать только первые 100; CSV теряет часть полей. Приватные плейлисты, отказ в доступе, 429 и повтор входа требуют проверки. |
 | Apple Music | Публичные playlist/album со storefront. API при настроенном developer token, 404 → US и next. Нет обновления web token как в эталоне; HTML не доказывает полноту. Авторизация личной медиатеки и лайки не входят в этот парсер эталона. | Поиск в каталоге, уникальные ID. Проверить большой API-список, региональные замены и метаданные. |
 | Deezer | Публичная ссылка с цифровым ID, продолжение по смещению. В данном эталоне нет закрытого входа и отдельного импорта лайков. | Поиск в каталоге, уникальные ID. Реальные списки проверены до поиска; проверить отказы страниц и итог после записи. |
 | Яндекс Музыка | Общедоступный `ps.` отдельно от OAuth/лайков. Дозагрузка лайков по ID. Проверить повторный вход, доступ, смену аккаунта и мобильную авторизацию. | Учитываются версии, длительность и повторы записей. Проверить расхождения с обычным matching для публичной ссылки, перенос в лайки и возобновление. |
@@ -2778,3 +2778,31 @@ verified that the snapshot bytes and version survive the ID change.
 - Verify live provider metadata, private imports and writes, Discord image
   rendering, real playback, and compositor minimize/restore separately.
   Promotion still requires Linux, Windows and macOS CI on the exact commit.
+
+### Android Spotify: web-session login like Electron — 2026-12-22
+
+- Android no longer forces the OAuth PKCE application (`9ec2cf…`). That app
+  answered `/v1/me` with 403 (Spotify Development Mode allowlist), so import
+  and card refresh failed. With `ORYVA_SPOTIFY_CLIENT_ID` unset, Android now
+  follows the Electron flow: `provider_auth::sign_in_web` opens the in-app
+  `SpotifyLogin` WebView on `accounts.spotify.com`, keeps only the `sp_dc`
+  cookie (stored in the account-scoped Android Keystore vault), and Rust
+  derives the web player token itself (`open.spotify.com/api/token` with the
+  bundle's TOTP secret/version and server time, same as Electron's
+  `buildSpotifyTokenUrl`). Playlist/Liked Songs imports reuse the existing
+  Pathfinder and `/v1/` code with that bearer token; 401 renews the token
+  once, expiry renews silently.
+- Disconnect clears the vault entry and the WebView cookies; cancelling the
+  account or backing out of the WebView returns to the previous state.
+- Unit tests cover secret extraction, TOTP vectors and cookie validation.
+  Android arm64/armeabi libs compile; the real Spotify sign-in, playlist and
+  Liked Songs import, token renewal and rate limits are not tested on a
+  device yet. Desktop OAuth/WebView paths are unchanged.
+- Desktop now uses the same web-session flow as Android and Electron:
+  `provider_window` only hosts the sign-in WebView and returns `sp_dc`; the
+  DOM-scraping modules (`provider_window/collection.rs`, `collection.js`, the
+  user-widget script and `--provider-window` page mode) are removed. Card
+  check, sign-out, playlist/Liked Songs import and public-page completion go
+  through `provider_auth` (vault cookie, TOTP token, Pathfinder with `/v1/`
+  fallback). Sign-out also clears the WebView partition. Covered by workspace
+  tests; real desktop sign-in and private imports still need a manual check.

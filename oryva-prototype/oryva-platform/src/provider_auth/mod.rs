@@ -2,9 +2,15 @@
 //! both the Oryva backend/user and the provider, never in player snapshots.
 mod callback;
 mod spotify;
+mod spotify_web;
 pub(crate) mod youtube;
 mod youtube_config;
 mod youtube_sync;
+
+#[cfg(target_os = "android")]
+pub use spotify_web::{
+    cancel as spotify_web_cancel, clear as spotify_web_clear, login as spotify_web_login,
+};
 
 use crate::{KeyringAdapter, KeyringImpl};
 use reqwest::{StatusCode, blocking::Client, redirect::Policy};
@@ -117,6 +123,10 @@ struct Session {
     issued: u64,
     #[serde(default)]
     page_id: Option<String>,
+    /// Spotify web-player login cookie (`sp_dc`), present only for the in-app
+    /// browser sign-in that mirrors the Electron login window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cookie: Option<String>,
 }
 
 fn now() -> u64 {
@@ -367,10 +377,68 @@ impl Attempt {
             tokens,
             issued: now(),
             page_id: None,
+            cookie: None,
         };
         let name = self.account_name(&http, &session)?;
         self.save(&session)?;
         Ok(name)
+    }
+
+    /// Spotify sign-in through the web player session (the Electron flow): an
+    /// in-app browser returns the `sp_dc` cookie and later requests use the
+    /// web player token derived from it. No OAuth app is involved.
+    pub fn sign_in_web(
+        &self,
+        login: impl FnOnce() -> Result<Option<Zeroizing<String>>, Error>,
+    ) -> Result<String, Error> {
+        if self.provider != Provider::Spotify {
+            return Err(Error::Configuration);
+        }
+        self.check()?;
+        let cookie = match login() {
+            Ok(Some(cookie)) => cookie,
+            Ok(None) => return Err(Error::Cancelled),
+            Err(error) => return Err(if self.check().is_err() { Error::Cancelled } else { error }),
+        };
+        self.check()?;
+        if !spotify_web::valid_cookie(&cookie) {
+            return Err(Error::Failed);
+        }
+        self.check()?;
+        let web = spotify_web::token(&cookie)?;
+        self.check()?;
+        let http = http()?;
+        let session = Session {
+            tv_revision: None,
+            tv_dirty: false,
+            youtube_tv: false,
+            registration: Registration::spotify(),
+            tokens: Tokens {
+                token_type: Some("Bearer".into()),
+                scope: None,
+                access_token: web.access.to_string(),
+                refresh_token: String::new(),
+                expires_in: web.expires.saturating_sub(now()).max(60),
+            },
+            issued: now(),
+            page_id: None,
+            cookie: Some(cookie.to_string()),
+        };
+        let name = self.account_name(&http, &session)?;
+        self.save(&session)?;
+        Ok(name)
+    }
+
+    /// Renew the web player token from the stored cookie and persist it.
+    fn refresh_web(&self, session: &mut Session) -> Result<(), Error> {
+        let cookie = session.cookie.take().ok_or(Error::Configuration)?;
+        let web = spotify_web::token(&cookie);
+        session.cookie = Some(cookie);
+        let web = web?;
+        session.tokens.access_token = web.access.to_string();
+        session.tokens.expires_in = web.expires.saturating_sub(now()).max(60);
+        session.issued = now();
+        self.store_locked(session)
     }
 
     fn load(&self) -> Result<Option<Session>, Error> {
@@ -399,6 +467,21 @@ impl Attempt {
         }
         self.check()?;
         let http = http()?;
+        if session.cookie.is_some() {
+            let stale = session.tokens.access_token.is_empty()
+                || session.issued.saturating_add(session.tokens.expires_in) <= now() + 60;
+            if stale {
+                self.refresh_web(&mut session)?;
+            }
+            return match self.account_name(&http, &session) {
+                Err(Error::Expired) if !stale => {
+                    self.check()?;
+                    self.refresh_web(&mut session)?;
+                    self.account_name(&http, &session).map(Some)
+                }
+                result => result.map(Some),
+            };
+        }
         if session.issued.saturating_add(session.tokens.expires_in) > now() + 60 {
             if self.provider == Provider::Youtube && session.youtube_tv {
                 return Ok(Some("YouTube".into()));
@@ -500,6 +583,7 @@ mod tests {
             },
             issued: now(),
             page_id: None,
+            cookie: None,
         };
         second.save(&session).unwrap();
         session.page_id = Some("fixture-brand".into());
@@ -535,6 +619,7 @@ mod tests {
             },
             issued: 0,
             page_id: None,
+            cookie: None,
         };
         let yandex = || job(Provider::Yandex, "liner:one");
         yandex().save(&session).unwrap();

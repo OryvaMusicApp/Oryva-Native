@@ -29,10 +29,22 @@ impl Attempt {
         {
             return Err(FAILED);
         }
-        self.restore().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
-        let session = self.load().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
+        // A web session carries its own cookie: refresh directly instead of
+        // round-tripping through restore(), which completes the attempt.
+        let mut session = self.load().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
+        if session.cookie.is_some() {
+            if session.tokens.access_token.is_empty()
+                || session.issued.saturating_add(session.tokens.expires_in) <= super::now() + 60
+            {
+                self.refresh_web(&mut session).map_err(|_| LOGIN)?;
+            }
+        } else {
+            self.restore().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
+            session = self.load().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
+        }
         let client = http().map_err(|_| FAILED)?;
-        let fetch = |path: &str| {
+        let mut refreshed = false;
+        let mut fetch = |path: &str| {
             for attempt in 0..=4 {
                 if cancelled() {
                     return Err("");
@@ -64,6 +76,10 @@ impl Attempt {
                             reply.take(16 * 1024 * 1024),
                         ))
                         .map_err(|_| FAILED);
+                    }
+                    401 if session.cookie.is_some() && !refreshed => {
+                        refreshed = true;
+                        self.refresh_web(&mut session).map_err(|_| LOGIN)?;
                     }
                     401 => return Err(LOGIN),
                     403 | 404 => return Err("Spotify access denied"),

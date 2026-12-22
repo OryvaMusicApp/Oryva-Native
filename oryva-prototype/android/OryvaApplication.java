@@ -24,6 +24,19 @@ public final class OryvaApplication extends Application {
         return new PlaybackControls(this);
     }
 
+    // Called from Rust provider workers through JNI.
+    public String spotifyLogin() throws Exception {
+        return SpotifyLogin.signIn(this);
+    }
+
+    public void spotifyLoginCancel() {
+        SpotifyLogin.cancel();
+    }
+
+    public void spotifyLogout() {
+        SpotifyLogin.clear();
+    }
+
     private static final String ALIAS = "oryva.credentials.v1";
 
     // Called on Rust account/provider workers. Serialize key creation and

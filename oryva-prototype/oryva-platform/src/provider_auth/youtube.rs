@@ -355,6 +355,7 @@ impl Attempt {
             tokens,
             issued: now(),
             page_id: None,
+            cookie: None,
         };
         // The integration worker loads the profile independently. A failed
         // accounts_list must never discard an approved TV grant.

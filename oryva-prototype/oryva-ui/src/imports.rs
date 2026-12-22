@@ -215,9 +215,10 @@ struct Link {
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 fn spotify_account(owner: &str, action: Action, alive: &Weak<()>) -> Result<Option<ProviderProfile>, &'static str> {
     use oryva_platform::provider_auth::{Attempt, Provider, Registration, Error};
-    #[cfg(not(target_os = "android"))]
+    // Electron and both Oryva apps sign in through the Spotify web player
+    // session. Only an explicit OAuth client id selects the app flow.
     if !Attempt::spotify_configured() {
-        return crate::provider_window::spotify(owner, action, alive);
+        return spotify_web_account(owner, action, alive);
     }
     let job = Attempt::new(Provider::Spotify, owner);
     let result = match action {
@@ -232,7 +233,74 @@ fn spotify_account(owner: &str, action: Action, alive: &Weak<()>) -> Result<Opti
             login.join().unwrap_or(Err(Error::Failed)).map(Some)
         }),
     };
-    result.map(|name| name.map(|name| ProviderProfile { name, ..Default::default() }))
+    spotify_profile(result)
+}
+
+/// Electron's Spotify flow: the in-app login window leaves only the web
+/// session cookie, and Oryva talks to the web player API with it.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+fn spotify_web_account(owner: &str, action: Action, alive: &Weak<()>) -> Result<Option<ProviderProfile>, &'static str> {
+    use oryva_platform::provider_auth::{Attempt, Error, Provider};
+    let job = Attempt::new(Provider::Spotify, owner);
+    let result = match action {
+        Action::Check => job.restore(),
+        Action::Disconnect => {
+            #[cfg(target_os = "android")]
+            oryva_platform::provider_auth::spotify_web_clear();
+            #[cfg(not(target_os = "android"))]
+            let _ = crate::provider_window::spotify_disconnect(owner, alive);
+            job.disconnect().map(|_| None)
+        }
+        Action::Connect => std::thread::scope(|scope| {
+            let login = scope.spawn(|| job.sign_in_web(|| spotify_web_login(owner, alive)));
+            while !login.is_finished() {
+                if alive.strong_count() == 0 {
+                    job.cancel();
+                    spotify_web_cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            login.join().unwrap_or(Err(Error::Failed)).map(Some)
+        }),
+    };
+    spotify_profile(result)
+}
+
+#[cfg(target_os = "android")]
+fn spotify_web_login(
+    _owner: &str,
+    _alive: &Weak<()>,
+) -> Result<Option<zeroize::Zeroizing<String>>, oryva_platform::provider_auth::Error> {
+    oryva_platform::provider_auth::spotify_web_login()
+}
+
+#[cfg(not(target_os = "android"))]
+fn spotify_web_login(
+    owner: &str,
+    alive: &Weak<()>,
+) -> Result<Option<zeroize::Zeroizing<String>>, oryva_platform::provider_auth::Error> {
+    crate::provider_window::spotify_login(owner, alive)
+        .map(|cookie| cookie.map(zeroize::Zeroizing::new))
+        .map_err(|_| oryva_platform::provider_auth::Error::Failed)
+}
+
+#[cfg(target_os = "android")]
+fn spotify_web_cancel() {
+    oryva_platform::provider_auth::spotify_web_cancel();
+}
+
+// The desktop login window exits on its own when the account goes away.
+#[cfg(not(target_os = "android"))]
+fn spotify_web_cancel() {}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+fn spotify_profile(
+    result: Result<Option<String>, oryva_platform::provider_auth::Error>,
+) -> Result<Option<ProviderProfile>, &'static str> {
+    use oryva_platform::provider_auth::Error;
+    result
+        .map(|name| name.map(|name| ProviderProfile { name, ..Default::default() }))
         .map_err(|error| match error {
             Error::Cancelled => "Cancelled",
             Error::Expired => "Session expired. Sign in again.",
@@ -808,15 +876,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                                 && !page.contains("/track/") && let Some((_, owner)) = &account {
                                 use oryva_platform::provider_auth::{Attempt, Provider};
                                 let incomplete = public.as_ref().map_or(true, |(_, songs)| songs.len() >= 100);
-                                let full = if cfg!(target_os = "android") || Attempt::spotify_configured() {
-                                    Attempt::new(Provider::Spotify, owner).spotify_collection(&page, cancelled)
-                                } else {
-                                    #[cfg(not(target_os = "android"))]
-                                    if incomplete { crate::provider_window::spotify_tracks(owner, page, &alive) }
-                                    else { public.clone() }
-                                    #[cfg(target_os = "android")]
-                                    unreachable!()
-                                };
+                                let full = Attempt::new(Provider::Spotify, owner).spotify_collection(&page, cancelled);
                                 match full {
                                     Ok((mut title, songs)) => {
                                         if let Ok((name, _)) = &public && (title == "Spotify" || title.trim().is_empty()) {
