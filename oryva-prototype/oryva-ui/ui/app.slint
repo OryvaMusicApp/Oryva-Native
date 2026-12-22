@@ -3615,7 +3615,7 @@ component FullscreenPlayer inherits Rectangle {
             TrackLikeButton {
                 x: parent.width - 40px; y: 5.5px; width: 40px; height: 40px;
                 radius: 12px; rest: #ffffff26; hover-background: #ffffff40;
-                outline: white; liked: App.now-liked;
+                outline: white; liked: App.now-liked; icon-transition: 150ms;
                 enabled: App.likes-ready && !Auth.busy && App.now-index >= 0;
                 clicked => { App.toggle-like(App.now-index); }
             }
@@ -5886,18 +5886,18 @@ component CollectionTile inherits Rectangle {
 }
 
 component SearchFilterButton inherits Rectangle {
+    callback scroll-strip(length);
     in property <string> label;
     in property <image> icon;
     in property <bool> selected;
     callback clicked();
     width: caption.preferred-width + 48px;
-    height: Shell.mobile ? 32px : 30px;
+    height: 32px;
     border-radius: 10px;
     border-width: keys.has-focus ? 1px : 0px;
     border-color: Theme.foreground;
-    background: Shell.mobile ? (root.selected ? Theme.foreground : Theme.panel)
-        : root.selected ? Theme.ink.transparentize(0.92)
-        : hit.has-hover ? Theme.ink.transparentize(0.95) : transparent;
+    background: root.selected ? Theme.foreground
+        : !Shell.mobile && hit.has-hover ? Theme.hover : Theme.panel;
     accessible-role: button;
     accessible-label: root.label;
     accessible-checkable: true;
@@ -5911,7 +5911,7 @@ component SearchFilterButton inherits Rectangle {
     caption := Text {
         x: 35px; text: root.label; font-family: "Inter"; font-size: 13.5px;
         font-weight: 400; line-height-factor: 1.2; vertical-alignment: center;
-        color: root.selected ? (Shell.mobile ? Theme.canvas : Theme.foreground) : Theme.secondary;
+        color: root.selected ? Theme.canvas : Theme.secondary;
     }
     keys := FocusScope {
         key-pressed(event) => {
@@ -5923,7 +5923,15 @@ component SearchFilterButton inherits Rectangle {
             return reject;
         }
     }
-    hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        scroll-event(e) => {
+            if Shell.mobile || e.modifiers.control || e.delta-y == 0px || e.delta-x != 0px { return reject; }
+            root.scroll-strip(e.delta-y);
+            return accept;
+        }
+    }
 }
 
 component RecentMenuButton inherits ChromeButton {
@@ -7549,7 +7557,7 @@ component MobileMiniPlayer inherits Rectangle {
         x: parent.width - self.width - 5px; width: 178px; height: 40px; spacing: 10px;
         TrackLikeButton {
             width: 36px; height: 40px;
-            liked: App.now-liked;
+            liked: App.now-liked; icon-transition: 150ms;
             enabled: App.likes-ready && !Auth.busy;
             clicked => { App.toggle-like(App.now-index); }
         }
@@ -9113,10 +9121,10 @@ export component MainWindow inherits Window {
             Rectangle {
                 x: 1px; y: root.mobile ? 3px : 1px; width: parent.width - 2px; height: root.mobile ? 32px : 48px;
                 border-radius: root.mobile ? 10px : 0px; clip: true;
-                Flickable {
+                filter-viewport := Flickable {
                 content-width: filter-strip.preferred-width; content-height: self.height;
                 filter-strip := HorizontalLayout {
-                    x: 0px; y: root.mobile ? 0px : 12px; width: self.preferred-width; height: root.mobile ? 32px : 30px;
+                    x: 0px; y: root.mobile ? 0px : 8px; width: self.preferred-width; height: 32px;
                     padding-left: root.mobile ? 0px : 14px; padding-right: self.padding-left; spacing: 6px;
                     property <[{label: string, icon: image}]> filters: [
                         { label: "All", icon: @image-url("icons/grid-fill.svg") },
@@ -9131,9 +9139,13 @@ export component MainWindow inherits Window {
                         { label: "Audius", icon: @image-url("icons/audius.svg") },
                         { label: "Element", icon: @image-url("icons/element.svg") },
                     ];
-                    for filter in (root.mobile ? [0,5,9,10,4,3,1,2,6,7,8] : [0,1,2,3,4,5,6,7,8,9,10]): SearchFilterButton {
+                    for filter in [0,5,9,10,4,3,1,2,6,7,8]: SearchFilterButton {
                         label: Language.t(filter-strip.filters[filter].label); icon: filter-strip.filters[filter].icon;
                         selected: App.search-active-filter == filter;
+                        scroll-strip(delta) => {
+                            filter-viewport.content-x = clamp(filter-viewport.content-x + delta,
+                                min(0px, filter-viewport.width - filter-viewport.content-width), 0px);
+                        }
                         clicked => { App.select-search-filter(filter); }
                     }
                 }

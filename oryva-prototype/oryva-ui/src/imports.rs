@@ -1176,6 +1176,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let mut avatar_request = None::<std::sync::mpsc::Receiver<Result<String, String>>>;
     let mut avatar_slot = 0;
     let mut avatar_checked = None::<Instant>;
+    let mut element_checked = None::<Instant>;
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
@@ -1183,11 +1184,28 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         let element = state.borrow().catalog.as_ref().map(|c| c.element.clone());
         let epoch = element.as_ref().filter(|e| e.connected()).map(|e| e.epoch());
         if owner != current_owner || avatar_epoch != epoch {
+            element_checked = None;
+            settings.set_element_connected(epoch.is_some());
+            if epoch.is_some() {
+                let mut state = state.borrow_mut();
+                let crate::State { covers, library, remote_covers, .. } = &mut *state;
+                covers.retry_element(library.covers.len(), remote_covers);
+                let app = ui.global::<crate::App>();
+                app.set_cover_retry_epoch(app.get_cover_retry_epoch().wrapping_add(1));
+            }
             avatar_epoch = epoch;
             avatar_slot = 0;
             avatar_request = None;
             avatar_checked = None;
             settings.set_element_avatar(Default::default());
+        }
+        if let (Some(owner), Some(provider)) = (&current_owner, &element)
+            && provider.session_ready() && !settings.get_element_busy()
+            && element_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            && let Some(commands) = &state.borrow().account_commands
+        {
+            element_checked = Some(Instant::now());
+            let _ = commands.send(Command::ElementSync(owner.clone(), provider.clone(), provider.epoch()));
         }
         if owner != current_owner {
             generation.set(generation.get().wrapping_add(1));

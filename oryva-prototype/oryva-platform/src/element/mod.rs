@@ -1,4 +1,5 @@
 mod stream;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -35,6 +36,7 @@ pub fn track_link(id: &str) -> Option<String> {
 }
 #[derive(Default)]
 struct State {
+    sync: sync::SessionSync,
     epoch: u64,
     owner: Option<String>,
     legacy: bool,
@@ -258,6 +260,7 @@ impl Element {
         }
         state.epoch = state.epoch.wrapping_add(1);
         state.owner = None;
+        state.sync = Default::default();
         state.legacy = false;
         state.slugs.clear();
         state.songs.clear();
@@ -274,22 +277,26 @@ impl Element {
             .name("element-restore".into())
             .spawn(move || {
                 let _guard = VAULT.lock().unwrap();
-                let Ok(Some(key)) = KeyringImpl.get_password(SERVICE, &owner) else {
-                    return;
-                };
+                let saved = KeyringImpl.get_password(SERVICE, &owner);
                 let mut state = element.state.lock().unwrap();
                 if state.epoch == epoch && state.client.is_none() {
-                    state.client = Client::new(Some(Zeroizing::new(key))).ok().map(Arc::new);
+                    if let Ok(Some(key)) = saved {
+                        state.sync.fingerprint = Some(Sha256::digest(key.as_bytes()).into());
+                        state.client = Client::new(Some(Zeroizing::new(key))).ok().map(Arc::new);
+                    }
+                    state.sync.ready = true;
                 }
             });
     }
     pub fn sign_out(&self) {
-        let (client, owner) = {
+        let (client, owner, fingerprint) = {
             let mut state = self.state.lock().unwrap();
             state.epoch = state.epoch.wrapping_add(1);
+            state.sync.disconnect = true;
+            state.sync.login = false;
             state.songs.clear();
             state.slugs.clear();
-            (state.client.take(), state.owner.clone())
+            (state.client.take(), state.owner.clone(), state.sync.fingerprint)
         };
         self.cancel_search();
         if let Some(client) = client {
@@ -298,7 +305,11 @@ impl Element {
                 .spawn(move || {
                     if let Some(owner) = owner {
                         let _guard = VAULT.lock().unwrap();
-                        let _ = KeyringImpl.delete_password(SERVICE, &owner);
+                        if let Ok(Some(key)) = KeyringImpl.get_password(SERVICE, &owner)
+                            && Some(<[u8; 32]>::from(Sha256::digest(key.as_bytes()))) == fingerprint
+                        {
+                            let _ = KeyringImpl.delete_password(SERVICE, &owner);
+                        }
                     }
                     client.logout();
                 });
@@ -335,6 +346,10 @@ impl Element {
             state.songs.clear();
             state.slugs.clear();
             state.client = Some(client);
+            state.sync.ready = true;
+            state.sync.login = true;
+            state.sync.disconnect = false;
+            state.sync.fingerprint = Some(Sha256::digest(key.as_bytes()).into());
             state.owner.clone()
         };
         if let Some(owner) = owner {

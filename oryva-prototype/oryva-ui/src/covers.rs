@@ -449,6 +449,11 @@ impl CoverCache {
         Some((key, retry))
     }
 
+    pub fn retry_element(&mut self, base: usize, urls: &[impl AsRef<str>]) {
+        self.failed.retain(|&(slot, _), _| !slot.checked_sub(base)
+            .and_then(|i| urls.get(i)).is_some_and(|url| url.as_ref().starts_with("element:")));
+    }
+
     pub fn expire_failures(&mut self, now: Instant) -> bool {
         let before = self.failed.len();
         self.failed.retain(|_, deadline| *deadline > now);
@@ -614,7 +619,16 @@ fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Res
 }
 
 /// Called by explicit download workers, including for rows never scrolled into view.
-pub(super) fn save_element_art(cache: &ArtworkCache, catalog: &Catalog, url: &str) {
+pub(super) fn save_track_art(cache: &ArtworkCache, catalog: &Catalog, url: &str) {
+    if url.starts_with("https://") {
+        if cache.lookup_cover(url).is_some() { return; }
+        if let Ok(Some((bytes, validator))) = oryva_platform::artwork_cache::fetch_artwork(catalog, url, "")
+            && read_image(Cursor::new(&bytes)).is_ok()
+        {
+            let _ = cache.store_artwork(url, &bytes, &validator);
+        }
+        return;
+    }
     if !url.starts_with("element:") { return; }
     if let Some(entry) = cache.lookup_cover(url) {
         if cache.lookup(&format!("grid-v1:{url}"), Duration::MAX).is_some() { return; }
@@ -914,6 +928,29 @@ mod tests {
         assert_eq!(cache.pixels(portrait).unwrap().height(), 64);
         assert_eq!(cache.metrics.network_requests, 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn service_artwork_survives_restart_without_network() {
+        let root = tempfile::tempdir().unwrap();
+        for pass in 0..2 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut cache = CoverCache::with_fetch(1024 * 1024, true, move |_, _| {
+                assert_eq!(pass, 0);
+                let mut png = Cursor::new(Vec::new());
+                image::RgbaImage::new(64, 64).write_to(&mut png, image::ImageFormat::Png).unwrap();
+                Ok(Some((png.into_inner(), String::new())))
+            }, move || { let _ = tx.send(()); });
+            cache.disk = Some(ArtworkCache::new(root.path(), "synthetic"));
+            for (cover, host) in ["youtube", "soundcloud", "audius", "yandex"].into_iter().enumerate() {
+                let key = CoverKey { cover, size: 64, corner_radius: 0, blurred: false };
+                cache.get_or_request(key, || CoverSource::Remote(format!("https://{host}.invalid/art").into()));
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(cache.poll().unwrap().0, key);
+                assert!(cache.pixels(key).is_some());
+            }
+            if pass == 1 { assert_eq!(cache.metrics.network_requests, 0); }
+        }
     }
 
     #[test]

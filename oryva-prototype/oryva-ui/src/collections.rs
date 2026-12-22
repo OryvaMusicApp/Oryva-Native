@@ -1172,20 +1172,21 @@ fn cache_playlist(state: &mut State, target: &CollectionRow, offline: bool) -> O
                     Ok(()) => {
                         saved += 1;
                         if !cancelled() && let Some(disk) = &artwork {
-                            crate::covers::save_element_art(disk, &catalog, &track.cover_url);
+                            crate::covers::save_track_art(disk, &catalog, &track.cover_url);
                         }
                     }
                     Err("Download limit reached") => break,
                     Err(_) => {}
                 }
-            } else if cache.contains(&track.id, quality) {
-                saved += 1;
-            } else if let Ok((audio, actual)) = catalog.download_track_audio_with_quality(&track, quality, &flag)
-                && !cancelled()
+            } else if cache.contains(&track.id, quality) || catalog.download_track_audio_with_quality(&track, quality, &flag)
+                .is_ok_and(|(audio, actual)| !cancelled()
                 && cache.for_track(&track).put(&track.id, actual, &audio, generation).is_ok()
-                && cache.contains(&track.id, actual)
+                && cache.contains(&track.id, actual))
             {
                 saved += 1;
+                if !cancelled() && let Some(disk) = &artwork {
+                    crate::covers::save_track_art(disk, &catalog, &track.cover_url);
+                }
             }
         }
         let _ = send.send((saved, if offline { total } else { seen.len() }));

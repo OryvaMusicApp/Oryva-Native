@@ -2287,6 +2287,14 @@ fn mixed_search_order_is_independent_of_network_timing() {
     assert_eq!(mixed_song_order(&[5,3,4], origin), [3,5,4]);
 }
 
+const SEARCH_SOURCES: [(TrackOrigin, &str); 5] = [
+    (TrackOrigin::Unmarked, "YouTube Music"),
+    (TrackOrigin::SoundCloud, "SoundCloud"),
+    (TrackOrigin::Audius, "Audius"),
+    (TrackOrigin::Element, "Element"),
+    (TrackOrigin::Local, "Local files"),
+];
+
 fn search_display_rows(
     tracks: ModelRc<TrackRow>,
     collections: ModelRc<CollectionRow>,
@@ -2307,7 +2315,7 @@ fn search_display_rows(
     if matches!(filter, 0 | 2 | 4 | 10) {
         let mut group = |title: &str, entries: Vec<SearchDisplayRow>| {
             if entries.is_empty() { return; }
-            if !mobile {
+            if !mobile || filter == 0 {
                 let title = locale::lookup(language as usize, title).to_uppercase();
                 rows.push(SearchDisplayRow { kind: SearchDisplayKind::Section, title: title.into(), ..Default::default() });
             }
@@ -2327,7 +2335,12 @@ fn search_display_rows(
             artists.sort_by_cached_key(|row| (music_match && !row.id.starts_with("UC"), row.title.to_lowercase() != query));
             group("Artists", artists.drain(..).map(collection_row).collect());
         }
-        if filter != 2 { group("Songs", track_rows().skip(local_tracks).collect()); }
+        if filter == 0 {
+            for (origin, title) in SEARCH_SOURCES {
+                group(title, tracks.iter().skip(local_tracks).filter(|t| t.origin == origin)
+                    .map(|track| SearchDisplayRow { kind: SearchDisplayKind::Track, track, ..Default::default() }).collect());
+            }
+        } else if filter != 2 { group("Songs", track_rows().skip(local_tracks).collect()); }
         let playlists = || remaining().filter(|row| matches!(row.kind, PLAYLIST | OWNED | COUNTRY)).map(collection_row).collect();
         if filter == 2 { group("Playlists", playlists()); }
         group("Artists", artists.into_iter().map(collection_row).collect());
@@ -2340,6 +2353,23 @@ fn search_display_rows(
         rows.extend(track_rows());
     }
     ModelRc::new(VecModel::from(rows))
+}
+
+#[test]
+fn all_search_keeps_source_sections_on_both_layouts() {
+    let tracks = [TrackOrigin::Element, TrackOrigin::Unmarked, TrackOrigin::SoundCloud,
+        TrackOrigin::Audius, TrackOrigin::Element].into_iter().enumerate()
+        .map(|(index, origin)| TrackRow { index: index as i32, origin, ..Default::default() }).collect::<Vec<_>>();
+    for mobile in [true, false] {
+        let rows = search_display_rows(ModelRc::new(VecModel::from(tracks.clone())), Default::default(),
+            0, 0, SearchPrefix { tracks: 1, ..Default::default() }, "test".into(), mobile);
+        assert_eq!(rows.row_count(), 10);
+        for i in 0..5 {
+            assert_eq!(rows.row_data(i*2).unwrap().kind, SearchDisplayKind::Section);
+            assert_eq!(rows.row_data(i*2+1).unwrap().track.index, i as i32);
+        }
+        assert_eq!(rows.row_data(8).unwrap().title.as_str(), "ELEMENT");
+    }
 }
 
 fn publish_search_history(ui: &MainWindow, state: &mut State) {
@@ -3133,7 +3163,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                     let result = downloads::save_offline(&files, cache.as_ref(), &catalog, &track, quality,
                         limit, &Default::default(), generation);
                     if result.is_ok() && let Some(disk) = artwork {
-                        covers::save_element_art(&disk, &catalog, &track.cover_url);
+                        covers::save_track_art(&disk, &catalog, &track.cover_url);
                     }
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         let app = ui.global::<App>();
@@ -3143,6 +3173,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 });
                 return;
             }
+            #[cfg(not(target_os = "android"))]
+            let artwork = state.covers.disk.clone();
             drop(state);
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             {
@@ -3160,6 +3192,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                                         && cache.contains(&track.id, actual)
                                 })
                         });
+                        if saved && let Some(disk) = artwork {
+                            covers::save_track_art(&disk, &catalog, &track.cover_url);
+                        }
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak.upgrade() {
                                 let app = ui.global::<App>();
@@ -3822,11 +3857,17 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
                 state.search_results.push(index);
             }
         }
-        if matches!(remote::SearchFilter::from_index(app.get_search_active_filter(), &app.get_search_text()),
-            remote::SearchFilter::All | remote::SearchFilter::Songs) {
+        let filter = remote::SearchFilter::from_index(app.get_search_active_filter(), &app.get_search_text());
+        if matches!(filter, remote::SearchFilter::All | remote::SearchFilter::Songs) {
             let prefix = (app.get_search_prefix().tracks as usize).min(state.search_results.len());
-            let ordered = mixed_song_order(&state.search_results[prefix..], |i|
-                state.track(i).map_or(TrackOrigin::Unmarked, |t| track_origin(&t.id)));
+            let origin = |i| state.track(i).map_or(TrackOrigin::Unmarked, |t| track_origin(&t.id));
+            let ordered = if filter == remote::SearchFilter::All {
+                let mut ordered = state.search_results[prefix..].to_vec();
+                ordered.sort_by_cached_key(|&i| SEARCH_SOURCES.iter().position(|&(src, _)| src == origin(i)));
+                ordered
+            } else {
+                mixed_song_order(&state.search_results[prefix..], origin)
+            };
             state.search_results[prefix..].copy_from_slice(&ordered);
         }
         let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();

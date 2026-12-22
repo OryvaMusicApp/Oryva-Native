@@ -954,6 +954,20 @@ impl AccountClient {
         }
     }
 
+    pub(crate) fn element_session<T: DeserializeOwned>(
+        &mut self, known: u64, update: Option<Value>,
+    ) -> Result<T, Error> {
+        let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
+        let mut url = endpoint(LEGACY_API, &["v1", "me", "integration-sessions", backend, "element"]);
+        if update.is_some() {
+            return self.request(Method::PUT, url, update);
+        }
+        if known > 0 {
+            url.query_pairs_mut().append_pair("revision", &known.to_string());
+        }
+        self.get(url)
+    }
+
     pub(crate) fn youtube_session<T: DeserializeOwned>(
         &mut self, known: u64, update: Option<Value>,
     ) -> Result<T, Error> {

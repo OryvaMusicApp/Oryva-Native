@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+#[ignore = "read-only check of Oryva liked track artwork with linked Element"]
+fn live_oryva_liked_art() {
+    let mut account = crate::account::AccountClient::new().ok().unwrap();
+    let user = account.restore().ok().flatten().unwrap();
+    let mut library = oryva_core::library::LikedLibrary::default();
+    account.update_likes(&user.id, &mut library).unwrap();
+    let provider = Element::default();
+    provider.state.lock().unwrap().client = Some(linked_client());
+    let mut counts = [0; 3];
+    let mut loaded = 0;
+    for t in library.snapshot().unwrap().tracks().iter().filter(|t| t.id.starts_with("el:")).take(10) {
+        counts[if t.cover_url.is_empty() {0} else if t.cover_url.starts_with("element:") {1} else {2}] += 1;
+        if loaded < 3 && provider.cover(&t.cover_url).is_ok() { loaded += 1; }
+    }
+    eprintln!("Oryva likes artwork [empty, Element, other]: {counts:?}; fetched={loaded}");
+    assert!(loaded > 0);
+}
+
+#[test]
 #[ignore = "requires linked Element session with account artwork"]
 fn live_account_avatar() {
     let provider = Element::default();

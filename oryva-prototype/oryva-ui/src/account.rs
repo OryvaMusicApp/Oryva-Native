@@ -42,6 +42,7 @@ pub(crate) enum Command {
     Security(String, security::Action),
     Password(String, Option<(Zeroizing<String>, oryva_platform::account::Verification)>),
     Sync,
+    ElementSync(String, oryva_platform::element::Element, u64),
     HistoryMore(Option<String>),
     RefreshHistory,
     VibeSignals {
@@ -701,6 +702,16 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 if !client.has_session() {
                     library = LikedLibrary::default();
                     let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
+            Command::ElementSync(owner, element, epoch) => {
+                if owner == account_owner && client.has_session() {
+                    element.sync_session(&mut client, &owner, epoch);
+                    if !client.has_session() {
+                        library = LikedLibrary::default();
+                        let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                    }
                 }
                 continue;
             }
@@ -1378,7 +1389,9 @@ pub(super) fn refresh_playlist_availability(ui: &MainWindow, state: &State) {
 }
 
 pub(super) fn refresh_track_hearts(ui: &MainWindow, state: &State) {
-    for rows in [ui.get_playlist_tracks(), ui.global::<App>().get_detail_tracks()] {
+    // Provider-only tabs keep their search model across library updates.
+    // Refresh that model too, so newly materialized rows use the latest likes.
+    for rows in [ui.get_playlist_tracks(), ui.global::<App>().get_detail_tracks(), ui.get_search_model()] {
         for (i, mut row) in rows.iter().enumerate() {
             let liked = state.track(row.index as usize).is_some_and(|t| state.liked_ids.contains(&t.id));
             if liked != row.liked {

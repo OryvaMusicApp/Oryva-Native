@@ -137,6 +137,7 @@ export component ChromeButton inherits Rectangle {
     in property <image> icon;
     in property <image> alternate-icon;
     in property <bool> show-alternate: false;
+    in property <duration> icon-transition: 150ms;
     in property <string> label;
     in property <string> caption;
     in property <bool> show-caption: Shell.expanded;
@@ -192,7 +193,7 @@ export component ChromeButton inherits Rectangle {
             source: alternate ? root.alternate-icon : root.icon;
             colorize: root.preserve-icon-color ? transparent : root.primary ? (Theme.light ? #fff : #000) : root.tint;
             opacity: root.show-alternate == alternate ? plate.icon-opacity : 0;
-            animate opacity { duration: 150ms; }
+            animate opacity { duration: root.icon-transition; }
         }
         caption-text := Text {
             x: root.caption-left + (root.show-caption ? 0px : -4px);
@@ -235,6 +236,9 @@ export component ChromeButton inherits Rectangle {
 }
 
 export component TrackLikeButton inherits ChromeButton {
+    // Virtualized lists reuse the button for a different song during scroll.
+    // Never crossfade from the previous row's like state.
+    icon-transition: 0ms;
     in property <bool> liked;
     in property <color> outline: Theme.foreground;
     icon: @image-url("icons/heart.svg");
@@ -244,7 +248,7 @@ export component TrackLikeButton inherits ChromeButton {
     selected: root.liked;
     nav: true;
     tint: root.liked ? #ff3b5c : root.outline;
-    animate tint { duration: 150ms; }
+    animate tint { duration: root.icon-transition; }
     disabled-opacity: root.liked ? 1 : 0.55;
     label: Language.t(root.liked ? "Unlike" : "Like");
 }
