@@ -206,6 +206,24 @@ impl PlaybackQueue {
         true
     }
 
+    /// A user jump starts a new shuffled run. Transport navigation uses
+    /// select() so Next and Previous follow the displayed order.
+    pub fn select_manually(&mut self, index: i32, mut draw: impl FnMut(usize) -> usize) -> bool {
+        if !self.shuffle_cycle() || self.entries.get(index as usize).is_none() {
+            return self.select(index);
+        }
+        if self.master.is_empty() {
+            self.master.clone_from(&self.entries);
+        }
+        self.entries.swap(0, index as usize);
+        shuffle(&mut self.entries[1..], &mut draw);
+        self.select(0)
+    }
+
+    fn shuffle_cycle(&self) -> bool {
+        self.shuffled && self.entries.len() > 1 && !self.is_radio() && self.context() != Some("connect")
+    }
+
     /// Titles are normalized by the catalog/client boundary. As in Oryva,
     /// switching to an explicitly selected occurrence can preserve shuffle order.
     pub fn play_track(
@@ -233,6 +251,20 @@ impl PlaybackQueue {
                 .position(|track| track.id == selected.id)
                 .unwrap_or(0) as i32
         });
+        // A position in the library is not a history of tracks already heard.
+        // Even when lengths and IDs coincide this is a fresh selection.
+        let context = options.context.context.as_ref().map_or(self.context(), |value| value.as_deref());
+        if self.shuffled && !options.preserve_queue && next.len() > 1
+            && !context.is_some_and(|c| c.starts_with("radio:") || matches!(c, "my-vibe" | "connect"))
+            && next.get(index as usize).is_some_and(|item| item.id == selected.id)
+        {
+            self.master.clone_from(&next);
+            self.original_upcoming.clear();
+            self.entries = next;
+            self.update_context(options.context);
+            self.select_manually(index, draw_index);
+            return;
+        }
         let preserve = options.preserve_queue
             || (options.index.is_some()
                 && self.entries.len() == next.len()
@@ -409,7 +441,8 @@ impl PlaybackQueue {
     pub fn upcoming(&self, count: usize) -> impl Iterator<Item = &Track> {
         let length = self.entries.len();
         let start = slice_index(self.cursor.saturating_add(1), length);
-        let wrap = self.repeat == RepeatMode::All && !self.is_radio();
+        let wrap = (self.repeat == RepeatMode::All && !self.is_radio())
+            || (self.repeat == RepeatMode::Off && self.shuffle_cycle());
         self.entries[start..]
             .iter()
             .chain(self.entries[..if wrap { start } else { 0 }].iter())
@@ -426,7 +459,7 @@ impl PlaybackQueue {
                 LOOKAHEAD_LIMIT as i32,
             )
         } else {
-            autoplay_similar
+            autoplay_similar && !self.shuffle_cycle()
                 && self.current.is_some()
                 && self.cursor == self.entries.len() as i32 - 1
         }
@@ -659,7 +692,8 @@ impl PlaybackQueue {
             self.entries = std::iter::once(current.clone()).chain(upcoming).collect();
             self.cursor = 0;
         } else {
-            if let Some(index) = self.master.iter().position(|item| item.id == current.id) {
+            if let Some(index) = self.master.iter().position(|item| Arc::ptr_eq(item, current))
+                .or_else(|| self.master.iter().position(|item| item.id == current.id)) {
                 self.entries.clone_from(&self.master);
                 self.cursor = index as i32;
             } else {
@@ -681,10 +715,15 @@ impl PlaybackQueue {
     }
 
     pub fn next_index(&self, auto_end: bool) -> Option<i32> {
+        let repeat = if self.shuffle_cycle() && self.repeat == RepeatMode::Off {
+            RepeatMode::All
+        } else {
+            self.repeat
+        };
         queue_policy::next_index(
             self.entries.len() as i32,
             self.cursor,
-            self.repeat,
+            repeat,
             self.is_radio(),
             auto_end,
         )

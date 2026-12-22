@@ -947,7 +947,7 @@ impl Desktop {
         let Some(track) = tracks.get(index) else { return };
         let effect = self.player.edit_queue(0.0, |queue| {
             let context = ContextUpdate { context: Some(Some("likes".into())), cover: None };
-            if shuffle {
+            if shuffle || (play && queue.is_shuffled()) {
                 if !queue.play_shuffled(tracks.iter().map(|t| (**t).clone()).collect(),
                     Some(index), context, |n| fastrand::usize(..n)) {
                     return PlaybackAction::Unchanged;
@@ -1105,7 +1105,14 @@ impl Desktop {
         let before = self.vibe_departure();
         let position = self.player.position_ms;
         let effect = self.player.edit_queue(0.0, |queue| {
-            if next { queue.skip_next(auto_end, false) } else { queue.skip_previous(position, false) }
+            if !next { return queue.skip_previous(position, false); }
+            // Keep the prefetched first track at the cycle boundary, but
+            // randomize the remaining rows again for the new pass.
+            if queue.is_shuffled() && queue.cursor() > 0 && queue.next_index(auto_end) == Some(0)
+                && queue.select_manually(0, |n| fastrand::usize(..n)) {
+                return PlaybackAction::Play;
+            }
+            queue.skip_next(auto_end, false)
         });
         self.finish_vibe_departure(before, auto_end, false);
         self.apply(effect);
@@ -1114,7 +1121,9 @@ impl Desktop {
     pub fn play_queue_position(&mut self, position: i32) {
         let before = self.vibe_departure();
         let effect = self.player.edit_queue(0.0, |queue| {
-            if queue.select(position) { PlaybackAction::Play } else { PlaybackAction::Unchanged }
+            if queue.select_manually(position, |n| fastrand::usize(..n)) {
+                PlaybackAction::Play
+            } else { PlaybackAction::Unchanged }
         });
         self.finish_vibe_departure(before, false, false);
         self.apply(effect);

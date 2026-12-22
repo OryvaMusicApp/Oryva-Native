@@ -2840,3 +2840,14 @@ verified that the snapshot bytes and version survive the ID change.
 - Synthetic tests cover duplicated artist prefixes, featured credits and a
   403 followed by a failed first match and a playable second match. Real
   provider availability, physical output and the reported track are unverified.
+
+### Shuffle selection and queue end — 2026-12-22
+
+- Selecting a library or playlist row with shuffle on starts with that
+  occurrence and shuffles the entire remainder. Explicit queue jumps also
+  restart the shuffled order. Regular Next follows the displayed order.
+- Multi-track shuffle continues across the queue boundary even with repeat
+  off. Keep the prefetched first row and reshuffle the rest on desktop and
+  Android. Radio refill, Connect handoff and repeat-one remain separate.
+  Regression coverage uses 1,834 synthetic rows, both skip and end-of-track,
+  duplicate occurrences and restoring the original order.

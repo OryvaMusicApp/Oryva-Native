@@ -1,7 +1,7 @@
 use oryva_core::{
     client_track::Track,
     models::RepeatMode,
-    playback_queue::{PlaybackAction, PlaybackQueue, SavedQueue},
+    playback_queue::{ContextUpdate, PlayOptions, PlaybackAction, PlaybackQueue, SavedQueue},
 };
 use serde_json::{from_value, json, to_value};
 
@@ -11,6 +11,56 @@ fn track(id: &str, item: &str) -> Track {
         "coverUrl": "", "durationMs": 1000, "playCount": 0
     }))
     .unwrap()
+}
+
+#[test]
+fn shuffle_from_penultimate_like_uses_the_whole_library_and_wraps() {
+    let tracks = (0..1834).map(|i| track(&format!("song-{i}"), "fixture")).collect::<Vec<_>>();
+    for auto_end in [false, true] {
+        let mut queue = PlaybackQueue::default();
+        queue.set_shuffle(true, |_| unreachable!());
+        queue.play_track(tracks[1832].clone(), tracks.clone(), PlayOptions {
+            index: Some(1832),
+            context: ContextUpdate { context: Some(Some("likes".into())), cover: None },
+            ..Default::default()
+        }, |_| 0);
+        assert_eq!(queue.cursor(), 0);
+        assert_eq!(queue.current().unwrap().id, "song-1832");
+        assert_ne!(queue.upcoming(1).next().unwrap().id, "song-1833");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..tracks.len() {
+            assert!(seen.insert(queue.current().unwrap().id.clone()));
+            assert_eq!(queue.skip_next(auto_end, false), PlaybackAction::Play);
+        }
+        assert_eq!(queue.repeat(), RepeatMode::Off);
+        assert_eq!(queue.cursor(), 0);
+        queue.set_shuffle(false, |_| unreachable!());
+        assert_eq!(queue.cursor(), 1832);
+        assert_eq!(queue.skip_next(false, false), PlaybackAction::Play);
+        assert_eq!(queue.current().unwrap().id, "song-1833");
+        assert_eq!(queue.skip_next(false, false), PlaybackAction::Stop);
+    }
+}
+
+#[test]
+fn shuffled_drawer_jump_preserves_selected_occurrence_and_radio_refill() {
+    let tracks = vec![track("same", "one"), track("b", "b"), track("same", "two"), track("c", "c")];
+    let mut queue = PlaybackQueue::default();
+    assert!(queue.play_shuffled(tracks, Some(0), Default::default(), |n| n - 1));
+    assert!(queue.select_manually(2, |_| 0));
+    assert_eq!(queue.cursor(), 0);
+    assert_eq!(queue.current(), Some(&track("same", "two")));
+    queue.set_repeat(RepeatMode::One);
+    assert_eq!(queue.next_index(true), Some(0));
+    assert_eq!(queue.next_index(false), Some(1));
+    queue.set_shuffle(false, |_| unreachable!());
+    assert_eq!(queue.cursor(), 2);
+    queue.set_repeat(RepeatMode::Off);
+    queue.set_shuffle(true, |_| 0);
+    queue.start_radio(track("seed", "radio"));
+    queue.add_to_queue(track("end", "radio"));
+    assert!(queue.select_manually(1, |_| unreachable!()));
+    assert_eq!(queue.skip_next(true, true), PlaybackAction::RefillRadio);
 }
 
 #[test]
