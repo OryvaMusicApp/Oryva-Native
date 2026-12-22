@@ -3003,7 +3003,7 @@ component QueuePanel inherits Rectangle {
         slide(value) => { root.displacement = value; }
         commit => { if root.fullscreen { App.fullscreen-queue-open = false; } else { Shell.queue-open = false; } }
     }
-    ChromeButton {
+    if !root.over-library: ChromeButton {
         x: 16px; y: 12px; width: self.caption-width + 42px; height: 32px; radius: 6px;
         label: Language.t("Back"); caption: Language.t("Back"); show-caption: true;
         icon: @image-url("icons/arrow-left.svg"); icon-size: 16px; icon-left: self.hovered ? 8px : 10px; caption-left: 31px;
@@ -3012,7 +3012,7 @@ component QueuePanel inherits Rectangle {
         clicked => { if root.fullscreen { App.fullscreen-queue-open = false; } else { Shell.queue-open = false; } }
     }
     tabs := Rectangle {
-        x: 16px; y: 56px;
+        x: 16px; y: root.over-library ? 12px : 56px;
         width: parent.width - 32px; height: 35px;
         border-radius: 12px; background: Theme.elevated;
         property <length> available: self.width - (root.show-comments ? 16px : 12px);
@@ -3045,9 +3045,10 @@ component QueuePanel inherits Rectangle {
             tab-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.tab = index; } }
         }
     }
+    private property <length> content-top: tabs.y + tabs.height + 12px;
     queue-list := ListView {
         vertical-scrollbar-policy: Shell.scrollbars;
-        x: 10px; y: 103px;
+        x: 10px; y: root.content-top;
         width: parent.width - 20px; height: parent.height - self.y;
         visible: root.tab == 0;
         horizontal-scrollbar-policy: always-off;
@@ -3087,13 +3088,13 @@ component QueuePanel inherits Rectangle {
     }
     if root.tab == 1: LyricsPanel {
         drawer: true;
-        x: 10px; y: 103px; width: parent.width - 20px; height: parent.height - self.y;
+        x: 10px; y: root.content-top; width: parent.width - 20px; height: parent.height - self.y;
     }
     if root.tab == 2: DiscussionPanel {
-        x: 16px; y: 113px; width: parent.width - 32px; height: parent.height - self.y - 12px;
+        x: 16px; y: root.content-top + 10px; width: parent.width - 32px; height: parent.height - self.y - 12px;
     }
     if root.tab == 0 && queue-model.length == 0: Text {
-        y: 101px; height: parent.height - self.y;
+        y: root.content-top - 2px; height: parent.height - self.y;
         text: Language.t("Queue is empty");
         color: Theme.tertiary; font-size: 14px;
         horizontal-alignment: center; vertical-alignment: center;
