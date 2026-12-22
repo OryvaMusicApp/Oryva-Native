@@ -3354,15 +3354,18 @@ mod menu_tests {
             app.set_fullscreen_queue_open(fullscreen);
             clock.settled_frame(&ui);
             clock.settled_frame(&ui);
+            // Aim near the fourth row's center in both drawers, clear of the gaps.
+            let row_height = 68.;
+            let row_y = 103. + 3.5 * row_height;
             let row_at_pointer = || {
                 played.set(-1);
-                click(ui.window(), 900., 310.);
-                assert!(played.get() >= 0);
+                click(ui.window(), 900., row_y);
+                assert!(played.get() >= 0, "queue click missed, fullscreen={fullscreen}, y={row_y}");
                 played.get()
             };
             let first = row_at_pointer();
             ui.window().dispatch_event(WindowEvent::PointerScrolled {
-                position: LogicalPosition::new(900., 310.), delta_x: 0., delta_y: -340.,
+                position: LogicalPosition::new(900., row_y), delta_x: 0., delta_y: -5. * row_height,
             });
             clock.settled_frame(&ui);
             let after_wheel = row_at_pointer();
@@ -3373,7 +3376,7 @@ mod menu_tests {
             assert!(after_drag > after_wheel, "drag, fullscreen={fullscreen}");
             assert_eq!(app.get_scroll_offset(), 0.);
             moved.set((-1, -1));
-            drag(ui.window(), 1114., 310., 378.);
+            drag(ui.window(), 1114., row_y, row_y + row_height);
             assert_eq!(moved.get(), (after_drag, after_drag + 1));
         }
         ui.hide().unwrap();
