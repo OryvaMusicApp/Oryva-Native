@@ -2844,10 +2844,19 @@ verified that the snapshot bytes and version survive the ID change.
 ### Shuffle selection and queue end — 2026-12-22
 
 - Selecting a library or playlist row with shuffle on starts with that
-  occurrence and shuffles the entire remainder. Explicit queue jumps also
-  restart the shuffled order. Regular Next follows the displayed order.
+  occurrence and shuffles the entire remainder. Jumps within the existing
+  queue and regular Next follow the displayed order.
 - Multi-track shuffle continues across the queue boundary even with repeat
   off. Keep the prefetched first row and reshuffle the rest on desktop and
   Android. Radio refill, Connect handoff and repeat-one remain separate.
   Regression coverage uses 1,834 synthetic rows, both skip and end-of-track,
   duplicate occurrences and restoring the original order.
+
+### Queue drawer scrolling — 2026-12-22
+
+- Use the exact 68 px row height for the scroll extent and render only the
+  visible rows with overscan. Keep each row's absolute queue position for
+  playback, menus and drag operations. The likes smoke scenario scrolls back
+  from the last row and selects an earlier track with shuffle enabled.
+- An isolated public playback probe submitted eight seconds of decoded
+  audio to ALSA null. The saved source and real device remain unverified.

@@ -1121,7 +1121,9 @@ impl Desktop {
     pub fn play_queue_position(&mut self, position: i32) {
         let before = self.vibe_departure();
         let effect = self.player.edit_queue(0.0, |queue| {
-            if queue.select_manually(position, |n| fastrand::usize(..n)) {
+            // A jump inside the existing queue (including swipe back) keeps
+            // the surrounding history and upcoming tracks in place.
+            if queue.select(position) {
                 PlaybackAction::Play
             } else { PlaybackAction::Unchanged }
         });

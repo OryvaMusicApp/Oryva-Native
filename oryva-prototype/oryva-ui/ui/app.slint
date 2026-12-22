@@ -2987,6 +2987,7 @@ component QueuePanel inherits Rectangle {
         if self.tab == 1 { App.request-lyrics(); }
     }
     center-current := Timer {
+        running: false;
         interval: 16ms;
         triggered => {
             if root.dragging < 0 && root.tab == 0 && root.current-position >= 0 {
@@ -3046,15 +3047,22 @@ component QueuePanel inherits Rectangle {
         }
     }
     private property <length> content-top: tabs.y + tabs.height + 12px;
-    queue-list := ListView {
+    // Keep the scroll range exact even when opening at the last of thousands
+    // of rows. Recycle a viewport of rows without estimating the list height.
+    queue-list := ScrollView {
         vertical-scrollbar-policy: Shell.scrollbars;
         x: 10px; y: root.content-top;
         width: parent.width - 20px; height: parent.height - self.y;
         visible: root.tab == 0;
         horizontal-scrollbar-policy: always-off;
         mouse-drag-pan-enabled: true;
-        for item[position] in root.queue-model: Rectangle {
-            height: 68px;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, root.queue-model.length * 68px);
+        property <int> first: max(0, floor(-self.content-y / 68px) - 1);
+        for slot in min(max(0, root.queue-model.length - queue-list.first), ceil(queue-list.visible-height / 68px) + 3): queue-row := Rectangle {
+            property <int> position: queue-list.first + slot;
+            y: self.position * 68px;
+            width: queue-list.visible-width; height: 68px;
             z: root.dragging == position ? 1 : 0;
             track-view := QueueTrack {
                 x: 0px;
@@ -3064,7 +3072,7 @@ component QueuePanel inherits Rectangle {
                         : position < root.dragging && position >= root.drop-position ? 68px : 0px);
                 width: parent.width;
                 opacity: root.dragging == position ? 0.8 : 1;
-                track: item; position: position;
+                track: root.queue-model[queue-row.position]; position: queue-row.position;
                 drag-offset: root.dragging == position ? root.grab-distance : 0px;
                 drag(distance) => { root.move-row(position, distance); }
                 finish-drag(commit) => {
@@ -3073,7 +3081,7 @@ component QueuePanel inherits Rectangle {
             }
         }
     }
-    // Keep drags on the grip outside the ListView's touch-scroll recognizer.
+    // Keep drags on the grip outside the ScrollView's touch-scroll recognizer.
     if root.tab == 0: TouchArea {
         x: queue-list.x + queue-list.width - 96px; width: 44px;
         y: queue-list.y; height: queue-list.height;

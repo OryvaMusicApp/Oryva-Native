@@ -1051,7 +1051,24 @@ fn exercise_likes(ui: &MainWindow, state: &RefCell<State>, step: i32) -> Result<
                 require(row.index >= 0 && row.title.as_str() == "Synthetic prefetch",
                     "prefetched track did not register a playable UI index")?;
             }
-            println!("LIKED_SONGS_SMOKE_OK tracks=1850 pages=19 remote_indices=true");
+            app.invoke_play_queue_row(1850);
+            require(app.get_queue_position() == 1850, "could not select last queue row")?;
+            ui.global::<Shell>().set_queue_open(true);
+        }
+        3 | 4 => {
+            let window = ui.window();
+            let width = window.size().to_logical(window.scale_factor()).width;
+            window.dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(width - 230.0, ui.get_player_top() - 34.0),
+                delta_x: 0.0, delta_y: 340.0,
+            });
+        }
+        5 => {
+            let window = ui.window();
+            let width = window.size().to_logical(window.scale_factor()).width;
+            click(window, width - 230.0, ui.get_player_top() - 34.0);
+            require((1820..1850).contains(&app.get_queue_position()), "queue snapped back or lost its scroll position")?;
+            println!("LIKED_SONGS_SMOKE_OK tracks=1850 pages=19 remote_indices=true queue_scroll=true");
             let _ = slint::quit_event_loop();
         }
         _ => {}
