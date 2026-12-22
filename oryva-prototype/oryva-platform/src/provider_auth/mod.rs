@@ -27,7 +27,9 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const SERVICE: &str = "oryva-native.provider.v1";
 // Public PKCE application registration and callback used by Oryva desktop.
-const SPOTIFY_ID: &str = "9ec2cf6893ff411a8c7bef0fbc5a9fd2";
+// Public PKCE client identifier shared by desktop and Android. The native
+// client never needs a Spotify client secret.
+const SPOTIFY_ID: &str = "8282ae5ea7fb4a038a271b716cf7d076";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Provider {
@@ -63,11 +65,10 @@ pub struct Registration {
 
 impl Registration {
     pub fn spotify() -> Self {
+        let override_id = std::env::var("ORYVA_SPOTIFY_CLIENT_ID").ok();
         Self {
-            client_id: std::env::var("ORYVA_SPOTIFY_CLIENT_ID")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| SPOTIFY_ID.to_owned()),
+            client_id: override_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                .unwrap_or(SPOTIFY_ID).to_owned(),
             client_secret: String::new(),
         }
     }
@@ -193,6 +194,9 @@ fn exchange(
         .form(&params)
         .send()
         .map_err(|_| Error::Network)?;
+    if provider == Provider::Spotify && response.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Err(Error::RateLimited);
+    }
     if !response.status().is_success() {
         #[derive(Deserialize)]
         struct Rejected {
@@ -382,7 +386,8 @@ impl Attempt {
         let grant = callback::authorize(self, &registration.client_id, open)?;
         self.check()?;
         let http = http()?;
-        let tokens = exchange(&http, self.provider, &registration, Some(&grant), "")?;
+        let tokens = exchange(&http, self.provider, &registration, Some(&grant), "")
+            .map_err(|error| if self.provider == Provider::Spotify { spotify_session_error(error) } else { error })?;
         self.check()?;
         let session = Session {
             tv_revision: None,
@@ -466,9 +471,15 @@ impl Attempt {
         else {
             return Ok(None);
         };
-        serde_json::from_str(&data)
-            .map(Some)
-            .map_err(|_| Error::Vault)
+        let session: Session = serde_json::from_str(&data).map_err(|_| Error::Vault)?;
+        // Never refresh a previous client's grant under the new registration.
+        // Leave the old entry untouched until a successful sign-in replaces it.
+        if self.provider == Provider::Spotify && Self::spotify_configured()
+            && (session.cookie.is_some() || session.registration.client_id != Registration::spotify().client_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(session))
     }
 
     pub fn restore(&self) -> Result<Option<String>, Error> {
@@ -611,6 +622,27 @@ mod tests {
         job("liner:first").disconnect().unwrap();
         assert!(job("liner:first").load().unwrap().is_none());
         assert!(job("liner:second").load().unwrap().is_some());
+    }
+
+    #[test]
+    fn spotify_ignores_old_clients_and_web_sessions() {
+        let vault = Vault::default();
+        let job = || Attempt {
+            vault: Box::new(vault.clone()),
+            ..Attempt::new(Provider::Spotify, "liner:fixture")
+        };
+        let mut session: Session = serde_json::from_str(
+            r#"{"registration":{"client_id":"previous"},"tokens":{"access_token":"synthetic","expires_in":3600},"issued":1}"#
+        ).unwrap();
+        job().save(&session).unwrap();
+        assert!(job().load().unwrap().is_none());
+        session.registration = Registration::spotify();
+        session.cookie = Some("fixture".into());
+        job().save(&session).unwrap();
+        assert!(job().load().unwrap().is_none());
+        session.cookie = None;
+        job().save(&session).unwrap();
+        assert!(job().load().unwrap().is_some());
     }
 
     #[test]

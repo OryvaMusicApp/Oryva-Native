@@ -8,7 +8,7 @@ type Songs = Vec<(String, String)>;
 
 impl Attempt {
     pub fn spotify_configured() -> bool {
-        std::env::var("ORYVA_SPOTIFY_CLIENT_ID").is_ok_and(|s| !s.trim().is_empty())
+        !super::Registration::spotify().client_id.is_empty()
     }
 
     pub fn spotify_collection(
@@ -29,21 +29,29 @@ impl Attempt {
         {
             return Err(FAILED);
         }
-        // A web session carries its own cookie: refresh directly instead of
-        // round-tripping through restore(), which completes the attempt.
-        let mut session = self.load().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
-        if session.cookie.is_some() {
+        let client = http().map_err(|_| FAILED)?;
+        // A refresh commits the attempt. Use the refreshed session directly
+        // instead of calling load() on a completed attempt.
+        let mut refreshed = false;
+        let mut session = {
+            let gate = self.gate();
+            let _guard = gate.lock().map_err(|_| LOGIN)?;
+            let mut session = self.load().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
             if session.tokens.access_token.is_empty()
                 || session.issued.saturating_add(session.tokens.expires_in) <= super::now() + 60
             {
-                self.refresh_web(&mut session).map_err(|_| LOGIN)?;
+                refreshed = true;
+                if session.cookie.is_some() {
+                    self.refresh_web(&mut session).map_err(|_| LOGIN)?;
+                } else {
+                    if session.tokens.refresh_token.is_empty() { return Err(LOGIN); }
+                    self.refresh_locked(&client, &mut session).map_err(|_| LOGIN)?;
+                    self.store_locked(&session).map_err(|_| LOGIN)?;
+                }
             }
-        } else {
-            self.restore().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
-            session = self.load().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
-        }
-        let client = http().map_err(|_| FAILED)?;
-        let mut refreshed = false;
+            session
+        };
+        let web_player = session.cookie.is_some();
         let mut fetch = |path: &str| {
             for attempt in 0..=4 {
                 if cancelled() {
@@ -77,9 +85,21 @@ impl Attempt {
                         ))
                         .map_err(|_| FAILED);
                     }
-                    401 if session.cookie.is_some() && !refreshed => {
+                    401 if !refreshed => {
                         refreshed = true;
-                        self.refresh_web(&mut session).map_err(|_| LOGIN)?;
+                        let gate = self.gate();
+                        let _guard = gate.lock().map_err(|_| LOGIN)?;
+                        let current = self.load().map_err(|_| LOGIN)?.ok_or(LOGIN)?;
+                        if current.tokens.access_token != session.tokens.access_token || cancelled() {
+                            return Err(LOGIN);
+                        }
+                        if web_player {
+                            self.refresh_web(&mut session).map_err(|_| LOGIN)?;
+                        } else {
+                            if session.tokens.refresh_token.is_empty() { return Err(LOGIN); }
+                            self.refresh_locked(&client, &mut session).map_err(|_| LOGIN)?;
+                            self.store_locked(&session).map_err(|_| LOGIN)?;
+                        }
                     }
                     401 => return Err(LOGIN),
                     403 | 404 => return Err("Spotify access denied"),
@@ -105,7 +125,7 @@ impl Attempt {
             }
             Err("Too many requests. Wait a bit and try again.")
         };
-        if kind == "playlist" {
+        if web_player && kind == "playlist" {
             match pathfinder(|offset| fetch(&format!("pathfinder:{offset}"))) {
                 Err(LOGIN | "Spotify access denied" | FAILED) => (),
                 result => return result,

@@ -2817,3 +2817,14 @@ verified that the snapshot bytes and version survive the ID change.
   Separate browser, session, profile, network, rate limit and keyring errors.
   Synthetic tests cover message selection and retry commands. Authenticated
   sign-in and imports remain unverified; the screenshot did not establish 403.
+
+### Spotify native OAuth — 2026-12-22
+
+- After a reported web-session failure, Android and desktop now default to
+  the supplied public PKCE registration. `ORYVA_SPOTIFY_CLIENT_ID` remains
+  an override. The system browser returns to `http://127.0.0.1:43821/spotify/callback`.
+  Register this URI and allow test users in Spotify Development Mode.
+- Ignore previous grants and web sessions on restore without erasing them.
+  New OAuth imports use Web API directly and keep the refreshed session in
+  memory after committing it. Synthetic tests cover callback and migration;
+  real account access, browser handoff on Android and imports remain unverified.

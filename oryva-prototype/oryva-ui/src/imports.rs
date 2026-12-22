@@ -215,8 +215,7 @@ struct Link {
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 fn spotify_account(owner: &str, action: Action, alive: &Weak<()>) -> Result<Option<ProviderProfile>, &'static str> {
     use oryva_platform::provider_auth::{Attempt, Provider, Registration, Error};
-    // Electron and both Oryva apps sign in through the Spotify web player
-    // session. Only an explicit OAuth client id selects the app flow.
+    // Both desktop and Android ship with the public Spotify PKCE registration.
     if !Attempt::spotify_configured() {
         return spotify_web_account(owner, action, alive);
     }

@@ -220,6 +220,27 @@ mod tests {
     }
 
     #[test]
+    fn spotify_uses_public_pkce_and_registered_loopback() {
+        let registration = super::super::Registration::spotify();
+        assert!(Attempt::spotify_configured());
+        assert!(registration.client_secret.is_empty());
+        let attempt = Attempt::new(Provider::Spotify, "fixture");
+        let grant = authorize(&attempt, &registration.client_id, |url| {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(url.host_str(), Some("accounts.spotify.com"));
+            let query = url.query_pairs().collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(query["client_id"], registration.client_id);
+            assert_eq!(query["code_challenge_method"], "S256");
+            assert!(!query.contains_key("client_secret"));
+            assert_eq!(query["redirect_uri"], "http://127.0.0.1:43821/spotify/callback");
+            let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, 43821)).unwrap();
+            write!(socket, "GET /spotify/callback?state={}&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:43821\r\n\r\n", query["state"]).unwrap();
+            true
+        }).unwrap();
+        assert_eq!(grant.code.as_str(), "fixture");
+    }
+
+    #[test]
     fn loopback_flow_ignores_stale_redirect_and_binds_pkce_to_browser_request() {
         let attempt = Attempt::new(Provider::Youtube, "fixture");
         let mut challenge = String::new();
