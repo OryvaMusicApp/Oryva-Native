@@ -490,8 +490,8 @@ jobs:
                         f"p95_ms={times[math.ceil(0.95 * len(times)) - 1]:.2f} "
                         f"mean_texture_bytes={statistics.mean(size for _, size in samples):.0f}")
           PYPROFILE
-      - if: runner.os == 'macOS'
-        name: Maximize and restore native macOS window (regression smoke)
+      - if: runner.os == 'macOS' || runner.os == 'Windows'
+        name: Maximize and restore native window and check Windows corners
         working-directory: oryva-prototype
         timeout-minutes: 2
         shell: bash
@@ -500,6 +500,9 @@ jobs:
           ORYVA_UI_SCENARIO: window-state-smoke
         run: |
           set -euo pipefail
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            CLIENT="$CLIENT.exe"
+          fi
           "$CLIENT" | tee window-state-smoke.log
           grep -F 'WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true' window-state-smoke.log
       - name: Exercise My tracks and playlist search (offline smoke)

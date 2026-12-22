@@ -65,6 +65,7 @@ path = "../oryva-platform"
 features = ["audio-test-fixtures"]
 
 [target.'cfg(target_os = "android")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["gif"] }
 jni = "0.21"
 slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06", "renderer-femtovg", "compat-1-18"] }
 
@@ -78,6 +79,7 @@ tao = "0.38"
 wry = "0.58"
 [target.'cfg(target_os = "linux")'.dependencies]
 glib = "0.22"
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 zbus = "5.19"
 async-channel = "2"
 futures-lite = "2"
@@ -91,7 +93,8 @@ objc2 = "0.6"
 slint-build = "1.19"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
+tray-icon = { version = "0.28", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Graphics_Dwm"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

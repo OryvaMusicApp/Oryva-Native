@@ -26,7 +26,7 @@ pub fn poller(ui: &MainWindow) -> impl FnMut() + use<> {
             return;
         }
         let Some(ui) = weak.upgrade() else { return };
-        if !ui.window().is_visible() || ui.window().is_minimized() {
+        if !cfg!(target_os = "android") && (!ui.window().is_visible() || ui.window().is_minimized()) {
             return;
         }
         last = Some(Instant::now());
@@ -42,12 +42,13 @@ pub fn poller(ui: &MainWindow) -> impl FnMut() + use<> {
                 return;
             }
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                if !ui.window().is_visible()
-                    || ui.window().is_minimized()
+                if (!cfg!(target_os = "android") && (!ui.window().is_visible() || ui.window().is_minimized()))
                     || !seen.lock().unwrap().insert(note.id)
                 {
                     return;
                 }
+                #[cfg(target_os = "android")]
+                crate::android_media::alert(&note.title, &note.text, false);
                 ui.set_announcement_title(note.title.into());
                 ui.set_announcement_text(note.text.into());
                 ui.set_announcement_visible(true);

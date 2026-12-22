@@ -23,11 +23,22 @@ export component TransportButton inherits Rectangle {
     private property <float> p: playing ? 1 : 0;
     animate p { duration: 230ms; easing: ease-in-out; }
     animate scale { duration: 150ms; easing: ease-out; }
-    // Two halves share an edge in play state, then separate into pause bars.
+    private property <length> icon-size: (dock ? 22px : mini ? 16px : 38.5px) * scale;
+    private property <length> icon-left: (self.width - icon-size) / 2 + (mini ? 0.5px : dock ? 1px : 1.75px) * (1 - p);
+    // At rest use the single solid triangle and the two identical pause bars.
+    // Only the transition needs split contours; their shared edge can show
+    // through antialiasing at fractional device scales.
+    Image {
+        visible: !root.loading && (root.p == 0 || root.p == 1);
+        x: root.icon-left; y: (parent.height - self.height) / 2;
+        width: root.icon-size; height: self.width;
+        source: root.p == 1 ? @image-url("icons/transport-pause.svg") : @image-url("icons/transport-play.svg");
+        colorize: root.ink;
+    }
     Path {
-        visible: !root.loading;
-        width: (root.dock ? 22px : root.mini ? 16px : 38.5px) * root.scale; height: self.width;
-        x: (parent.width - self.width) / 2 + (root.mini ? 0.5px : 1.75px) * (1 - root.p);
+        visible: !root.loading && root.p > 0 && root.p < 1;
+        width: root.icon-size; height: self.width;
+        x: root.icon-left;
         y: (parent.height - self.height) / 2;
         viewbox-width: 24; viewbox-height: 24; fill: root.ink;
         MoveTo { x: 4 - 2*root.p; y: 5 + root.p; }
@@ -47,7 +58,7 @@ export component TransportButton inherits Rectangle {
     }
     if loading: Image {
         source: @image-url("icons/transport-loading.svg"); colorize: root.ink;
-        width: root.mini ? 16px : 31.5px; height: self.width;
+        width: root.mini ? 16px : root.dock ? 18px : 31.5px; height: self.width;
         transform-rotation: root.animate-loading ? mod(animation-tick() / 1ms, 1000) * 0.36deg : 0deg;
     }
 }

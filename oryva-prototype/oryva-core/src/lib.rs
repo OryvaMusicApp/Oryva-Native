@@ -25,6 +25,7 @@ pub mod library;
 pub mod mixes;
 pub mod storage;
 pub mod track_tags;
+pub mod vibe;
 
 #[cfg(test)]
 mod tests;

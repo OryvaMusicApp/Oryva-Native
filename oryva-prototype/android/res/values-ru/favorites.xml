@@ -1,0 +1,9 @@
+<resources>
+    <string name="media_more">Ещё</string>
+    <string name="media_speed">Скорость</string>
+    <string name="repeat_off">Повтор выключен</string>
+    <string name="repeat_all">Повторять все</string>
+    <string name="repeat_one">Повторять трек</string>
+    <string name="add_favorite">Добавить в любимые</string>
+    <string name="remove_favorite">Убрать из любимых</string>
+</resources>

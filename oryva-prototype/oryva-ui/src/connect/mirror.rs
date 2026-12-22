@@ -119,6 +119,11 @@ impl Mirror {
         self.commands.push(json!({"type":"seek","positionMs":self.position_ms}));
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn volume_percent(&self) -> i32 {
+        (self.volume.sqrt() * 100.).round() as i32
+    }
+
     pub(crate) fn volume(&mut self, value: f32) {
         if !self.reserve("volume") { return; }
         if self.volume > 0. { self.unmuted = self.volume; }

@@ -44,6 +44,12 @@ pub(crate) enum Command {
     Sync,
     HistoryMore(Option<String>),
     RefreshHistory,
+    VibeSignals {
+        owner: String,
+        deadline: Instant,
+        continuation: Option<(String, Vec<Track>)>,
+        result: mpsc::SyncSender<crate::vibe_session::Signals>,
+    },
     FlushPlayback,
     Logout {
         owner: String,
@@ -410,12 +416,13 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
     let mut cache = library_cache::LibraryCache::default();
     let mut playback_delivery = crate::playback_history::DeliveryState::default();
     let mut batch = cfg!(target_os = "android").then_some(Command::Restore);
+    let mut vibe_page = None;
     loop {
         // Yield between writes so playback lookups can still meet their deadline.
         let command = match commands.try_recv() {
             Ok(command) => command,
             Err(mpsc::TryRecvError::Disconnected) => break,
-            Err(mpsc::TryRecvError::Empty) => match batch.take().or_else(|| commands.recv().ok()) {
+            Err(mpsc::TryRecvError::Empty) => match batch.take().or_else(|| vibe_page.take()).or_else(|| commands.recv().ok()) {
                 Some(command) => command,
                 None => break,
             },
@@ -423,6 +430,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         let had_session = client.has_session();
         if matches!(command, Command::Login(..) | Command::Signup(..) | Command::Restore | Command::Logout { .. }) {
             pending_deletion = None;
+            vibe_page = None;
         }
         // The reset endpoint belongs only to the new account service. Resolve the
         // destination from the worker's session, never from an editable field.
@@ -517,6 +525,36 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 continue;
             }
             Command::Sync => client.me().map(Some),
+            Command::VibeSignals { owner, deadline, continuation, result } => {
+                if owner.is_empty() || owner != account_owner || !client.has_session()
+                    || Instant::now() >= deadline { continue; }
+                // The normal library worker is authoritative for likes. Read
+                // up to two history pages, preserving repeated plays and not
+                // moving the cursor in the listener's History view.
+                let (cursor, mut history) = continuation.map(|(cursor, items)| (Some(cursor), items)).unwrap_or_default();
+                if let Ok(page) = client.history_page(cursor.as_deref(), 100) {
+                    let has_items = !page.items.is_empty();
+                    history.extend(page.items.into_iter().map(|item| Track::from(item.track))
+                        .filter(crate::vibe_taste::is_signal).take(200 - history.len()));
+                    // Yield to interactive commands (notably PlaybackUrl)
+                    // between pages, then recheck the owner before continuing.
+                    if cursor.is_none() && has_items && let Some(next) = page.next_cursor
+                        && Instant::now() < deadline {
+                        vibe_page = Some(Command::VibeSignals { owner, deadline, result,
+                            continuation: Some((next, history)) });
+                        continue;
+                    }
+                }
+                if client.has_session() {
+                    let liked = library.visible().iter().map(AsRef::as_ref)
+                        .filter(|track| crate::vibe_taste::is_signal(track)).take(300).cloned().collect();
+                    let _ = result.send(crate::vibe_session::Signals { liked, history });
+                } else {
+                    library = LikedLibrary::default();
+                    let _ = events.send(Event::SignedOut(Error::Expired.message()));
+                }
+                continue;
+            }
             Command::RefreshHistory => {
                 if client.has_session() && !account_owner.is_empty() {
                     playback_delivery.deliver(&mut client, &account_owner);

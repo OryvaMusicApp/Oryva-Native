@@ -143,6 +143,30 @@ fn allowed(url: &Url) -> bool {
         || host.ends_with(".soundcloud.com") || host == "sndcdn.com" || host.ends_with(".sndcdn.com"))
 }
 
+pub(crate) fn chart_artwork(ids: &[u64], rows: &[serde_json::Value]) -> Vec<(String, String)> {
+    rows.iter().filter_map(|row| {
+        let id = row["id"].as_u64().filter(|id| ids.contains(id))?;
+        let url = [ &row["artwork_url"], &row["user"]["avatar_url"] ].into_iter()
+            .filter_map(|value| value.as_str())
+            .find(|url| Url::parse(url).is_ok_and(|url| allowed(&url)))?;
+        Some((format!("sc:{id}"), url.to_owned()))
+    }).collect()
+}
+
+#[test]
+fn chart_artwork_matches_requested_ids_and_checks_hosts() {
+    let rows = serde_json::json!([
+        {"id": 3, "artwork_url": "https://i1.sndcdn.com/three.jpg"},
+        {"id": 2, "artwork_url": "https://sndcdn.com.invalid/bad.jpg"},
+        {"id": 4, "artwork_url": "https://i1.sndcdn.com/unrequested.jpg"},
+        {"id": 1, "artwork_url": null, "user":{"avatar_url":"https://i1.sndcdn.com/one.jpg"}}
+    ]);
+    assert_eq!(chart_artwork(&[1, 2, 3], rows.as_array().unwrap()), vec![
+        ("sc:3".into(), "https://i1.sndcdn.com/three.jpg".into()),
+        ("sc:1".into(), "https://i1.sndcdn.com/one.jpg".into()),
+    ]);
+}
+
 // Current SoundCloud AAC playlists, initialization and media fragments use
 // this separate CDN. Keep it out of API, artwork and script discovery.
 fn media_allowed(url: &Url) -> bool {

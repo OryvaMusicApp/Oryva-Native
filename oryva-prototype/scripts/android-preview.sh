@@ -73,12 +73,18 @@ for abi in "${abis[@]}"; do
         library="${CARGO_TARGET_DIR:-target}/${targets[$abi]}/$profile/liboryva_ui.so"
     fi
     install -Dm755 "$library" "$stage/lib/$abi/liboryva_ui.so"
+    if [[ ${profile:-} == release ]]; then
+        "$llvm/bin/llvm-strip" --strip-unneeded "$stage/lib/$abi/liboryva_ui.so"
+    fi
 done
-mkdir -p "$stage/res/drawable"
-cp oryva-ui/ui/icons/oryva.png "$stage/res/drawable/"
+cp -R android/res "$stage/res"
+sed -i "s/app\\.oryva\\.nativepreview/$package/g" "$stage/res/xml/shortcuts.xml"
+# getIdentifier resolves against the resource package, not just the installed
+# manifest name. Use the fixture name for both when linking the test APK.
+sed "s/package=\"app\\.oryva\\.nativepreview\"/package=\"$package\"/" android/AndroidManifest.xml > "$stage/AndroidManifest.xml"
 "$tools/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"
 "$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" \
-    --manifest android/AndroidManifest.xml --rename-manifest-package "$package" -o "$stage/base.apk" "$stage/res.zip"
+    --manifest "$stage/AndroidManifest.xml" -o "$stage/base.apk" "$stage/res.zip"
 cd "$stage"
 for abi in "${abis[@]}"; do
     readelf -Ws "lib/$abi/liboryva_ui.so" > "$abi.symbols"

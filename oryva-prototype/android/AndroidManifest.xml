@@ -2,17 +2,27 @@
     package="app.oryva.nativepreview" android:versionCode="1" android:versionName="2.0.0-dev">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
     <application android:name="app.oryva.OryvaApplication" android:allowBackup="false"
-        android:label="Oryva" android:icon="@drawable/oryva"
+        android:label="Oryva" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name="android.app.NativeActivity" android:exported="true"
             android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
             <meta-data android:name="android.app.lib_name" android:value="oryva_ui"/>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <activity android:name="app.oryva.ShortcutActivity" android:exported="true"
+            android:taskAffinity="" android:excludeFromRecents="true" android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay"/>
+        <service android:name="app.oryva.PlaybackService" android:exported="false"
+            android:foregroundServiceType="mediaPlayback"/>
+        <receiver android:name="app.oryva.MediaAction" android:exported="false"/>
     </application>
 </manifest>

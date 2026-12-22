@@ -153,7 +153,7 @@ impl Session {
     fn probe(&mut self, settings: &Settings) {
         if self
             .probe
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(if self.health == Health::Connected { 6 } else { 30 }))
             && self.send(settings, json!({"t":"hello","requestState":true}))
         {
             self.probe = Some(Instant::now());
@@ -956,10 +956,17 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                     sync = health == Health::Connected;
                     if !sync {
                         session.pending = None;
-                        session.peers.clear();
+                        // A relay cooldown isn't a peer departure. Keep the
+                        // current mirror until bye, lock, owner change or TTL.
                     }
                 }
-                Event::Incoming(value) if session.health == Health::Connected => {
+                Event::Incoming(value) if session.health.accepts(&value) => {
+                    if session.health != Health::Connected
+                        && matches!(state.borrow().desktop.player.status, Status::Playing | Status::Loading)
+                    {
+                        // One-way snapshots must never take over local playback.
+                        continue;
+                    }
                     session.receive(&ui, &mut state.borrow_mut(), value);
                     changed = true;
                 }
@@ -971,18 +978,33 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             changed = true;
         }
         let online = session.health == Health::Connected;
+        // Timestamp commands when issued, even during a transient outage.
+        // The relay queues enforce Retry-After and expire undelivered frames.
+        if let Some(remote) = &mut state.borrow_mut().mirror {
+            session.flush(&settings, remote);
+        }
         if !online {
             session.probe(&settings);
         } else {
             let name = settings.get_device_name();
             if sync || name.as_str() != session.device_name {
                 session.device_name = name.to_string();
-                session.send(&settings, json!({"t":"hello","requestState":true}));
-                session.broadcast(&settings, &state.borrow(), true);
+                // The probe that established POST already requested state.
+                // Don't immediately send another request and an idle hello.
+                if (!sync || session.probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(6)))
+                    && session.send(&settings, json!({"t":"hello","requestState":true}))
+                {
+                    session.probe = Some(Instant::now());
+                }
+                let state = state.borrow();
+                if state.mirror.is_none() && state.desktop.player.queue().current().is_some() {
+                    session.broadcast(&settings, &state, true);
+                } else {
+                    session.heartbeat = now();
+                }
                 session.send_theme(&settings);
             }
             if let Some(remote) = &mut state.borrow_mut().mirror {
-                session.flush(&settings, remote);
                 if remote.needs_snapshot(session.probe) {
                     session.probe(&settings);
                 }

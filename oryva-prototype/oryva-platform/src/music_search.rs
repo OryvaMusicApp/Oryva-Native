@@ -9,8 +9,11 @@ use serde_json::{Value, json};
 
 #[path = "release_metadata.rs"]
 mod releases;
+#[path = "music_vibe.rs"]
+mod vibe;
 
 const PROXY_PATH: &str = "/v1/public/youtube/innertube/search";
+const WEB_REMIX_VERSION: &str = "1.20260911.08.00";
 const ARTIST: &str = "MUSIC_PAGE_TYPE_ARTIST";
 const ALBUM: &str = "MUSIC_PAGE_TYPE_ALBUM";
 const PLAYLIST: &str = "MUSIC_PAGE_TYPE_PLAYLIST";
@@ -21,15 +24,23 @@ pub(super) fn search(
     query: &str,
     kind: &str,
 ) -> Result<Vec<SearchResult>, String> {
+    let payload = search_payload(query, kind)?;
+    let request = client.post(origin.join(PROXY_PATH).expect("valid Oryva origin")).json(&payload);
+    let response = music_response(request, "YouTube Music search", Instant::now() + Duration::from_secs(6))?;
+    Ok(search_items(&response, kind))
+}
+
+fn music_context() -> Value {
     // Match the original client's catalog locale. It keeps Cyrillic artist
     // names where the English Music response uses a transliterated name.
-    let mut payload = json!({
-        "query": query,
-        "context": {
-            "client": {"clientName": "WEB_REMIX", "clientVersion": "1.20260911.08.00", "hl": "ru", "gl": "US"},
-            "user": {"lockedSafetyMode": false}
-        }
-    });
+    json!({
+        "client": {"clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": "ru", "gl": "US"},
+        "user": {"lockedSafetyMode": false}
+    })
+}
+
+fn search_payload(query: &str, kind: &str) -> Result<Value, String> {
+    let mut payload = json!({ "query": query, "context": music_context() });
     let params = match kind {
         "all" => None,
         "track" => Some("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"),
@@ -41,28 +52,30 @@ pub(super) fn search(
     if let Some(params) = params {
         payload["params"] = params.into();
     }
-    let response = search_response(client, origin, &payload)?;
-    Ok(map(&response)
+    Ok(payload)
+}
+
+fn search_items(response: &Value, kind: &str) -> Vec<SearchResult> {
+    map(response)
         .into_iter()
         .filter(|item| kind == "all" || identity(item).0 == kind)
-        .collect())
+        .collect()
 }
 
 // A read-only POST. Keep the existing deadline across both attempts and
 // request compressed JSON to reduce exposure to mid-body disconnects.
-fn search_response(client: &Client, origin: &Url, payload: &Value) -> Result<Value, String> {
+fn music_response(request: reqwest::blocking::RequestBuilder, service: &str, deadline: Instant) -> Result<Value, String> {
     use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING};
     const LIMIT: u64 = 2 * 1024 * 1024;
-    let deadline = Instant::now() + Duration::from_secs(6);
     for attempt in 0..2 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { break; }
-        let mut request = client.post(origin.join(PROXY_PATH).expect("valid Oryva origin"))
+        let mut request = request.try_clone().ok_or("Invalid Music request")?
             .header(ACCEPT, "application/json")
             .header(ACCEPT_ENCODING, "gzip")
-            .timeout(remaining).json(payload);
+            .timeout(remaining);
         if attempt != 0 { request = request.header(CONNECTION, "close"); }
-        let response = super::send(request, "YouTube Music search")?;
+        let response = super::send(request, service)?;
         let gzip = response.headers().get(CONTENT_ENCODING)
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
         let mut bytes = Vec::new();
@@ -71,15 +84,15 @@ fn search_response(client: &Client, origin: &Url, payload: &Value) -> Result<Val
         } else {
             response.take(LIMIT + 1).read_to_end(&mut bytes)
         };
-        if bytes.len() as u64 > LIMIT { return Err("YouTube Music search: response too large".into()); }
+        if bytes.len() as u64 > LIMIT { return Err(format!("{service}: response too large")); }
         if read.is_err() { continue; }
         match serde_json::from_slice(&bytes) {
             Ok(value) => return Ok(value),
             Err(error) if error.is_eof() => continue,
-            Err(_) => return Err("YouTube Music search: invalid catalog response".into()),
+            Err(_) => return Err(format!("{service}: invalid catalog response")),
         }
     }
-    Err("YouTube Music search: interrupted response".into())
+    Err(format!("{service}: interrupted response"))
 }
 
 fn values(value: &Value) -> &[Value] {
@@ -126,6 +139,15 @@ fn linked_artist(run: &Value) -> Option<ArtistCredit> {
     .filter(|artist| !artist.name.is_empty())
 }
 
+fn linked_album(run: &Value) -> Option<AlbumCredit> {
+    let endpoint = &run["navigationEndpoint"]["browseEndpoint"];
+    if browse_kind(endpoint) != Some(ALBUM) { return None; }
+    Some(AlbumCredit {
+        id: endpoint["browseId"].as_str().filter(|id| super::valid_id(id))?.into(),
+        title: run["text"].as_str()?.into(),
+    })
+}
+
 fn cover(thumbnail: &Value) -> Option<Cover> {
     let root = thumbnail
         .pointer("/musicThumbnailRenderer/thumbnail")
@@ -165,7 +187,8 @@ fn cover(thumbnail: &Value) -> Option<Cover> {
 
 fn duration_ms(text: &str) -> Option<f64> {
     let parts: Vec<_> = text
-        .trim()
+        .rsplit(['•', '·']).next()?
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}'))
         .split(':')
         .map(str::parse::<u64>)
         .collect::<Result<_, _>>()
@@ -309,24 +332,17 @@ fn music_item(row: &Value, is_card: bool, album_track: bool) -> Option<SearchRes
             name: name.into(),
         });
     }
-    let fixed = row.pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs");
-    let duration = metadata
-        .iter()
-        .chain(fixed.into_iter().flat_map(values))
-        .find_map(|run| duration_ms(run["text"].as_str()?));
-    let album = metadata.iter().find_map(|run| {
-        let endpoint = &run["navigationEndpoint"]["browseEndpoint"];
-        if browse_kind(endpoint) != Some(ALBUM) {
-            return None;
-        }
-        Some(AlbumCredit {
-            id: endpoint["browseId"]
-                .as_str()
-                .filter(|id| super::valid_id(id))?
-                .into(),
-            title: run["text"].as_str()?.into(),
-        })
-    });
+    let duration = values(&row["fixedColumns"]).iter()
+        .map(|column| &column["musicResponsiveListItemFixedColumnRenderer"]["text"])
+        .chain(values(columns).iter().skip(1).rev()
+            .map(|column| &column["musicResponsiveListItemFlexColumnRenderer"]["text"]))
+        .chain([&row["subtitle"], &row["secondSubtitle"], &row["lengthText"]])
+        .find_map(|field| {
+            field["simpleText"].as_str().and_then(duration_ms).or_else(||
+                values(&field["runs"]).iter().rev().filter(|run| run.get("navigationEndpoint").is_none())
+                    .find_map(|run| duration_ms(run["text"].as_str()?)))
+        });
+    let album = metadata.iter().find_map(linked_album);
     Some(SearchResult::Track {
         track: Track {
             id: id.into(),
@@ -375,11 +391,18 @@ fn map(response: &Value) -> Vec<SearchResult> {
     let sections = response.pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
         .map(values).unwrap_or_default();
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = std::collections::HashMap::new();
     let mut add = |item: Option<SearchResult>| {
         if let Some(item) = item {
             let (kind, id) = identity(&item);
-            if seen.insert((kind, id.to_owned())) {
+            let key = (kind, id.to_owned());
+            if let Some(&index) = seen.get(&key) {
+                if let (SearchResult::Track { track: old, .. }, SearchResult::Track { track, .. }) =
+                    (&mut out[index], &item) && old.duration_ms <= 0. {
+                    old.duration_ms = track.duration_ms;
+                }
+            } else {
+                seen.insert(key, out.len());
                 out.push(item);
             }
         }
@@ -516,14 +539,20 @@ pub(super) fn ordered_music(
     let (mixed_songs, collections): (Vec<_>, Vec<_>) = mixed
         .into_iter()
         .partition(|item| matches!(item, SearchResult::Track { .. }));
-    let mut seen = HashSet::new();
-    let tracks = matched
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
+    for track in matched
         .into_iter()
         .chain(mixed_songs.into_iter().filter_map(playable_song))
         .chain(other)
-        .filter(|track| seen.insert(track.id.clone()))
-        .take(30)
-        .collect();
+    {
+        if let Some(&index) = positions.get(&track.id) {
+            if tracks[index].duration_ms <= 0. { tracks[index].duration_ms = track.duration_ms; }
+        } else if tracks.len() < 30 {
+            positions.insert(track.id.clone(), tracks.len());
+            tracks.push(track);
+        }
+    }
     (tracks, collections)
 }
 
@@ -559,7 +588,8 @@ mod tests {
             }
         });
         let client = Client::builder().no_proxy().build().unwrap();
-        assert_eq!(search_response(&client, &origin, &json!({})).unwrap(), json!({"ok":true}));
+        let request = client.post(origin.join(PROXY_PATH).unwrap()).json(&json!({}));
+        assert_eq!(music_response(request, "YouTube Music search", Instant::now() + Duration::from_secs(6)).unwrap(), json!({"ok":true}));
         server.join().unwrap();
     }
 
@@ -607,6 +637,22 @@ mod tests {
                 {"musicShelfRenderer": {"contents": rows}}
             ]}}}}
         ]}}})
+    }
+
+    #[test]
+    fn search_recovers_duration_from_other_columns_and_duplicate_cards() {
+        let mut missing = row("fixture0001", "Song", "Artist", "MUSIC_VIDEO_TYPE_ATV");
+        missing["musicResponsiveListItemRenderer"]["flexColumns"][1]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][2]["text"] = json!("");
+        let mut timed = missing.clone();
+        timed["musicResponsiveListItemRenderer"]["fixedColumns"] = json!([
+            {}, {"musicResponsiveListItemFixedColumnRenderer":{"text":{"simpleText":"3:46"}}}
+        ]);
+        let (tracks, _) = ordered_music("song", map(&response(vec![missing.clone()])), map(&response(vec![timed.clone()])));
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].duration_ms, 226_000.);
+        let (tracks, _) = ordered_music("song", map(&response(vec![missing, timed])), vec![]);
+        assert_eq!(tracks[0].duration_ms, 226_000.);
+        assert_eq!(duration_ms("Song • 1:02:03"), Some(3_723_000.));
     }
 
     #[test]

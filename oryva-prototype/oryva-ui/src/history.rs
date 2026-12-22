@@ -278,7 +278,8 @@ fn recent_indices(plays: &[Play]) -> Vec<i32> {
     let mut items = 0;
     for play in plays {
         // Electron counts albums toward its 20 distinct recent items, but
-        // excludes album entries from the History shortcut and My Vibe seeds.
+        // excludes album entries from the History shortcut. My Vibe reads
+        // the full sequence of plays separately.
         match &play.source {
             Source::Album(id) => {
                 if albums.insert(id.as_str()) {

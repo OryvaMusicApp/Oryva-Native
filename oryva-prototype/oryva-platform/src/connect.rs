@@ -183,6 +183,14 @@ pub enum Health {
     RateLimited,
 }
 
+impl Health {
+    /// A valid subscription can still deliver snapshots during a publish
+    /// cooldown. Commands and transfers require a bidirectional connection.
+    pub fn accepts(self, frame: &Value) -> bool {
+        self == Self::Connected || frame["t"] == "state"
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum ResultCode {
     #[default]
@@ -400,7 +408,22 @@ fn relay_worker(
                 }
                 continue;
             }
-            let message = pending.0.pop_front().unwrap();
+            // A POST can reach a fully connected peer even when our own GET
+            // has failed. Keep actions queued until this relay can reply.
+            // Discovery and presence must still be able to establish POST.
+            let subscribed = online.lock().is_ok_and(|s| s.0[index][0] == ResultCode::Ok);
+            let ready = pending.0.iter().position(|p| subscribed || p.discovery || p.presence || p.bye);
+            let Some(pos) = ready else {
+                tokio::select! {
+                    item = input.recv(), if pending.0.len() < 32 => match item {
+                        Some(p) => pending.push(p),
+                        None => return,
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+                continue;
+            };
+            let message = pending.0.remove(pos).unwrap();
             let result = client
                 .post(&url)
                 .timeout(Duration::from_secs(6))
@@ -495,7 +518,7 @@ fn relay_worker(
                         // The UI accepts commands only once both directions work.
                         // Keep this frame under backpressure rather than marking it
                         // seen while the initial POST (or its retry) is outstanding.
-                        while !online.lock().is_ok_and(|s| s.health() == Health::Connected) {
+                        while !online.lock().is_ok_and(|s| s.health().accepts(&message)) {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                         let Ok(mut recent) = seen.lock() else {
@@ -633,6 +656,17 @@ fn identity_is_leased_per_installation_and_owner() {
 }
 
 #[test]
+fn publish_cooldown_allows_snapshots_but_not_remote_actions() {
+    for kind in ["state", "cmd", "takeover", "theme-settings", "hello"] {
+        let frame = serde_json::json!({"t": kind});
+        assert!(Health::Connected.accepts(&frame));
+        for health in [Health::RateLimited, Health::Offline, Health::Connecting] {
+            assert_eq!(health.accepts(&frame), kind == "state");
+        }
+    }
+}
+
+#[test]
 fn both_directions_must_succeed_on_one_relay() {
     use ResultCode::{Http, Network, Ok, Timeout};
     let mut status = Statuses::default();
@@ -705,13 +739,16 @@ fn streaming_cooldown_preserves_commands_and_coalesces_state() {
         }
         if headers.starts_with(b"GET ") {
             assert!(subscription.is_none());
+            enqueue("a", false);
+            // A pending GET cannot authorize actions.
+            thread::sleep(Duration::from_millis(250));
+            assert!(matches!(server.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
             write!(
                 client,
                 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"event\":\"open\"}}\n"
             )
             .unwrap();
             subscription = Some(client);
-            enqueue("a", false);
             continue;
         }
         let mut byte = [0];
@@ -820,7 +857,7 @@ fn loopback_relay_reports_first_failure_and_rejects_html_streams() {
             text: "x".into(),
             bye: false,
             presence: false,
-            discovery: false,
+            discovery: true,
             queued: Instant::now(),
             closed: Arc::default(),
         }))

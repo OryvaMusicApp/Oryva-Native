@@ -1,5 +1,5 @@
 import { ScrollView, ListView } from "std-widgets.slint";
-import { ChromeButton, Shell, Theme } from "chrome.slint";
+import { ChromeButton, MobileGlass, Shell, Theme } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption, LoginField } from "login.slint";
 import { OryvaMenu, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
@@ -14,10 +14,10 @@ export struct HiddenItem {
     album-id: string, album-title: string, cover-slot: int, cover-url: string,
 }
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
-export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
-export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit }
+export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
@@ -29,6 +29,12 @@ export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 export struct ImportChoice { original: string, candidate: string, detail: string, accepted: bool }
 export struct ImportPreview { title: string, artist: string, cover-slot: int, origin: TrackOrigin }
 export global Settings {
+    in property <bool> close-to-tray;
+    in property <bool> tray-available;
+    in property <bool> gnome-tray;
+    in property <string> tray-help-url;
+    callback open-tray-help();
+    callback close-main-window() -> bool;
     in property <[ImportPreview]> import-preview;
     in property <[int]> import-artwork;
     in property <int> import-total;
@@ -349,9 +355,10 @@ export component SettingSwitch inherits Rectangle {
     animate tint { duration: 230ms; easing: ease-in-out; }
     callback toggled(bool);
     width: 40px; height: 22px;
-    border-radius: 12px;
-    border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
-    border-color: Theme.foreground;
+    border-radius: 11px;
+    drop-shadow-blur: 5px;
+    drop-shadow-color: root.enabled && keys.has-focus && !root.mouse-focused
+        ? Theme.foreground.transparentize(0.55) : transparent;
     background: root.tint;
     opacity: root.enabled ? 1 : root.disabled-opacity;
     accessible-role: checkbox;
@@ -362,9 +369,10 @@ export component SettingSwitch inherits Rectangle {
     forward-focus: keys;
 
     Rectangle {
-        x: 1.5px + (root.width - root.height) * root.progress;
-        width: 19px; height: 19px;
-        border-radius: 9.5px;
+        x: 2px + (root.width - root.height) * root.progress;
+        y: 2px;
+        width: 18px; height: 18px;
+        border-radius: 9px;
         background: white;
 
         // Move both diagonals from a shared centre to the two arms of the tick.
@@ -395,12 +403,17 @@ export component SettingSwitch inherits Rectangle {
     }
     hit := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: MouseCursor.pointer;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { root.mouse-focused = true; }
+        }
         clicked => { keys.focus(); root.mouse-focused = true; root.toggled(!root.checked); }
     }
 }
 
-component SettingSegments inherits Rectangle {
+export component SettingSegments inherits Rectangle {
+    in property <image> left-icon;
+    in property <image> right-icon;
     in property <string> label;
     in property <string> left;
     in property <string> right;
@@ -416,7 +429,7 @@ component SettingSegments inherits Rectangle {
     Rectangle {
         x: root.checked ? root.left-width + (root.compact ? 8px : 3px) : (root.compact ? 4px : 3px);
         width: root.checked ? root.right-width : root.left-width;
-        height: root.compact ? 26px : 28px;
+        height: root.height - (root.compact ? 8px : 6px);
         border-radius: root.compact ? 6px : 8px;
         background: Theme.ink.transparentize(!root.compact && Theme.light ? 0.93 : 0.88);
         animate x, width { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
@@ -424,8 +437,20 @@ component SettingSegments inherits Rectangle {
     HorizontalLayout {
         padding: root.compact ? 4px : 3px;
         spacing: root.compact ? 4px : 0px;
-        SettingButton { width: root.left-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.left; description: root.label + ": " + self.label; selected: !root.checked; draw-selection: false; clicked => { root.selected(false); } }
-        SettingButton { width: root.right-width; height: root.compact ? 26px : 28px; font-family: Settings.shortcut-font; font-weight: 500; label: root.right; description: root.label + ": " + self.label; selected: root.checked; draw-selection: false; clicked => { root.selected(true); } }
+        SettingButton {
+            width: root.left-width; height: root.height - (root.compact ? 8px : 6px);
+            icon: root.left-icon; icon-size: 16px; centered-icon: root.left-icon.width > 0;
+            font-family: Settings.shortcut-font; font-weight: 500; label: root.left;
+            description: root.label + ": " + self.label; selected: !root.checked; draw-selection: false;
+            clicked => { root.selected(false); }
+        }
+        SettingButton {
+            width: root.right-width; height: root.height - (root.compact ? 8px : 6px);
+            icon: root.right-icon; icon-size: 16px; centered-icon: root.right-icon.width > 0;
+            font-family: Settings.shortcut-font; font-weight: 500; label: root.right;
+            description: root.label + ": " + self.label; selected: root.checked; draw-selection: false;
+            clicked => { root.selected(true); }
+        }
     }
 }
 
@@ -491,6 +516,16 @@ component HiddenCard inherits SettingCard {
     }
 }
 
+component MobileSettingRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 10px;
+    spacing: 6px;
+    Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-weight: 500; wrap: word-wrap; }
+    Text { text: root.description; color: Theme.tertiary; font-size: 12px; wrap: word-wrap; }
+    @children
+}
+
 component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
@@ -519,7 +554,7 @@ component SettingRow inherits HorizontalLayout {
     }
 }
 
-component SettingSelect inherits Rectangle {
+export component SettingSelect inherits Rectangle {
     in property <bool> audio-output;
     in property <string> label;
     in property <[string]> options;
@@ -697,6 +732,8 @@ export component ImportReview inherits VerticalLayout {
     Rectangle {
         clip: true; vertical-stretch: 1;
         ListView {
+            vertical-scrollbar-policy: Shell.scrollbars;
+            horizontal-scrollbar-policy: Shell.scrollbars;
         for item[i] in Settings.import-choices: Rectangle {
             height: 134px;
             Rectangle {
@@ -1319,6 +1356,12 @@ component StorageAction inherits SettingButton {
     }
 }
 
+component MobileQuota inherits Flickable {
+    in property <bool> downloads;
+    height: 27px; content-height: self.height; content-width: max(self.width, quota.width);
+    quota := Quota { x: 0px; downloads: root.downloads; }
+}
+
 component DownloadSettings inherits VerticalLayout {
     callback open-files();
     in-out property <string> pending;
@@ -1353,7 +1396,13 @@ component DownloadSettings inherits VerticalLayout {
                 }
             }
         }
-        if Settings.query == "": SettingRow {
+        if Settings.query == "" && Shell.mobile: MobileSettingRow {
+            title: Language.t("Space for downloads");
+            description: Settings.download-limit == 255 ? Language.t("Downloads use the available space on your device.") :
+                Language.format("About {count} songs. Downloads pause when full.", "" + Settings.download-limit * 256);
+            MobileQuota { downloads: true; }
+        }
+        if Settings.query == "" && !Shell.mobile: SettingRow {
             title: Language.t("Space for downloads"); font-family: Settings.shortcut-font;
             description: Settings.download-limit == 255 ? Language.t("Downloads use the available space on your device.") :
                 Language.format("About {count} songs. Downloads pause when full.", "" + Settings.download-limit * 256);
@@ -1365,7 +1414,7 @@ component DownloadSettings inherits VerticalLayout {
                 spacing: 4px;
                 for choice[i] in ["Ask", "Delete", "Keep"]: SettingButton {
                     label: Language.t(choice); selected: Settings.logout-downloads == i;
-                    width: 94px; height: 27px; font-size: 11px;
+                    width: Shell.mobile ? 60px : 94px; height: 27px; font-size: 11px;
                     enabled: Settings.cache-available && !Auth.busy;
                     clicked => { Settings.set-logout-downloads(i); }
                 }
@@ -1380,7 +1429,7 @@ component AudioQualitySelect inherits Rectangle {
         Settings.set-quality(index);
         choices.close();
     }
-    width: 210px; height: 36px;
+    height: 36px;
     border-radius: 10px; border-width: 1px; border-color: Theme.ink.transparentize(0.96);
     background: Theme.ink.transparentize(0.94);
     trigger := SettingButton {
@@ -1760,6 +1809,7 @@ export component ProfileCrop inherits Rectangle {
             background: Theme.light ? #fafafa : #202022; border-radius: 16px;
             TouchArea {}
             ScrollView {
+                vertical-scrollbar-policy: Shell.scrollbars;
                 horizontal-scrollbar-policy: always-off;
                 body := VerticalLayout {
                     padding: Shell.mobile ? 20px : 24px; spacing: 20px;
@@ -1967,6 +2017,7 @@ component AccountPrompt inherits Rectangle {
             drop-shadow-color: #00000066; drop-shadow-blur: 32px; drop-shadow-offset-y: 10px;
             TouchArea {}
             ScrollView {
+                vertical-scrollbar-policy: Shell.scrollbars;
                 horizontal-scrollbar-policy: always-off;
                 content := VerticalLayout {
                     spacing: 18px; padding: 21px;
@@ -2401,9 +2452,26 @@ component ShortcutScopeButton inherits Rectangle {
 }
 
 export component SettingsDialog inherits Rectangle {
+    in property <length> status-inset: 0px;
+    property <length> toolbar-bottom: self.status-inset + 48px;
+    in property <length> scroll-end-inset: 0px;
     callback show-donations();
     public function restore-focus() { scope.focus(); }
     private property <bool> detail;
+    private property <int> reset-request: Shell.reset-settings;
+    changed reset-request => {
+        root.cancel-recording();
+        root.managing = false;
+        root.detail = false;
+        root.confirm-shortcut-reset = false;
+        body.pending-storage = "";
+        Settings.account-dialog = AccountDialog.Closed;
+        search.text = "";
+        Settings.search("");
+        nav.content-y = 0px;
+        body.content-y = 0px;
+        scope.focus();
+    }
     private property <bool> managing;
     in property <bool> double-click-queues;
     callback changed-track-click(bool);
@@ -2438,11 +2506,11 @@ export component SettingsDialog inherits Rectangle {
         else if Shell.mobile && self.detail { self.detail = false; scope.focus(); }
         else { root.dismiss(); }
     }
-    border-radius: 24px;
-    border-width: 1px; border-color: Theme.foreground.transparentize(0.95);
+    border-radius: Shell.mobile ? 0px : 24px;
+    border-width: Shell.mobile ? 0px : 1px; border-color: Theme.foreground.transparentize(0.95);
     background: Shell.mobile ? Theme.canvas : Theme.surface.transparentize(0.50);
     backdrop-blur: Shell.mobile ? 0px : Settings.legacy-effects ? 28px : 18px;
-    drop-shadow-color: #0000007a; drop-shadow-blur: Settings.legacy-effects ? 90px : 32px;
+    drop-shadow-color: Shell.mobile ? transparent : #0000007a; drop-shadow-blur: Shell.mobile ? 0px : Settings.legacy-effects ? 90px : 32px;
     drop-shadow-offset-y: Settings.legacy-effects ? 28px : 12px;
 
     scope := FocusScope {
@@ -2475,21 +2543,25 @@ export component SettingsDialog inherits Rectangle {
         }
         TouchArea { clicked => { root.cancel-recording(); body.pending-storage = ""; scope.focus(); } }
         if Shell.mobile: HorizontalLayout {
-            y: 0px; height: 48px; padding-left: 6px; spacing: 6px;
-            ChromeButton {
+            z: 1; y: root.status-inset; height: 48px; padding-left: root.detail ? 6px : 16px; spacing: 6px;
+            if root.detail: ChromeButton {
                 width: 44px; height: 44px; icon: @image-url("icons/arrow-left.svg");
                 label: Language.t("Back"); clicked => { root.outside-click(); }
             }
             Text {
-                text: Language.t(root.detail ? Settings.title : "Settings"); font-size: 19px; font-weight: 650;
+                text: Language.t(root.detail ? Settings.title : "Settings"); font-size: 21px; font-weight: 700;
                 color: Theme.foreground; vertical-alignment: center; overflow: elide;
             }
         }
         Rectangle {
             visible: !Shell.mobile || !root.detail;
-            x: 0px; y: Shell.mobile ? 48px : 0px; width: Shell.mobile ? parent.width : 248px; height: parent.height - self.y;
+            x: 0px; y: 0px; width: Shell.mobile ? parent.width : 248px; height: parent.height;
+            if Shell.mobile: MobileGlass {
+                z: 1; y: 0px; height: root.toolbar-bottom + 63px + 24px;
+                opacity: clamp(-nav.content-y / 24px, 0, 1);
+            }
             Rectangle {
-                x: 13px; y: 15px; width: parent.width - 24px; height: 40px;
+                z: 2; x: 13px; y: (Shell.mobile ? root.toolbar-bottom : 0px) + 15px; width: parent.width - 24px; height: 40px;
                 border-radius: 10px; background: Theme.foreground.transparentize(0.94);
                 Image { x: 10px; width: 15px; height: 15px; source: @image-url("icons/settings-search.svg"); colorize: Theme.tertiary; }
                 Text {
@@ -2514,13 +2586,14 @@ export component SettingsDialog inherits Rectangle {
                 changed content-y => {
                     if Settings.profile-scroll { Settings.profile-nav-offset = self.content-y; }
                 }
-                x: 13px; y: 63px; width: parent.width - 24px; height: parent.height - 64px;
+                x: 13px; y: Shell.mobile ? 0px : 63px; width: parent.width - 24px; height: parent.height - self.y - 1px;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
                 VerticalLayout {
                     spacing: 14px; alignment: start;
-                    padding-bottom: 12px;
+                    padding-top: Shell.mobile ? root.toolbar-bottom + 63px : 0px;
+                    padding-bottom: 12px + root.scroll-end-inset;
                     if Settings.groups.length == 0: HorizontalLayout {
                         padding-left: 10px;
                         Text { height: 34px; text: Language.t("No results found"); color: Theme.tertiary; font-size: 12px; font-family: Settings.shortcut-font; vertical-alignment: center; }
@@ -2539,7 +2612,12 @@ export component SettingsDialog inherits Rectangle {
                                 for tab in group.tabs: SettingButton {
                                     label: Language.t(tab.title); selected: !Shell.mobile && tab.page == Settings.page; left-aligned: true;
                                     corner-radius: 10px; font-family: Settings.shortcut-font;
-                                    height: Shell.mobile ? 44px : self.icon-size + 16px;
+                                    height: self.icon-size + 16px;
+                                    trailing-inset: Shell.mobile ? 32px : 0px;
+                                    if Shell.mobile: Image {
+                                        x: parent.width - 26px; width: 16px; height: 16px;
+                                        source: @image-url("icons/chevron-right.svg"); colorize: Theme.tertiary;
+                                    }
                                     icon-size: tab.page == SettingsPage.Yandex ? 16px : 18px;
                                     text-color: self.selected ? Theme.foreground : Theme.secondary;
                                     accessible-role: AccessibleRole.tab;
@@ -2558,13 +2636,16 @@ export component SettingsDialog inherits Rectangle {
         }
         Rectangle {
             visible: !Shell.mobile || root.detail;
-            x: Shell.mobile ? 0px : 251px; y: Shell.mobile ? 48px : 3px;
+            x: Shell.mobile ? 0px : 251px; y: Shell.mobile ? 0px : 3px;
             width: Shell.mobile ? parent.width : parent.width - self.x - 3px;
-            height: parent.height - (Shell.mobile ? 48px : 6px);
-            border-radius: 20px; background: Theme.surface.transparentize(0.66); clip: true;
+            height: parent.height - (Shell.mobile ? 0px : 6px);
+            border-radius: Shell.mobile ? 0px : 20px; background: Shell.mobile ? Theme.canvas : Theme.surface.transparentize(0.66); clip: true;
+            if Shell.mobile: MobileGlass {
+                z: 1; y: 0px; height: root.toolbar-bottom + 24px;
+            }
             VerticalLayout {
                 padding-left: Shell.mobile ? 14px : Settings.page == SettingsPage.Account ? 20px : 24px;
-                padding-right: self.padding-left; padding-top: Shell.mobile ? 8px : Settings.page == SettingsPage.Account ? 14px : 24px;
+                padding-right: self.padding-left; padding-top: Shell.mobile ? 0px : Settings.page == SettingsPage.Account ? 14px : 24px;
                 spacing: Settings.page == SettingsPage.Account ? 20px : 14px;
                 if !Shell.mobile: HorizontalLayout {
                     spacing: 16px;
@@ -2623,11 +2704,16 @@ export component SettingsDialog inherits Rectangle {
                         }
                     }
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: Settings.page == SettingsPage.Shortcuts || Settings.page == SettingsPage.Audio || Settings.page == SettingsPage.Discord
+                    vertical-scrollbar-policy: Shell.mobile || Settings.page == SettingsPage.Shortcuts || Settings.page == SettingsPage.Audio || Settings.page == SettingsPage.Discord
                         ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
                     content-width: self.visible-width;
                     rows := VerticalLayout {
-                        spacing: 16px; alignment: start; padding-bottom: 16px;
+                        spacing: 16px; alignment: start; padding-bottom: 16px + root.scroll-end-inset;
+                        padding-top: Shell.mobile ? root.toolbar-bottom + 8px : 0px;
+                        if Shell.mobile && Settings.page != SettingsPage.Account && Settings.page != SettingsPage.Profile && Settings.description != "": Text {
+                            text: Language.t(Settings.description); color: Theme.tertiary; font-size: 13px;
+                            wrap: word-wrap; font-family: Settings.shortcut-font;
+                        }
                         if Settings.page == SettingsPage.Playback && root.managing: VerticalLayout {
                             spacing: 12px;
                             HorizontalLayout {
@@ -2658,8 +2744,32 @@ export component SettingsDialog inherits Rectangle {
                         }
                         if Settings.page == SettingsPage.Playback && !root.managing && Settings.playback-entries.length > 0: SettingCard {
                             init => { Settings.refresh-outputs(); }
-                            for entry in Settings.playback-entries: SettingRow {
-                                title: Language.t(entry.title); description: Language.t(entry.description);
+                            for entry in Settings.playback-entries: playback-row := VerticalLayout {
+                                property <bool> stacked: Shell.mobile && (entry.id == SettingId.TrackClick || entry.id == SettingId.Resume);
+                                if playback-row.stacked: MobileSettingRow {
+                                    title: Language.t(entry.title); description: Language.t(entry.description);
+                                    Rectangle {
+                                      height: 34px;
+                                      SettingSegments {
+                                        x: 0px;
+                                        property <bool> resume: entry.id == SettingId.Resume;
+                                        label: Language.t(entry.title);
+                                        left: Language.t(self.resume ? "Resume last queue" : "Play instantly");
+                                        right: Language.t(self.resume ? "Start empty" : "Add to queue");
+                                        left-width: (parent.width - 6px) / 2; right-width: self.left-width;
+                                        checked: self.resume ? !Settings.resume : root.double-click-queues;
+                                        selected(value) => {
+                                            if self.resume { Settings.set-toggle(SettingsToggle.Resume, !value); }
+                                            else { root.changed-track-click(value); }
+                                        }
+                                      }
+                                    }
+                                }
+                                if !playback-row.stacked: SettingRow {
+                                title: Language.t(entry.title);
+                                description: entry.id == SettingId.CloseToTray && !Settings.tray-available
+                                    ? Language.t("System tray unavailable. Closing the window will quit Oryva.")
+                                    : Language.t(entry.description);
                                 font-family: Settings.shortcut-font;
                                 if entry.id == SettingId.Exclusions: AccountButton {
                                     height: 34px; width: 118px; label: Language.t("Manage");
@@ -2689,6 +2799,31 @@ export component SettingsDialog inherits Rectangle {
                                 if entry.id == SettingId.PauseOnDeviceChange: SettingSwitch {
                                     label: Language.t(entry.title); checked: Settings.pause-on-device-change;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.PauseOnDeviceChange, value); }
+                                }
+                                if entry.id == SettingId.CloseToTray: SettingSwitch {
+                                    label: Language.t(entry.title);
+                                    checked: Settings.tray-available && Settings.close-to-tray;
+                                    enabled: Settings.tray-available;
+                                    disabled-opacity: 1;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.CloseToTray, value); }
+                                }
+                                }
+                                if entry.id == SettingId.CloseToTray && !Settings.tray-available && Settings.gnome-tray: SettingRow {
+                                    title: "GNOME";
+                                    description: Settings.tray-help-url != "" ? Settings.tray-help-url
+                                        : Language.t("Install AppIndicator, enable it in Extensions, then restart Oryva.");
+                                    SettingButton {
+                                        label: "AppIndicator";
+                                        icon: @image-url("icons/open-external.svg"); trailing-icon: true;
+                                        width: 140px; height: 34px;
+                                        background: self.hovered ? Theme.ink.transparentize(0.82) : Theme.hover;
+                                        clicked => { Settings.open-tray-help(); }
+                                    }
+                                }
+                                if entry.id == SettingId.CloseToTray && !Settings.tray-available && Settings.account-platform == "Windows": VerticalLayout {
+                                    padding-left: 16px; padding-right: 16px; padding-bottom: 12px;
+                                    Text { text: Language.t("Restart Windows Explorer in Task Manager, then reopen Oryva.");
+                                        color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
                                 }
                             }
                         }
@@ -2737,11 +2872,16 @@ export component SettingsDialog inherits Rectangle {
                             }
                         }
                         if Settings.page == SettingsPage.Audio && Settings.show-quality: SettingCard {
-                            SettingRow {
+                            if Shell.mobile: MobileSettingRow {
+                                title: Language.t("Streaming Quality");
+                                description: Language.t("Select the default audio quality for playback.");
+                                AudioQualitySelect { horizontal-stretch: 1; }
+                            }
+                            if !Shell.mobile: SettingRow {
                                 title: Language.t("Streaming Quality");
                                 description: Language.t("Select the default audio quality for playback.");
                                 font-family: Settings.shortcut-font;
-                                AudioQualitySelect {}
+                                AudioQualitySelect { width: 210px; }
                             }
                         }
                         if Settings.page == SettingsPage.Storage && Settings.query == "": UsageSummary {}
@@ -2760,7 +2900,14 @@ export component SettingsDialog inherits Rectangle {
                             }
                             SettingCard {
                             for entry in Settings.storage-entries: VerticalLayout {
-                            if entry.id != SettingId.LocalFiles: SettingRow {
+                            if Shell.mobile && entry.id == SettingId.CacheLimit: MobileSettingRow {
+                                title: Language.t(entry.title);
+                                description: Settings.cache-available && Settings.cache-limit == 255 ?
+                                    Language.t("No size limit has been set for cached songs.") : Settings.cache-limit == 0 ? Language.t("Off") :
+                                    Language.format("About {count} songs. Least recently played songs are removed first.", "" + Settings.cache-limit * 256);
+                                MobileQuota {}
+                            }
+                            if entry.id != SettingId.LocalFiles && (!Shell.mobile || entry.id != SettingId.CacheLimit): SettingRow {
                                 title: Language.t(entry.title); font-family: Settings.shortcut-font;
                                 description: entry.id == SettingId.AudioCache ? (!Settings.cache-available ? Language.t("Sign in to use the account audio cache.") :
                                         Settings.cache-usage != "" ? Language.t(Settings.cache-usage) :

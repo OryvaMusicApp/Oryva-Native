@@ -181,6 +181,135 @@ fn synthetic_liked_snapshot() -> Result<Vec<u8>, serde_json::Error> {
 #[cfg(test)]
 mod synthetic_fixture_tests {
     use super::*;
+
+    fn vibe_song(id: &str, artist: &str) -> Track {
+        Track {
+            id: id.into(), title: id.into(), artists: artist.into(), duration_ms: 185_000.,
+            cover_url: format!("https://example.invalid/{id}.png"),
+            music_video_type: Some("MUSIC_VIDEO_TYPE_ATV".into()), recommended: Some(true),
+            ..Default::default()
+        }
+    }
+
+    fn station() -> crate::vibe_session::Profile {
+        crate::vibe_session::Profile::new(vec![], vec![], vec![],
+            Default::default(), Default::default(), Default::default())
+    }
+
+    #[test]
+    fn vibe_refill_schedules_at_fifteen_and_debounces_again_when_skipping() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let tracks = (0..20).map(|i| vibe_song(&format!("song-{i}"), "Test")).collect();
+        desktop.play_vibe(station(), tracks);
+        desktop.player.preferences.autoplay_similar = false;
+        desktop.player.set_status(Status::Playing, None);
+        desktop.catalog = Some(Catalog::new().unwrap());
+        let advance = |desktop: &mut Desktop, index| {
+            let _ = desktop.player.edit_queue(0., |queue| {
+                assert!(queue.select(index));
+                PlaybackAction::Unchanged
+            });
+            desktop.maybe_refill_early();
+        };
+        advance(&mut desktop, 3);
+        assert!(desktop.refill_due.is_none());
+        let now = Instant::now();
+        advance(&mut desktop, 4);
+        let (initial, due) = desktop.refill_due.unwrap();
+        assert!(due >= now + Duration::from_millis(400));
+        advance(&mut desktop, 5);
+        let (next, new_due) = desktop.refill_due.unwrap();
+        assert_ne!(initial, next);
+        assert!(new_due >= due);
+        assert!(desktop.radio_refill.is_none());
+        desktop.player.set_status(Status::Paused, None);
+        desktop.maybe_refill_early();
+        assert!(desktop.refill_due.is_none());
+    }
+
+    #[test]
+    fn vibe_hiding_prunes_only_future_picks_in_both_orders_and_keeps_user_additions() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let now = vibe_song("current", "Hidden");
+        let guest = vibe_song("duet", "One, Hidden");
+        let manual = vibe_song("manual", "Hidden");
+        let other = vibe_song("other", "Other");
+        desktop.play_vibe(station(), vec![now.clone(), guest, other]);
+        assert_eq!(desktop.player.queue().context_cover(), Some(now.cover_url.as_str()));
+        desktop.enqueue_tracks(vec![manual], false);
+        let session = desktop.player.queue().session();
+        desktop.toggle_recommendation(&now, true);
+        let queue = desktop.player.queue();
+        assert_eq!(queue.session(), session);
+        assert_eq!(queue.current().unwrap().id, now.id);
+        assert!(queue.entries().iter().any(|t| t.id == "manual" && t.queued_by_user == Some(true)));
+        assert!(!queue.entries().iter().any(|t| t.id == "duet"));
+        desktop.toggle_shuffle();
+        desktop.toggle_shuffle();
+        assert!(!desktop.player.queue().entries().iter().any(|t| t.id == "duet"));
+        desktop.toggle_recommendation(&now, true);
+        assert!(!desktop.player.queue().entries().iter().any(|t| t.id == "duet"));
+    }
+
+    #[test]
+    fn vibe_resume_prunes_old_untagged_recommendations_and_keeps_the_current_position() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let mut tracks = vec![
+            vibe_song("current", "One"), vibe_song("Подкаст", "Two"),
+            vibe_song("valid", "Three"), vibe_song("unknown", "Four"), vibe_song("hidden", "Five"),
+        ];
+        tracks[3].music_video_type = None;
+        for track in &mut tracks { track.recommended = None; }
+        desktop.play_tracks_at(tracks, 0, "radio:vibe:favorite:calm:english:native", 5432.);
+        desktop.player.preferences.hidden_recommendation_artists.insert("five".into());
+        desktop.enqueue_tracks(vec![vibe_song("AI cover", "One")], true);
+        let mut value = serde_json::to_value(desktop.session_snapshot(false)).unwrap();
+        value.as_object_mut().unwrap().remove("vibeMemory");
+        let old: NativeSession = serde_json::from_value(value).unwrap();
+        let mut player = PlayerState::restore(old.player);
+        assert_eq!(Desktop::prune_recommendations(&mut player, true), 3);
+        assert_eq!(player.position_ms, 5432.);
+        assert_eq!(player.status, Status::Paused);
+        assert_eq!(player.queue().cursor(), 0);
+        let entries = player.queue().entries();
+        assert_eq!(entries.iter().map(|t| &*t.id).collect::<Vec<_>>(), ["current", "AI cover", "valid"]);
+        assert_eq!(entries[1].queued_by_user, Some(true));
+        assert_eq!(entries[2].recommended, Some(true));
+        assert_eq!(player.queue().context(), Some("radio:vibe:favorite:calm:english:native"));
+    }
+
+    #[test]
+    fn vibe_late_refill_rechecks_preferences_and_skips_duplicate_releases_and_old_waves() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let request = |desktop: &Desktop| {
+            let queue = desktop.player.queue();
+            let (send, result) = mpsc::sync_channel(1);
+            send.send(Ok(vec![
+                vibe_song("yt:fixture0001", "Other"), vibe_song("hidden", "Hidden"),
+                vibe_song("Podcast", "Test"), vibe_song("new", "Next"),
+                Track { title: "new".into(), ..vibe_song("alternate", "Next") },
+            ])).unwrap();
+            RadioRefill { request: queue.refill_request(false).unwrap(), session: queue.session(),
+                context: queue.context().map(str::to_owned), waiting: false, result }
+        };
+        let seed = vibe_song("fixture0001", "Seed");
+        let second = vibe_song("second", "Second");
+        let profile = station();
+        desktop.play_vibe(profile.clone(), vec![seed.clone(), second.clone()]);
+        desktop.radio_refill = Some(request(&desktop));
+        desktop.skip(true, false);
+        desktop.toggle_recommendation(&vibe_song("test", "Hidden"), true);
+        desktop.poll_radio_refill();
+        assert_eq!(desktop.player.queue().entries().iter().map(|t| &*t.id).collect::<Vec<_>>(),
+            ["fixture0001", "second", "new"]);
+        let stale = request(&desktop);
+        desktop.play_vibe(station(), vec![second, seed]);
+        assert!(profile.cancellation().load(Ordering::Relaxed));
+        desktop.radio_refill = Some(stale);
+        desktop.poll_radio_refill();
+        assert_eq!(desktop.player.queue().entries().len(), 2);
+    }
+
     #[test]
     fn background_session_writer_preserves_account_and_order() {
         let directory = std::env::temp_dir().join(format!("oryva-session-test-{:016x}", fastrand::u64(..)));
@@ -267,7 +396,7 @@ mod synthetic_fixture_tests {
         let profile = crate::vibe_session::Profile::new(vec![], vec![], vec![],
             Character::Default, Mood::Any, Default::default());
         let tracks = taste.select(pool, Character::Default, 101, &HashSet::new(),
-            &HashSet::new(), false, &mut fastrand::Rng::with_seed(20261206));
+            &HashSet::new(), 0.15, &mut fastrand::Rng::with_seed(20261206));
         assert_eq!(tracks.len(), 101);
         let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
         desktop.play_vibe(profile, tracks);
@@ -380,7 +509,6 @@ pub struct Desktop {
     // Some consumes the single source refresh for this load; retain history intent.
     source_retry_new_history: Option<bool>,
     failed_load: Option<u64>,
-    consecutive_failures: usize,
     range_recovery: Option<RangeRecovery>,
     pub(crate) playback_diagnostics: PlaybackDiagnostics,
     last_unmuted_volume: Option<f32>,
@@ -409,6 +537,7 @@ pub struct Desktop {
     last_refill_session: Option<u64>,
     refill_due: Option<(u64, Instant)>,
     vibe_profile: Option<crate::vibe_session::Profile>,
+    pub(crate) vibe_memory: Arc<crate::vibe_session::Memory>,
     history: crate::playback_history::Recorder,
 }
 
@@ -424,6 +553,7 @@ struct SessionSnapshot {
     shuffle: bool,
     sidebar_expanded: bool,
     liked_view: i32,
+    vibe_memory: Arc<crate::vibe_session::Memory>,
     #[serde(flatten)]
     preferences: oryva_core::player_state::Preferences,
     playback_mode: Option<oryva_core::player_state::PlaybackMode>,
@@ -606,13 +736,13 @@ impl Desktop {
                 output_retried: false,
                 source_retry_new_history: None,
                 failed_load: None,
-                consecutive_failures: 0,
                 range_recovery: None,
                 playback_diagnostics: Default::default(),
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                 providers: Default::default(),
                 sidebar_expanded: false, liked_view: 1, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
+                vibe_memory: Default::default(),
                 audio_fixture: None, audio_dir: std::env::var_os("ORYVA_UI_AUDIO_DIR").map(PathBuf::from),
                 catalog, audio_cache: None, downloads: None, youtube: None, remote_file: None, audio_lifecycle: Lifecycle::new(), audio_opening: None, audio_request: None, audio_downloads: Default::default(), audio_progress: Arc::new(AtomicU8::new(0)), prefetch: None, adopted_prefetch: None, play_requested: None, radio_refill: None, last_refill_session: None, refill_due: None, vibe_profile: None, history: Default::default(),
             });
@@ -641,14 +771,17 @@ impl Desktop {
             .map(|(index, track)| (track.id.clone(), index)).collect();
         let saved = if remember_session { storage.load(SnapshotKey::Player)? } else { None };
         let mut player = PlayerState::default();
+        let mut vibe_memory = Arc::default();
         let mut sidebar_expanded = false;
         let mut liked_view = 1;
         if let Some(snapshot) = &saved {
             let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
             sidebar_expanded = stored.sidebar_expanded;
             liked_view = stored.liked_view.clamp(0, 1);
+            vibe_memory = Arc::new(crate::vibe_session::Memory::restore(stored.vibe_memory));
             player = PlayerState::restore(stored.player);
             crate::local_media::discard_missing(&mut player);
+            Self::prune_recommendations(&mut player, true);
             if catalog.is_none() && player.queue().current().is_some_and(|track| !track.id.starts_with("local:") && !indices.contains_key(&track.id)) {
                 let _ = player.stop_and_clear();
             }
@@ -667,7 +800,6 @@ impl Desktop {
             output_retried: false,
             source_retry_new_history: None,
             failed_load: None,
-            consecutive_failures: 0,
             range_recovery: None,
             playback_diagnostics: Default::default(),
             last_unmuted_volume: None,
@@ -689,6 +821,7 @@ impl Desktop {
             last_refill_session: None,
             refill_due: None,
             vibe_profile: None,
+            vibe_memory,
             history: Default::default(),
         })
     }
@@ -727,6 +860,7 @@ impl Desktop {
             shuffle: queue.shuffle,
             sidebar_expanded: expanded,
             liked_view: self.liked_view,
+            vibe_memory: self.vibe_memory.clone(),
             preferences: self.player.preferences.clone(),
             playback_mode: self.player.playback_mode.filter(|_| resume),
             position_ms: if resume { self.player.position_ms } else { 0.0 },
@@ -738,7 +872,11 @@ impl Desktop {
 
     pub fn restore_account_player(&mut self, owner: String) -> Result<bool, Box<dyn Error>> {
         if self.player_owner.as_deref() == Some(&owner) { return Ok(false); }
-        self.vibe_profile = None;
+        self.cancel_vibe();
+        self.vibe_memory = Arc::default();
+        self.radio_refill = None;
+        self.last_refill_session = None;
+        self.refill_due = None;
         let directory = profile_dir()?;
         std::fs::create_dir_all(&directory)?;
         let storage = SqliteStorage::open(directory.join("snapshots.sqlite3"))?;
@@ -747,8 +885,10 @@ impl Desktop {
             let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
             self.sidebar_expanded = stored.sidebar_expanded;
             self.liked_view = stored.liked_view.clamp(0, 1);
+            self.vibe_memory = Arc::new(crate::vibe_session::Memory::restore(stored.vibe_memory));
             self.player = PlayerState::restore(stored.player);
             crate::local_media::discard_missing(&mut self.player);
+            Self::prune_recommendations(&mut self.player, true);
         } else {
             self.sidebar_expanded = false;
             self.liked_view = 1;
@@ -777,6 +917,7 @@ impl Desktop {
         self.downloads = None;
         self.youtube = None;
         self.clear_playback();
+        self.vibe_memory = Arc::default();
         self.player = PlayerState::default();
         self.last_unmuted_volume = None;
         self.sidebar_expanded = false;
@@ -790,9 +931,13 @@ impl Desktop {
 
     pub fn clear_playback(&mut self) {
         self.output_monitor.reset();
-        self.vibe_profile = None;
+        self.cancel_vibe();
         let effect = self.player.stop_and_clear();
         self.apply(effect);
+    }
+
+    fn cancel_vibe(&mut self) {
+        if let Some(profile) = self.vibe_profile.take() { profile.cancel(); }
     }
 
     pub fn select(&mut self, index: usize, shuffle: bool, play: bool) {
@@ -816,6 +961,9 @@ impl Desktop {
             }
             PlaybackAction::Play
         });
+        if crate::vibe_taste::Character::from_context(self.player.queue().context()).is_none() {
+            self.cancel_vibe();
+        }
         if play {
             self.apply(effect);
         } else {
@@ -825,25 +973,38 @@ impl Desktop {
         }
     }
 
-    fn vibe_departure(&self) -> Option<(Track, f64, f64, i32)> {
+    fn vibe_departure(&self) -> Option<(Arc<Track>, f64, f64, i32)> {
         self.vibe_profile.as_ref()?;
         crate::vibe_taste::Character::from_context(self.player.queue().context())?;
-        let track = self.player.queue().current()?.clone();
+        let track = self.player.queue().current_shared()?;
         let duration = if self.player.duration_ms > 0.0 { self.player.duration_ms } else { track.duration_ms };
         Some((track, self.player.position_ms, duration, self.player.queue().cursor()))
     }
 
-    fn finish_vibe_departure(&self, before: Option<(Track, f64, f64, i32)>, completed: bool, refill: bool) {
+    fn finish_vibe_departure(&self, before: Option<(Arc<Track>, f64, f64, i32)>, completed: bool, refill: bool) {
         let Some((track, position, duration, cursor)) = before else { return };
         if !refill && self.player.queue().current().is_some_and(|current| current.id == track.id) { return; }
         let backwards = !refill && self.player.queue().cursor() >= 0 && self.player.queue().cursor() < cursor;
         if let Some(profile) = &self.vibe_profile {
-            profile.record_departure(&track, position, duration, backwards || completed);
+            profile.record_departure(track, position, duration, backwards || completed);
         }
     }
 
     pub fn sync_vibe_likes(&self, ids: &std::collections::HashSet<String>, tracks: Vec<Track>) {
         if let Some(profile) = &self.vibe_profile { profile.update_likes(ids, tracks); }
+    }
+
+    fn prune_recommendations(player: &mut PlayerState, restoring: bool) -> usize {
+        let exclusions = crate::vibe_session::Exclusions::from_preferences(&player.preferences);
+        let vibe = crate::vibe_taste::Character::from_context(player.queue().context()).is_some();
+        let mut removed = 0;
+        let _ = player.edit_queue(0., |queue| {
+            removed = queue.prune_recommendations(restoring, |track| {
+                exclusions.allows(track) && (!vibe || crate::vibe_taste::is_vibe_track(track))
+            });
+            PlaybackAction::Unchanged
+        });
+        removed
     }
 
     pub fn restore_recommendation(&mut self, key: &str, artist: bool) {
@@ -887,13 +1048,25 @@ impl Desktop {
                     cover: track.cover_url.clone(), album: track.album.clone(),
                 });
             } else {
-                prefs.hidden_track_labels.remove(&track.id);
-                prefs.hidden_songs.remove(&track.id);
+                let id = crate::vibe_taste::track_key(&track.id);
+                prefs.hidden_track_labels.retain(|key, _| crate::vibe_taste::track_key(key) != id);
+                prefs.hidden_songs.retain(|key, _| crate::vibe_taste::track_key(key) != id);
             }
         }
         exclusions.save_hidden(&mut self.player.preferences);
         if let Some(profile) = &self.vibe_profile {
             profile.set_exclusions(exclusions);
+        }
+        if Self::prune_recommendations(&mut self.player, false) > 0 {
+            if self.radio_refill.is_none() {
+                self.last_refill_session = None;
+                self.refill_due = None;
+            }
+            let queue = self.player.queue();
+            let next = queue.next_index(true).and_then(|i| queue.entries().get(i as usize));
+            if self.prefetch.as_ref().is_some_and(|p| next.is_none_or(|t| t.id != p.id)) {
+                self.cancel_prefetch();
+            }
         }
     }
 
@@ -964,9 +1137,10 @@ impl Desktop {
     }
 
     pub fn play_vibe(&mut self, profile: crate::vibe_session::Profile, tracks: Vec<Track>) {
+        if tracks.is_empty() { return; }
         let context = profile.character.context(profile.mood, profile.language);
-        self.vibe_profile = Some(profile);
         self.play_tracks(tracks, 0, &context);
+        self.vibe_profile = Some(profile);
     }
 
     pub fn needs_vibe_profile(&self) -> Option<(crate::vibe_taste::Character, crate::vibe_taste::Mood, crate::vibe_language::Language)> {
@@ -994,15 +1168,16 @@ impl Desktop {
         let Some(position) = position else { return; };
         let start = tracks[..position].iter().filter(|track| track.only_on_device.is_none()).count();
         let tracks: Vec<_> = tracks.into_iter().filter(|track| track.only_on_device.is_none()).collect();
-        if crate::vibe_taste::Character::from_context(Some(context)).is_none() {
-            self.vibe_profile = None;
-        }
+        self.cancel_vibe();
         let Some(first) = tracks.get(start).cloned() else { return };
+        let cover = crate::vibe_taste::Character::from_context(Some(context)).map(|_| {
+            (!first.cover_url.is_empty()).then(|| first.cover_url.clone())
+        });
         let position_ms = position_ms.max(0.0).min(if first.duration_ms > 0.0 { first.duration_ms } else { position_ms.max(0.0) });
         let effect = self.player.edit_queue(position_ms, |queue| {
             queue.play_track(first, tracks, PlayOptions {
                 index: Some(start as i32),
-                context: ContextUpdate { context: Some(Some(context.into())), cover: None },
+                context: ContextUpdate { context: Some(Some(context.into())), cover },
                 ..Default::default()
             }, |n| fastrand::usize(..n));
             PlaybackAction::Play
@@ -1022,6 +1197,7 @@ impl Desktop {
                 PlaybackAction::Unchanged
             }
         });
+        if matches!(effect, PlayerEffect::Load { .. }) { self.cancel_vibe(); }
         self.apply(effect);
     }
 
@@ -1055,8 +1231,9 @@ impl Desktop {
 
     pub fn seek(&mut self, fraction: f32) {
         if self.player.queue().current().is_some() {
-            if f64::from(fraction) * self.player.duration_ms < self.player.position_ms { self.history.seek_backward(); }
-            let effect = self.player.seek(f64::from(fraction) * self.player.duration_ms);
+            let target = f64::from(fraction) * self.player.timeline_duration_ms();
+            if target < self.player.position_ms { self.history.seek_backward(); }
+            let effect = self.player.seek(target);
             self.apply(effect);
         }
     }
@@ -1164,11 +1341,7 @@ impl Desktop {
                     self.audio_progress.store(100, Ordering::Relaxed);
                     self.player.set_status(Status::Playing, None);
                     self.playback_diagnostics.started();
-                    // A playable prefix alone does not end a run of failed
-                    // streams. A completed track or a manual load starts fresh.
-                    if !self.remote_file.as_ref().is_some_and(|file| file.is_streaming()) {
-                        self.consecutive_failures = 0;
-                    }
+                    if let Some(profile) = &self.vibe_profile { profile.playback_started(); }
                     playback_debug(format_args!("stage=playing session={} duration_ms={:.0}", self.player.queue().session(), self.player.duration_ms));
                 } else if audio.finished() {
                     self.failed_load = Some(self.player.queue().session());
@@ -1240,22 +1413,10 @@ impl Desktop {
         }
     }
 
-    // Handle at most one failure per UI tick, even for synchronous local misses.
-    pub fn handle_failed_load(&mut self, advance: bool) -> bool {
+    // Report exhausted retries once. Only normal end-of-track may auto-advance.
+    pub fn take_failed_load(&mut self) -> bool {
         let Some(session) = self.failed_load.take() else { return false };
-        let queue = self.player.queue();
-        if session != queue.session() || self.player.status != Status::Error { return false; }
-        let failures = self.consecutive_failures + 1;
-        // A provider outage should not consume an entire playlist.
-        let stop = self.player.error.as_deref().is_some_and(rate_limited)
-            || (failures >= 3 && (queue.current().is_some_and(|track| oryva_platform::catalog::youtube_video_id(&track.id).is_some())
-                || self.player.error.as_deref().is_some_and(|error| error.contains("HTTP 403") || error == "Audio recovery timed out")));
-        if advance && !stop && failures < queue.entries().len()
-            && queue.next_index(false).is_some_and(|next| next != queue.cursor()) {
-            self.skip_without_refill(true, false);
-            self.consecutive_failures = failures;
-        }
-        true
+        session == self.player.queue().session() && self.player.status == Status::Error
     }
 
     pub fn needs_tick(&self) -> bool {
@@ -1276,7 +1437,6 @@ impl Desktop {
                 let requested = Instant::now();
                 self.audio_progress = Arc::new(AtomicU8::new(3));
                 self.failed_load = None;
-                self.consecutive_failures = 0;
                 self.source_retry_new_history = None;
                 self.reopen_output = false;
                 self.output_retried = false;
@@ -1377,26 +1537,23 @@ impl Desktop {
         let queue = self.player.queue();
         if self.player.status != Status::Playing || self.radio_refill.is_some() ||
             self.last_refill_session == Some(queue.session()) || self.catalog.is_none() ||
-            queue.cursor() < 0 { self.refill_due = None; return; }
-        let remaining = queue.entries().len().saturating_sub(queue.cursor() as usize + 1);
-        if (queue.is_radio() && remaining <= 1)
-            || (!queue.is_radio() && remaining == 0 && queue.next_index(true).is_none()
-                && self.player.preferences.autoplay_similar) {
-            if let Some(request) = queue.refill_request(self.player.preferences.autoplay_similar) {
-                if !request.seed_id.starts_with("local:") {
-                    if !queue.is_radio() {
-                        let session = queue.session();
-                        let now = Instant::now();
-                        let due = match self.refill_due {
-                            Some((s, due)) if s == session => due,
-                            _ => { self.refill_due = Some((session, now + Duration::from_millis(400))); return; }
-                        };
-                        if now < due { return; }
-                    }
-                    self.refill_due = None;
-                    self.begin_refill(request, false);
-                }
-            }
+            queue.cursor() < 0 || !queue.refill_due(self.player.preferences.autoplay_similar) ||
+            (!queue.is_radio() && queue.next_index(true).is_some()) || self.needs_vibe_profile().is_some() {
+            self.refill_due = None;
+            return;
+        }
+        // Debounce per selection, as in playerEngine.scheduleAppendSimilarTracks.
+        // An explicit Next at the tail goes straight through begin_refill.
+        let session = queue.session();
+        let now = Instant::now();
+        match self.refill_due {
+            Some((s, due)) if s == session && now >= due => {}
+            Some((s, _)) if s == session => return,
+            _ => { self.refill_due = Some((session, now + Duration::from_millis(400))); return; }
+        }
+        self.refill_due = None;
+        if let Some(request) = queue.refill_request(self.player.preferences.autoplay_similar) {
+            self.begin_refill(request, false);
         }
     }
 
@@ -1409,7 +1566,10 @@ impl Desktop {
     }
 
     fn begin_refill(&mut self, request: RefillRequest, waiting: bool) {
-        if request.seed_id.starts_with("local:") { if waiting { self.skip_without_refill(true, false); } return; }
+        if request.seed_id.starts_with("local:") && self.vibe_profile.is_none() {
+            if waiting { self.skip_without_refill(true, false); }
+            return;
+        }
         let Some(catalog) = self.catalog.clone() else {
             if waiting { self.skip_without_refill(true, false); }
             return;
@@ -1432,7 +1592,7 @@ impl Desktop {
                 let tracks = profile.batch(&catalog, &exclude, false);
                 if tracks.is_empty() { Err("No matching My Vibe recommendations. Try another setting.".into()) }
                 else { Ok(tracks) }
-            } else if !vibe_language.any() || vibe_mood != crate::vibe_taste::Mood::Any || vibe_character.is_some_and(|character| character != crate::vibe_taste::Character::Default) {
+            } else if vibe_character.is_some() {
                 Err("My Vibe is waiting for your library to sync.".into())
             } else { catalog.radio(&seed, &history) };
             let _ = sender.send(batch);
@@ -1471,6 +1631,15 @@ impl Desktop {
             Ok(mut tracks) => {
                 let exclusions = crate::vibe_session::Exclusions::from_preferences(&self.player.preferences);
                 tracks.retain(|track| exclusions.allows(track));
+                if crate::vibe_taste::Character::from_context(queue.context()).is_some() {
+                    use crate::vibe_taste::{is_vibe_track, recording_key, track_key};
+                    let mut ids = queue.entries().iter().map(|t| track_key(&t.id).to_owned())
+                        .collect::<std::collections::HashSet<_>>();
+                    let mut recordings = queue.entries().iter().map(|t| recording_key(t))
+                        .collect::<std::collections::HashSet<_>>();
+                    tracks.retain(|t| is_vibe_track(t) && ids.insert(track_key(&t.id).to_owned())
+                        && recordings.insert(recording_key(t)));
+                }
                 let autoplay = self.player.preferences.autoplay_similar;
                 let _ = self.player.edit_queue(0.0, |queue| {
                     queue.finish_refill(refill.request, tracks, autoplay, |track| track.catalog_unavailable != Some(true));
@@ -1920,6 +2089,62 @@ mod audio_download_tests {
 
     #[test]
     #[ignore = "requires a configured output device (CI uses ALSA null)"]
+    fn actual_output_transport_vibe_start_and_next() {
+        use crate::vibe_session::Profile;
+        use oryva_platform::catalog::audio_test_fixtures::{recovery_track, vibe_and_tone};
+        let directory = tempfile::tempdir().unwrap();
+        let (catalog, tone, server) = vibe_and_tone();
+        let mut desktop = Desktop::open(directory.path(), None, false, Some(catalog.clone()), false).unwrap();
+        desktop.history = crate::playback_history::Recorder::in_memory();
+        desktop.audio_dir = None;
+        let mut seed = recovery_track();
+        seed.music_video_type = Some("MUSIC_VIDEO_TYPE_ATV".into());
+        let profile = Profile::new(vec![seed], vec![], vec![], Default::default(), Default::default(), Default::default());
+        let start = Instant::now();
+        let batch = profile.initial_batch(&catalog, &Default::default());
+        let batch_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(batch.len(), 20);
+        let ids = [batch[0].id.clone(), batch[1].id.clone()];
+        let cache = AudioCache::new(directory.path(), "fixture:vibe", 8 << 20);
+        cache.put(&ids[1], desktop.player.preferences.audio_quality, &tone, cache.generation()).unwrap();
+        desktop.audio_cache = Some(cache);
+        let until_pcm = |desktop: &mut Desktop, id: &str, requested: Instant| {
+            loop {
+                desktop.tick(false);
+                assert_eq!(desktop.player.queue().current().unwrap().id, id);
+                assert_ne!(desktop.player.status, Status::Error, "{:?}", desktop.player.error);
+                if let Some(audio) = &desktop.audio && let Some(at) = audio.first_output_at() {
+                    if desktop.player.status == Status::Playing && audio.submitted_ms() > 0 {
+                        assert_eq!(desktop.audio_loading_percent(), 100);
+                        return at.duration_since(requested).as_secs_f64() * 1000.;
+                    }
+                }
+                assert!(requested.elapsed() < Duration::from_secs(8), "missing first PCM");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let requested = Instant::now();
+        desktop.play_vibe(profile, batch);
+        let cold = until_pcm(&mut desktop, &ids[0], requested);
+        let prefetch = desktop.prefetch.as_ref().expect("next song was not scheduled");
+        assert_eq!(prefetch.id, ids[1]);
+        let prefetch_started = Instant::now();
+        while prefetch.download.progress.load(Ordering::Relaxed) < 90 {
+            assert!(prefetch_started.elapsed() < Duration::from_secs(3), "cache did not load");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let requested = Instant::now();
+        desktop.skip(true, false);
+        assert!(desktop.adopted_prefetch.is_some());
+        let warm = until_pcm(&mut desktop, &ids[1], requested);
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /v1/tracks/"));
+        assert!(requests[1].starts_with(&format!("GET /v1/public/youtube/stream/{}", ids[0])));
+        eprintln!("VIBE_PCM synthetic=true loopback_batch_ms={batch_ms:.2} http_first_pcm_ms={cold:.2} prefetched_cache_pcm_ms={warm:.2}");
+    }
+
+    #[test]
+    #[ignore = "requires a configured output device (CI uses ALSA null)"]
     fn actual_output_transport_desktop_recovers_prefetched_audio_without_advancing() {
         use oryva_platform::catalog::audio_test_fixtures::{denied_stream_and_replacement, recovery_track};
         for (start_ms, seek) in [(0, false), (0, true), (7_500, false)] {
@@ -1948,7 +2173,7 @@ mod audio_download_tests {
             let deadline = Instant::now() + Duration::from_secs(12);
             loop {
                 desktop.tick(true);
-                assert!(!desktop.handle_failed_load(true), "{:?}", desktop.player.error);
+                assert!(!desktop.take_failed_load(), "{:?}", desktop.player.error);
                 assert_ne!(desktop.player.status, Status::Error, "{:?}", desktop.player.error);
                 assert_eq!(desktop.player.queue().session(), session);
                 assert_eq!(desktop.player.queue().current().unwrap().id, track.id);
@@ -2026,23 +2251,30 @@ mod audio_download_tests {
     }
 
     #[test]
-    fn youtube_outages_stop_automatic_skips_at_three() {
+    fn transport_failure_keeps_the_current_track_for_retry() {
         for error in [
+            "Remote audio range: HTTP 403",
+            "YouTube direct audio: HTTP 403",
             "YouTube direct player: UNPLAYABLE (no supported direct audio)",
-            "YouTube direct audio: HTTP 403; Oryva YouTube audio: HTTP 502; Invidious audio: HTTP 403",
+            "Oryva YouTube audio: network failure",
+            "Oryva YouTube audio: network request failed",
+            "Remote audio range: HTTP 403; Oryva YouTube audio: HTTP 502; Invidious audio: request timed out",
+            "Invidious audio: audio transfer failed (123 bytes received)",
+            "Oryva YouTube audio: HTTP 502",
             "Audio recovery timed out",
         ] {
             let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
-            let tracks = (0..8).map(|i| Track { id: format!("yt:abcdefghij{i}"), ..Default::default() }).collect();
-            desktop.play_tracks(tracks, 0, "test");
-            for expected in [1, 2, 2] {
-                desktop.failed_load = Some(desktop.player.queue().session());
-                desktop.player.set_status(Status::Error, Some(error.into()));
-                assert!(desktop.handle_failed_load(true));
-                assert_eq!(desktop.player.queue().cursor(), expected);
-            }
+            let tracks = ["yt:abcdefghij1", "yt:abcdefghij2"].map(|id| Track { id: id.into(), ..Default::default() });
+            desktop.play_tracks(tracks.to_vec(), 0, "test");
+            let session = desktop.player.queue().session();
+            desktop.failed_load = Some(session);
+            desktop.player.set_status(Status::Error, Some(error.into()));
+            assert!(desktop.take_failed_load());
+            assert_eq!(desktop.player.queue().session(), session);
+            assert_eq!(desktop.player.queue().cursor(), 0);
             assert_eq!(desktop.player.status, Status::Error);
-            assert!(!desktop.handle_failed_load(true));
+            assert_eq!(desktop.player.error.as_deref(), Some(error));
+            assert!(!desktop.take_failed_load());
         }
     }
 
@@ -2058,7 +2290,7 @@ mod audio_download_tests {
         sender.send(Err("Remote audio range: HTTP 429".into())).unwrap();
         desktop.poll_audio_download();
         assert_eq!(desktop.player.status, Status::Error);
-        assert!(!desktop.handle_failed_load(true));
+        assert!(!desktop.take_failed_load());
         assert!(desktop.audio_request.is_none() && desktop.audio_downloads.active.is_none());
         assert_eq!(desktop.player.queue().cursor(), 0);
     }
@@ -2102,13 +2334,15 @@ mod audio_download_tests {
         assert_eq!(desktop.playback_diagnostics.recovery_timeouts, 1);
         assert_eq!(desktop.playback_diagnostics.failed_loads, 1);
         sender.send(Err("late".into())).unwrap();
-        assert!(desktop.handle_failed_load(true));
+        assert!(desktop.take_failed_load());
         desktop.poll_audio_download();
-        assert_eq!(desktop.player.queue().current().unwrap().id, "next");
+        assert_eq!(desktop.player.queue().session(), session);
+        assert_eq!(desktop.player.queue().current().unwrap().id, "first");
+        assert_eq!(desktop.player.status, Status::Error);
     }
 
     #[test]
-    fn terminal_source_failure_advances_once_and_stops_after_a_failed_pass() {
+    fn terminal_source_failure_reports_once_and_keeps_track_for_manual_retry() {
         let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
         let first = Track { id: "sc:1".into(), ..Track::default() };
         let next = Track { id: "next".into(), ..Track::default() };
@@ -2121,14 +2355,10 @@ mod audio_download_tests {
         assert_eq!(desktop.player.queue().session(), session);
         assert_eq!(desktop.player.queue().current().unwrap().id, "sc:1");
         assert_eq!(desktop.player.status, Status::Error);
-        assert!(desktop.handle_failed_load(true));
-        assert_eq!(desktop.player.queue().current().unwrap().id, "next");
-        assert!(!desktop.handle_failed_load(true));
-        desktop.failed_load = Some(desktop.player.queue().session());
-        desktop.player.set_status(Status::Error, Some("Unavailable".into()));
-        assert!(desktop.handle_failed_load(true));
-        assert_eq!(desktop.player.queue().current().unwrap().id, "next");
-        assert!(!desktop.handle_failed_load(true));
+        assert!(desktop.take_failed_load());
+        assert_eq!(desktop.player.queue().current().unwrap().id, "sc:1");
+        assert_eq!(desktop.player.status, Status::Error);
+        assert!(!desktop.take_failed_load());
     }
 
     #[test]
@@ -2200,6 +2430,7 @@ fn cache_limits_preserve_disabled_snapshots_and_require_explicit_unlimited() {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.cancel_vibe();
         self.cancel_audio_request();
         self.cancel_prefetch();
         self.retire_audio();
@@ -2236,4 +2467,6 @@ struct NativeSession {
     sidebar_expanded: bool,
     #[serde(default)]
     liked_view: i32,
+    #[serde(default)]
+    vibe_memory: crate::vibe_session::SavedMemory,
 }

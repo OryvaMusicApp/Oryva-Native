@@ -1,0 +1,14 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="search" android:icon="@drawable/shortcut_search" android:shortcutShortLabel="@string/shortcut_search">
+        <intent android:action="app.oryva.SEARCH" android:targetPackage="app.oryva.nativepreview" android:targetClass="app.oryva.ShortcutActivity"/>
+    </shortcut>
+    <shortcut android:shortcutId="wave" android:icon="@drawable/shortcut_wave" android:shortcutShortLabel="@string/shortcut_wave">
+        <intent android:action="app.oryva.WAVE" android:targetPackage="app.oryva.nativepreview" android:targetClass="app.oryva.ShortcutActivity"/>
+    </shortcut>
+    <shortcut android:shortcutId="likes" android:icon="@drawable/shortcut_likes" android:shortcutShortLabel="@string/shortcut_likes">
+        <intent android:action="app.oryva.LIKES" android:targetPackage="app.oryva.nativepreview" android:targetClass="app.oryva.ShortcutActivity"/>
+    </shortcut>
+    <shortcut android:shortcutId="settings" android:icon="@drawable/shortcut_settings" android:shortcutShortLabel="@string/shortcut_settings">
+        <intent android:action="app.oryva.SETTINGS" android:targetPackage="app.oryva.nativepreview" android:targetClass="app.oryva.ShortcutActivity"/>
+    </shortcut>
+</shortcuts>

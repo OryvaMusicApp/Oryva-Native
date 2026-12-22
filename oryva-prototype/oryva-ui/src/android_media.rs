@@ -1,8 +1,8 @@
-//! Android transport is a projection of the local Rust player, never a Connect peer.
+//! Project the active player into Android without taking audio focus for Connect.
 use super::{App, Auth, MainWindow, State, Status};
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM, NativeMethod};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::{cell::RefCell, time::Instant};
 
 thread_local! {
@@ -17,6 +17,12 @@ struct Session {
 }
 
 struct Snapshot {
+    cover: i32,
+    art_sent: bool,
+    like: i32,
+    repeat: i32,
+    remote: bool,
+    level: i32,
     id: String,
     title: String,
     artist: String,
@@ -54,6 +60,8 @@ pub fn install(activity: &slint::android::AndroidApp, ui: &MainWindow) -> Option
                 )?
                 .l()?;
             let class = env.get_object_class(&controls)?;
+            env.call_method(&controls, "requestNotifications", "(Landroid/app/Activity;)V",
+                &[JValue::Object(&object)])?;
             env.register_native_methods(
                 class,
                 &[NativeMethod {
@@ -108,11 +116,25 @@ extern "system" fn command(env: JNIEnv, source: JObject, key: i32, ms: i64) {
             return;
         };
         let app = ui.global::<App>();
-        if ui.global::<Auth>().get_locked() || app.get_mirroring() || app.get_now_index() < 0 {
+        if ui.global::<Auth>().get_locked() || app.get_now_index() < 0 {
             return;
         }
         let active = app.get_playing() || app.get_player_loading();
         match key {
+            -1 if !app.get_mirroring() => app.invoke_cycle_repeat(),
+            -2 => {
+                let speed = app.get_playback_rate();
+                let next = [0.5, 0.75, 1., 1.25, 1.5, 1.75, 2.].into_iter()
+                    .find(|rate| *rate > speed + 0.001).unwrap_or(0.5);
+                app.invoke_set_playback_rate(next);
+            }
+            174 if app.get_likes_ready() && !ui.global::<Auth>().get_busy() => {
+                app.invoke_toggle_like(app.get_now_index());
+            }
+            24 if app.get_playing_context() == "connect" => {
+                let level = ms.clamp(0, 100) as f32 / 100.;
+                app.invoke_set_volume(level * level);
+            }
             126 if !active => app.invoke_play_pause(),
             127 if active => app.invoke_play_pause(),
             87 => app.invoke_next_track(),
@@ -125,24 +147,92 @@ extern "system" fn command(env: JNIEnv, source: JObject, key: i32, ms: i64) {
     });
 }
 
-pub fn publish(state: &mut State) {
+fn with_controls<T>(f: impl FnOnce(&mut JNIEnv, &GlobalRef) -> jni::errors::Result<T>) -> Option<T> {
+    SESSION.with_borrow(|slot| {
+        let session = slot.as_ref()?;
+        let mut env = session.vm.attach_current_thread().ok()?;
+        f(&mut env, &session.controls).map_err(|_| { let _ = env.exception_clear(); }).ok()
+    })
+}
+
+pub fn clear() {
+    with_controls(|env, controls| env.call_method(controls, "clear", "()V", &[]).map(|_| ()));
+    SESSION.with_borrow_mut(|slot| {
+        if let Some(session) = slot { session.last = None; }
+    });
+}
+
+pub fn alert(title: &str, body: &str, release: bool) {
+    with_controls(|env, controls| env.with_local_frame(4, |env| {
+        let title = env.new_string(title)?;
+        let body = env.new_string(body)?;
+        env.call_method(controls, "alert", "(Ljava/lang/String;Ljava/lang/String;Z)V",
+            &[JValue::Object(&title), JValue::Object(&body), JValue::Bool(release.into())])?;
+        Ok(())
+    }));
+}
+
+pub fn shortcut(ui: &MainWindow) {
+    if ui.get_loading() { return; }
+    let Some(page @ (0 | 1 | 2 | 4)) = with_controls(|env, controls| {
+        env.call_method(controls, "takeShortcut", "()I", &[])?.i()
+    }) else { return };
+    if ui.global::<Auth>().get_locked() { return; }
+    let app = ui.global::<App>();
+    let shell = ui.global::<crate::Shell>();
+    if app.get_fullscreen_player() { app.invoke_close_fullscreen(); }
+    shell.set_queue_open(false);
+    if !(page == 2 && shell.get_search_open() || page == 4 && shell.get_settings_open()) {
+        app.invoke_nav(page);
+    }
+    if page == 2 { ui.invoke_focus_search(); }
+    if page == 0 {
+        app.set_scroll_offset(0.);
+        app.set_return_home_offset(0.);
+        app.invoke_start_vibe();
+    }
+}
+
+pub fn publish(ui: &MainWindow, state: &mut State) {
     SESSION.with_borrow_mut(|slot| {
         let Some(session) = slot else { return };
+        let app = ui.global::<App>();
+        let current = state.mirror.as_ref().map(|r| &r.queue[0])
+            .or_else(|| state.desktop.player.queue().current());
+        let index = current.and_then(|t| state.index_of(&t.id));
+        let like = if app.get_likes_ready() && !ui.global::<Auth>().get_locked() && index.is_some() {
+            i32::from(current.is_some_and(|t| state.liked_ids.contains(&t.id)))
+        } else { -1 };
+        let cover = index.and_then(|i| state.track_cover_slots.row_data(i)).unwrap_or(0);
+        let reset_art = session.last.as_ref().is_none_or(|last| {
+            last.cover != cover || current.is_none_or(|t| last.id != t.id)
+        });
+        let sent = !reset_art && session.last.as_ref().is_some_and(|last| last.art_sent);
+        let pixels = if cover > 0 && !sent {
+            let key = crate::CoverKey { cover: cover as usize - 1, size: 256, corner_radius: 0, blurred: false };
+            state.cover_image(key);
+            state.covers.pixels(key).filter(|p| p.width() == 256 && p.height() == 256)
+        } else { None };
         let player = &state.desktop.player;
         let active = matches!(player.status, Status::Playing | Status::Loading);
-        let track = player
-            .queue()
-            .current()
-            .filter(|_| state.mirror.is_none() || active);
-        let status = match (track.is_some(), player.status) {
+        let remote = state.mirror.as_ref().filter(|_| !active);
+        let track = remote.map(|r| &r.queue[0]).or_else(|| player.queue().current());
+        let mut status = match (track.is_some(), player.status) {
             (false, _) => 0,
             (_, Status::Playing) => 3,
             (_, Status::Loading) => 6,
             _ => 2,
         };
-        let duration = player.duration_ms as i64;
-        let position = player.position_ms as i64;
-        let speed = player.preferences.playback_rate as f32;
+        let (duration, position, speed) = if let Some(peer) = remote {
+            let (_, playing, loading, position, rate) = peer.now_playing();
+            status = if loading { 6 } else if playing { 3 } else { 2 };
+            (peer.queue[0].duration_ms as i64, position as i64, rate)
+        } else {
+            (player.timeline_duration_ms() as i64, player.position_ms as i64, player.preferences.playback_rate as f32)
+        };
+        let level = remote.map_or(0, |peer| peer.volume_percent());
+        let remote = remote.is_some();
+        let repeat = if remote { -1 } else { state.desktop.repeat_index() };
         let (id, title, artist) = track.map_or(("", "", ""), |t| {
             (t.id.as_str(), t.title.as_str(), t.artists.as_str())
         });
@@ -153,9 +243,10 @@ pub fn publish(state: &mut State) {
             } else {
                 0.0
             };
-            if last.status == status
+            if last.remote == remote && last.level == level && last.status == status
                 && (status == 0
                     || (last.id == id
+                        && !reset_art && pixels.is_none() && last.like == like && last.repeat == repeat
                         && last.title == title
                         && last.artist == artist
                         && last.duration == duration
@@ -173,10 +264,14 @@ pub fn publish(state: &mut State) {
         let result = env.with_local_frame(6, |env| -> jni::errors::Result<bool> {
             let name = env.new_string(title)?;
             let by = env.new_string(artist)?;
+            let art = match &pixels {
+                Some(p) => JObject::from(env.byte_array_from_slice(p.as_bytes())?),
+                None => JObject::null(),
+            };
             env.call_method(
                 &session.controls,
                 "update",
-                "(Ljava/lang/String;Ljava/lang/String;JJIF)Z",
+                "(Ljava/lang/String;Ljava/lang/String;JJIFZIZ[BII)Z",
                 &[
                     JValue::Object(&name),
                     JValue::Object(&by),
@@ -184,6 +279,12 @@ pub fn publish(state: &mut State) {
                     JValue::Long(position),
                     JValue::Int(status),
                     JValue::Float(speed),
+                    JValue::Bool(remote.into()),
+                    JValue::Int(level),
+                    JValue::Bool(reset_art.into()),
+                    JValue::Object(&art),
+                    JValue::Int(like),
+                    JValue::Int(repeat),
                 ],
             )?
             .z()
@@ -191,6 +292,12 @@ pub fn publish(state: &mut State) {
         match result {
             Ok(true) => {
                 session.last = Some(Snapshot {
+                    cover,
+                    art_sent: sent || pixels.is_some(),
+                    like,
+                    repeat,
+                    remote,
+                    level,
                     id: id.into(),
                     title: title.into(),
                     artist: artist.into(),

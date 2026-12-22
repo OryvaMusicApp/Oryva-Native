@@ -539,6 +539,12 @@ impl Catalog {
         }).collect())
     }
 
+    pub fn soundcloud_chart_artwork(&self, ids: &[u64]) -> Vec<(String, String)> {
+        if ids.is_empty() || ids.len() > 20 { return Vec::new(); }
+        self.soundcloud.import_tracks(ids).map(|rows| crate::soundcloud::chart_artwork(ids, &rows))
+            .unwrap_or_default()
+    }
+
     /// Original Oryva server's radio endpoint. No account credentials are sent
     /// through the public catalog client.
     pub fn radio(&self, seed_id: &str, history: &[String]) -> Result<Vec<Track>, String> {
@@ -609,12 +615,7 @@ impl Catalog {
     }
 
     pub fn try_vibe_song_search(&self, query: &str) -> Result<Vec<Track>, String> {
-        // The legacy /v1/search may return HTTP 200 with no rows. Use the
-        // same typed Music catalog as Search, including its provider metadata.
-        Ok(self.search_catalog(query, "track")?.into_iter().filter_map(|item| match item {
-            catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
-            _ => None,
-        }).take(30).collect())
+        self.vibe_pool(query, false, Instant::now() + Duration::from_millis(4500))
     }
 
     pub fn vibe_playlist_search(&self, query: &str) -> Vec<Track> {
@@ -622,22 +623,7 @@ impl Catalog {
     }
 
     pub fn try_vibe_playlist_search(&self, query: &str) -> Result<Vec<Track>, String> {
-        let ids = self.search_catalog(query, "playlist")?.into_iter().filter_map(|item| match item {
-            catalog::SearchResult::Playlist(playlist) => Some(playlist.id),
-            _ => None,
-        }).take(2).collect::<Vec<_>>();
-        std::thread::scope(|scope| {
-            let jobs: Vec<_> = ids.iter().map(|id| scope.spawn(move || {
-                match self.details(catalog::DetailKind::Playlist, id) {
-                    Ok(catalog::Details::Playlist(details)) => Some(details.tracks.into_iter().take(30)
-                        .map(|track| self.oryva_track(track.track)).collect::<Vec<_>>()),
-                    _ => None,
-                }
-            })).collect();
-            let lists: Vec<_> = jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect();
-            if !ids.is_empty() && lists.is_empty() { return Err("Vibe playlists unavailable".into()); }
-            Ok(lists.into_iter().flatten().collect())
-        })
+        self.vibe_pool(query, true, Instant::now() + Duration::from_millis(4500))
     }
 
     fn search_oryva(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
@@ -1310,11 +1296,11 @@ impl Catalog {
                 let timeout = Duration::from_secs(6);
                 let timeout = recovery_deadline.map_or(timeout, |end| timeout.min(end.saturating_duration_since(Instant::now())));
                 if timeout.is_zero() { return Err(primary_error.clone()); }
-                let client = if mode.recovering() { Self::catalog_client(timeout)? } else { self.client.clone() };
+                let client = Self::catalog_client(timeout)?;
                 let request = client.get(format!("{INVIDIOUS}/latest_version"))
                     .query(&[("id", id), ("itag", "140"), ("local", "true")]);
-                return mode.transfer_audio(request, ".m4a", "Invidious audio",
-                    timeout, None, || cancelled.load(Ordering::Relaxed), progress)
+                return mode.transfer_relay(request, "Invidious audio",
+                    || cancelled.load(Ordering::Relaxed), progress)
                     .map(|audio| (audio, oryva_core::player_state::AudioQuality::Standard))
                     .map_err(|error| format!("{primary_error}; {error}"));
             }
@@ -1862,10 +1848,14 @@ impl Catalog {
                     let timeout = Duration::from_secs(if mode.interactive() { 6 } else { 12 });
                     let timeout = alternate_deadline.map_or(timeout, |deadline| timeout.min(deadline.saturating_duration_since(Instant::now())));
                     if timeout.is_zero() { break; }
-                    let client = if mode.recovering() { Self::catalog_client(timeout)? } else { self.client.clone() };
+                    let client = if mode.interactive() { Self::catalog_client(timeout)? } else { self.client.clone() };
                     let request = client.get(proxy.clone()).query(&[("itag", itag)]);
-                    match mode.transfer_audio(request, ".m4a", "Oryva YouTube audio",
-                        timeout, None, cancelled, progress) {
+                    let result = if mode.interactive() {
+                        mode.transfer_relay(request, "Oryva YouTube audio", cancelled, progress)
+                    } else {
+                        mode.transfer_audio(request, ".m4a", "Oryva YouTube audio", timeout, None, cancelled, progress)
+                    };
+                    match result {
                         Ok(audio) => return Ok((audio, actual_quality)),
                         Err(error) if cancelled() || is_rate_limited(&error) => return Err(error),
                         Err(error) => relay_error = error,
@@ -1909,6 +1899,15 @@ impl Catalog {
 }
 
 impl AudioLoad<'_> {
+    // The blocking relay client already bounds connect, headers and each read.
+    // A six-second request deadline also cuts off healthy, slower responses.
+    fn transfer_relay(
+        self, request: RequestBuilder, service: &str, cancelled: impl Fn() -> bool,
+        progress: Option<&AtomicU8>,
+    ) -> Result<AudioFile, String> {
+        self.read_audio(request, ".m4a", service, Duration::from_secs(45), None, cancelled, progress)
+    }
+
     fn transfer_audio(
         self, mut request: RequestBuilder, suffix: &str, service: &str, timeout: Duration,
         expected: Option<u64>, cancelled: impl Fn() -> bool, progress: Option<&AtomicU8>,
@@ -1924,6 +1923,14 @@ impl AudioLoad<'_> {
             request = request.timeout(timeout);
             timeout
         };
+        self.read_audio(request, suffix, service, timeout, expected, cancelled, progress)
+    }
+
+    fn read_audio(
+        self, request: RequestBuilder, suffix: &str, service: &str, timeout: Duration,
+        expected: Option<u64>, cancelled: impl Fn() -> bool, progress: Option<&AtomicU8>,
+    ) -> Result<AudioFile, String> {
+        if cancelled() { return Err("Audio load cancelled".into()); }
         let started = Instant::now();
         report_load_progress(progress, 12);
         playback_debug(format_args!("stage=http_start source={service:?} timeout_ms={}", timeout.as_millis()));
@@ -2429,10 +2436,16 @@ pub mod audio_test_fixtures {
                 let mut request = String::new();
                 reader.read_line(&mut request).unwrap();
                 requests.push(request);
+                let mut length = 0;
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse::<usize>().unwrap();
+                    }
                 }
+                assert!(length <= 64 * 1024);
+                reader.read_exact(&mut vec![0; length]).unwrap();
                 drop(reader);
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n").unwrap();
                 if status.starts_with("206 ") {
@@ -2454,6 +2467,24 @@ pub mod audio_test_fixtures {
     pub fn recovery_track() -> Track {
         Track { id: "yt:abcdefghijk".into(), title: "Test tone".into(), artists: "Fixture artist".into(),
             duration_ms: 15_000., ..Default::default() }
+    }
+
+    /// One anonymous station reply, then one WAV over the foreground relay.
+    /// A separate copy of the test tone is for the next track's warm cache.
+    pub fn vibe_and_tone() -> (Catalog, AudioFile, std::thread::JoinHandle<Vec<String>>) {
+        let songs = (0..20).map(|i| serde_json::json!({
+            "id": format!("fixture{i:04}"), "title": format!("Synth {i}"), "durationMs": 15_000,
+            "artists": [{"id":format!("artist{i}"), "name":format!("Fixture artist {i}")}],
+            "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+        })).collect::<Vec<_>>();
+        let bytes = fixture();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        let (origin, server) = serve(vec![
+            ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({"items": songs})).unwrap()),
+            ("200 OK", "audio/wav", bytes),
+        ]);
+        (Catalog::with_origin(&origin).unwrap(), AudioFile(file, None), server)
     }
 
     pub fn denied_stream_and_replacement() -> (Catalog, AudioFile, std::thread::JoinHandle<Vec<String>>) {
@@ -2489,6 +2520,32 @@ mod audio_transport_tests {
     use super::audio_test_fixtures::*;
     use oryva_core::player_state::AudioQuality;
     use std::{io::{BufRead, BufReader}, net::TcpListener};
+
+    #[test]
+    fn relay_transfer_can_outlive_the_header_timeout_while_data_arrives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bytes = fixture();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+            for chunk in bytes.chunks(bytes.len().div_ceil(6)) {
+                std::thread::sleep(Duration::from_millis(100));
+                socket.write_all(chunk).unwrap();
+            }
+        });
+        let client = Client::builder().no_proxy().timeout(Duration::from_millis(400)).build().unwrap();
+        let progress = AtomicU8::new(18);
+        let result = AudioLoad::Playback.transfer_relay(client.get(url), "fixture", || false, Some(&progress));
+        server.join().unwrap();
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(progress.load(Ordering::Relaxed), 89);
+    }
 
     #[test]
     fn interrupted_player_metadata_retries_once_but_respects_rate_limits() {

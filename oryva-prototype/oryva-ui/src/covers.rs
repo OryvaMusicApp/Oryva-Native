@@ -539,6 +539,36 @@ fn read_image(reader: impl Read + Seek + std::io::BufRead) -> Result<image::Dyna
     reader.decode().map_err(|error| error.to_string())
 }
 
+// A 4:3 video thumbnail can contain a 16:9 frame with the album art
+// centered inside it. Only remove the bars if both edges match that layout.
+fn cover_side(image: &image::DynamicImage) -> u32 {
+    use image::GenericImageView;
+    let (w, h) = image.dimensions();
+    if h < 64 || w * 3 != h * 4 {
+        return w.min(h);
+    }
+    let bar = h / 8;
+    let is_black = |x, y| {
+        let [r, g, b, a] = image.get_pixel(x, y).0;
+        a == 255 && r.max(g).max(b) <= 24
+    };
+    for bottom in [false, true] {
+        let row = |offset| if bottom { h - 1 - offset } else { offset };
+        let mut content = 0;
+        for i in 1..32 {
+            let x = w * i / 32;
+            if !is_black(x, row(bar / 2)) || !is_black(x, row(bar - 3)) {
+                return h;
+            }
+            if !is_black(x, row(bar + 3)) {
+                content += 1;
+            }
+        }
+        if content < 3 { return h; }
+    }
+    h - 2 * bar
+}
+
 fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Result<image::RgbaImage, String> {
     use image::{GenericImageView, imageops};
     let image = read_image(reader)?;
@@ -550,7 +580,7 @@ fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Res
     }
     // Crop before resizing. A 2048×1 banner must not create an intermediate
     // 2,097,152×1024 image for a square fullscreen cover.
-    let side = width.min(height);
+    let side = cover_side(&image);
     if side == 0 { return Err("Empty cover".into()); }
     let square = image.view((width - side) / 2, (height - side) / 2, side, side);
     Ok(imageops::resize(&*square, target, target, imageops::FilterType::Triangle))
@@ -581,6 +611,28 @@ fn round_corners(image: &mut image::RgbaImage, radius: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letterboxed_video_art_fills_the_square_without_cropping_regular_covers() {
+        use image::{DynamicImage, Rgba, RgbaImage};
+        let art = Rgba([180, 90, 160, 255]);
+        let black = Rgba([5, 5, 5, 255]);
+        let frame = DynamicImage::ImageRgba8(RgbaImage::from_fn(480, 360, |x, y| {
+            if !(45..315).contains(&y) { black }
+            else if !(105..375).contains(&x) { Rgba([10, 70, 30, 255]) }
+            else { art }
+        }));
+        let mut bytes = Cursor::new(Vec::new());
+        frame.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.set_position(0);
+        let cover = decode_image(bytes, 175).unwrap();
+        assert!(cover.pixels().all(|pixel| *pixel == art));
+        for (w, h, color) in [(480, 360, art), (480, 360, black), (360, 360, art), (640, 360, art)] {
+            assert_eq!(cover_side(&DynamicImage::ImageRgba8(RgbaImage::from_pixel(w, h, color))), 360);
+        }
+        let one_bar = DynamicImage::ImageRgba8(RgbaImage::from_fn(480, 360, |_, y| if y < 45 { black } else { art }));
+        assert_eq!(cover_side(&one_bar), 360);
+    }
 
     #[test]
     fn inline_playlist_art_decodes_without_network_or_catalog() {

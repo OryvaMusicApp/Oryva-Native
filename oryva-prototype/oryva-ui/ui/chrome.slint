@@ -2,8 +2,12 @@ import { Palette } from "std-widgets.slint";
 import { Language } from "language.slint";
 
 export global Shell {
+    out property <ScrollBarPolicy> scrollbars: mobile ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
     in-out property <bool> mobile;
     in-out property <length> bottom-inset;
+    in-out property <length> dock-space;
+    in-out property <int> reset-settings;
+    in-out property <int> reset-library;
     public pure function youtube-liked(kind: int, id: string) -> bool {
         return kind == 1 && (id == "LM" || id == "VLLM");
     }
@@ -25,32 +29,44 @@ export global Shell {
     callback search(string, bool);
 }
 
+export component MobileGlass inherits Rectangle {
+    accessible-role: banner;
+    in property <length> blur-radius: 12px;
+    in property <bool> cover-edge: false;
+    Rectangle {
+        backdrop-blur: root.blur-radius;
+        background: root.cover-edge
+            ? @linear-gradient(180deg, Theme.canvas 0%, Theme.canvas 16%, Theme.canvas.with-alpha(0) 100%)
+            : @linear-gradient(180deg, Theme.canvas.with-alpha(0.42), Theme.canvas.with-alpha(0));
+    }
+}
+
 export component MobileNav inherits Rectangle {
+    // The Android Skia renderer masks the direct backdrop of a tab list.
+    accessible-role: tab-list;
     in property <int> page;
     callback navigate(int);
-    height: 58px;
-    background: Theme.canvas.with-alpha(0.55);
-    backdrop-blur: 40px;
-    Rectangle { y: 0; height: 1px; background: #ffffff0f; }
+    Rectangle {
+        y: -32px; height: root.height - self.y;
+        backdrop-blur: 8px;
+        background: @linear-gradient(180deg, Theme.canvas.with-alpha(0), Theme.canvas.with-alpha(0.36));
+    }
     HorizontalLayout {
+        y: 0px; height: 58px;
+        padding-left: root.width * 0.025; padding-right: self.padding-left;
         for item in [
-            { label: "Home", icon: @image-url("icons/home.svg"), page: 0 },
-            { label: "Search", icon: @image-url("icons/search.svg"), page: 2 },
-            { label: "Library", icon: @image-url("icons/library.svg"), page: 3 },
-            { label: "Settings", icon: @image-url("icons/settings.svg"), page: 4 }
+            { label: "Home", icon: @image-url("icons/nav-home.svg"), page: 0 },
+            { label: "Search", icon: @image-url("icons/nav-search.svg"), page: 2 },
+            { label: "Library", icon: @image-url("icons/nav-library.svg"), page: 3 },
+            { label: "Settings", icon: @image-url("icons/nav-settings.svg"), page: 4 }
         ]: TouchArea {
-            width: 25%;
+            horizontal-stretch: 1;
             accessible-role: tab;
             accessible-label: Language.t(item.label);
             accessible-item-selected: root.page == item.page;
-            opacity: self.accessible-item-selected || self.pressed ? 1 : 0.5;
+            opacity: self.accessible-item-selected || self.pressed ? 1 : 0.50;
             animate opacity { duration: 150ms; }
-            Image { y: 11px; width: 23px; height: 23px; source: item.icon; colorize: Theme.foreground; }
-            Text {
-                y: 35px; height: 15px; text: parent.accessible-label;
-                color: Theme.foreground; font-size: 10.5px; font-weight: 500;
-                horizontal-alignment: center; overflow: elide;
-            }
+            Image { width: 26px; height: 26px; source: item.icon; colorize: Theme.foreground; }
             clicked => { root.navigate(item.page); }
         }
     }

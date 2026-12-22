@@ -23,7 +23,7 @@ pub(super) fn perform(client: &mut AccountClient, action: Action) -> Response {
     Ok((action.banner, url))
 }
 
-fn decode(bytes: Vec<u8>) -> Option<DynamicImage> {
+fn decode(bytes: Vec<u8>, max_edge: u32) -> Option<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -38,8 +38,8 @@ fn decode(bytes: Vec<u8>) -> Option<DynamicImage> {
     if let Some(value) = orientation {
         image.apply_orientation(value);
     }
-    Some(if image.width().max(image.height()) > 2400 {
-        image.thumbnail(2400, 2400)
+    Some(if image.width().max(image.height()) > max_edge {
+        image.thumbnail(max_edge, max_edge)
     } else {
         image
     })
@@ -63,18 +63,56 @@ pub(super) fn pick_image() -> (bool, Option<DynamicImage>) {
         if data.len() > 20 * 1024 * 1024 {
             return None;
         }
-        decode(data)
+        decode(data, 2400)
     });
     (path.is_some(), image)
 }
 
+#[cfg(target_os = "android")]
+thread_local! {
+    pub(super) static PICKER_ACTIVITY: RefCell<Option<slint::android::AndroidApp>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "android")]
+fn pick_android(activity: slint::android::AndroidApp, max_edge: u32) -> (bool, Option<DynamicImage>) {
+    use jni::objects::{JByteArray, JObject, JValue};
+    // AndroidApp owns the VM and Activity references for this request.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) }) else {
+        return (true, None);
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return (true, None);
+    };
+    let object = unsafe { JObject::from_raw(activity.activity_as_ptr().cast()) };
+    let result = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
+        let app = env.call_method(&object, "getApplication", "()Landroid/app/Application;", &[])?.l()?;
+        let data = env.call_method(app, "pickImage", "(Landroid/app/Activity;)[B",
+            &[JValue::Object(&object)])?.l()?;
+        if data.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(env.convert_byte_array(JByteArray::from(data))?))
+    });
+    match result {
+        Ok(None) => (false, None),
+        Ok(Some(bytes)) => (true, decode(bytes, max_edge)),
+        Err(_) => {
+            let _ = env.exception_clear();
+            (true, None)
+        }
+    }
+}
+
 pub(super) fn display(image: &DynamicImage) -> Image {
-    let rgba = image.to_rgba8();
-    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+    Image::from_rgba8(crop_pixels(image.to_rgba8()))
+}
+
+fn crop_pixels(rgba: image::RgbaImage) -> SharedPixelBuffer<Rgba8Pixel> {
+    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         rgba.as_raw(),
         rgba.width(),
         rgba.height(),
-    ))
+    )
 }
 
 pub(super) fn reset(auth: &Auth) {
@@ -229,7 +267,7 @@ pub(super) fn install(
     let pick = {
         let weak = ui.as_weak();
         let state = state.clone();
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
         let selection = selection.clone();
         move |target: Target| {
             let Some(ui) = weak.upgrade() else { return };
@@ -237,13 +275,15 @@ pub(super) fn install(
             if auth.get_media_busy() || auth.get_locked() || !target.valid(&ui) {
                 return;
             }
-            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
             {
                 auth.set_message("The cover file picker is unavailable on this platform.".into());
                 return;
             }
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
             {
+                #[cfg(target_os = "android")]
+                let Some(activity) = PICKER_ACTIVITY.with_borrow(Clone::clone) else { return };
                 let Some(owner) = state.borrow().desktop.account_owner().map(str::to_owned) else {
                     return;
                 };
@@ -252,10 +292,17 @@ pub(super) fn install(
                 auth.set_media_busy(true);
                 auth.set_media_message("".into());
                 let weak = weak.clone();
-                let _ = std::thread::Builder::new()
+                let worker = std::thread::Builder::new()
                     .name("oryva-profile-picker".into())
                     .spawn(move || {
+                        #[cfg(not(target_os = "android"))]
                         let (picked, image) = pick_image();
+                        #[cfg(target_os = "android")]
+                        let (picked, image) = pick_android(activity, match target {
+                            Target::Profile(false) => 1536,
+                            _ => 2400,
+                        });
+                        let pixels = image.map(|image| crop_pixels(image.into_rgba8()));
                         let _ = weak.upgrade_in_event_loop(move |ui| {
                             let auth = ui.global::<Auth>();
                             if !auth.invoke_is_media_owner(owner.into()) {
@@ -266,12 +313,16 @@ pub(super) fn install(
                             if !target.valid(&ui) {
                                 return;
                             }
-                            if let Some(image) = image {
+                            if let Some(pixels) = pixels {
                                 auth.set_crop_banner(matches!(target, Target::Profile(true)));
                                 auth.set_crop_cover(!matches!(target, Target::Profile(_)));
-                                auth.set_crop(display(&image));
+                                auth.set_crop(Image::from_rgba8(pixels));
                             } else if picked {
-                                let message = "Choose a JPEG, PNG or WebP under 20 MB.";
+                                let message = if cfg!(target_os = "android") {
+                                    "JPEG, PNG, WebP, GIF (≤ 20 MB)"
+                                } else {
+                                    "Choose a JPEG, PNG or WebP under 20 MB."
+                                };
                                 if matches!(target, Target::Profile(_)) {
                                     auth.set_media_message(message.into());
                                 } else {
@@ -280,6 +331,11 @@ pub(super) fn install(
                             }
                         });
                     });
+                if worker.is_err() {
+                    auth.set_media_busy(false);
+                    ui.set_choosing_art(false);
+                    auth.set_media_message("Could not load this image.".into());
+                }
             }
         }
     };

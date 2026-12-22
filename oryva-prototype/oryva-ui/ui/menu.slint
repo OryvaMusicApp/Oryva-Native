@@ -1,5 +1,59 @@
 import { Shell, Theme } from "chrome.slint";
 
+// Measure in window coordinates: the handle itself moves with the panel.
+// Commit to one axis for the whole gesture, including direction reversals.
+export component SheetDrag inherits TouchArea {
+    in property <length> threshold: 48px;
+    in property <bool> handle: true;
+    in property <bool> upward;
+    in property <bool> track-swipe;
+    in property <bool> direct-slide;
+    callback swipe(bool);
+    out property <length> horizontal: self.track-swipe && self.pressed && self.axis == -1 ? self.mouse-x - self.pressed-x : 0px;
+    callback commit();
+    callback tap();
+    callback slide(length);
+    private property <length> start-y;
+    private property <length> distance;
+    private property <int> axis;
+    private property <length> offset: self.pressed ? self.distance : 0px;
+    animate offset { duration: self.pressed ? 0ms : 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    changed offset => { if !self.direct-slide { self.slide(self.offset); } }
+    if root.handle: Rectangle { width: 40px; height: 4px; border-radius: 2px; background: Theme.tertiary; }
+    moved => {
+        if self.pressed {
+            let dy = self.absolute-position.y + self.mouse-y - self.start-y;
+            let dx = self.mouse-x - self.pressed-x;
+            if self.axis == 0 && max(abs(dx), abs(dy)) > (self.track-swipe ? 8px : 5px) {
+                if self.track-swipe {
+                    if abs(dy) >= abs(dx) { self.axis = 1; }
+                    else if abs(dx) > abs(dy) * 1.25 { self.axis = -1; }
+                } else { self.axis = abs(dy) > abs(dx) ? 1 : -1; }
+            }
+            if self.axis == 1 { self.distance = max(0px, self.upward ? -dy : dy); }
+            if self.direct-slide && self.axis == 1 { self.slide(self.distance); }
+        }
+    }
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down {
+            self.start-y = self.absolute-position.y + self.mouse-y;
+            self.axis = 0; self.distance = 0px;
+        } else if e.kind == PointerEventKind.up {
+            if self.direct-slide { self.slide(0px); }
+            let dx = self.mouse-x - self.pressed-x;
+            let dy = self.absolute-position.y + self.mouse-y - self.start-y;
+            if self.track-swipe && self.axis != 1 && abs(dx) >= 56px && abs(dx) > abs(dy) * 1.25 {
+                self.swipe(dx < 0px);
+            } else if self.axis == 1 && self.distance >= self.threshold { self.commit(); }
+            else if self.axis == 0 && (!self.track-swipe || max(abs(dx), abs(dy)) <= 8px) { self.tap(); }
+            self.distance = 0px;
+        } else if e.kind == PointerEventKind.cancel {
+            if self.direct-slide { self.slide(0px); }
+            self.distance = 0px;
+        }
+    }
+}
+
 export component MenuSurface inherits Rectangle {
     border-radius: 12px;
     border-width: 1px;
@@ -33,6 +87,9 @@ export component OryvaMenu inherits PopupWindow {
     close-policy: close-on-click-outside;
 
     MenuSurface {
+        property <length> displacement;
+        y: self.displacement;
+        height: parent.height;
         Flickable {
             interactive: root.sheet || (root.scrollable && self.content-height > self.height);
             content-width: self.width;
@@ -45,6 +102,82 @@ export component OryvaMenu inherits PopupWindow {
                 @children
             }
         }
+        if root.sheet: SheetDrag {
+            y: 0px; height: 24px;
+            slide(value) => { parent.displacement = value; }
+            commit => { root.close(); }
+        }
+    }
+}
+
+export component LibraryPopup inherits PopupWindow {
+    in property <Point> origin;
+    in property <Point> button;
+    in property <length> panel-width;
+    in property <length> inset: 10px;
+    x: -origin.x; y: -origin.y;
+    width: Shell.window-width; height: Shell.window-height;
+    close-policy: no-auto-close;
+    public function dismiss() {
+        if !panel.closing {
+            panel.closing = true;
+            finish.start();
+        }
+    }
+    TouchArea { clicked => { root.dismiss(); } }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Back || event.text == Key.Escape {
+                root.dismiss(); return accept;
+            }
+            return reject;
+        }
+        panel := MenuSurface {
+            property <bool> entered;
+            property <bool> closing;
+            property <duration> close-duration: 200ms;
+            property <float> progress: self.entered && !self.closing ? 1 : 0;
+            animate progress {
+                duration: panel.closing ? panel.close-duration : 240ms;
+                easing: cubic-bezier(0.2, 0.75, 0.25, 1);
+            }
+            // Start with a 40px circle centred on the 44px button. The upper
+            // right corner stays fixed while the opposite corner travels diagonally.
+            property <length> full-height: min(rows.preferred-height, max(40px, root.height - self.y - Shell.bottom-inset - 8px));
+            width: 40px + (root.panel-width - 40px) * self.progress;
+            height: 40px + (self.full-height - 40px) * self.progress;
+            x: root.button.x + 42px - self.width;
+            y: root.button.y + 2px;
+            border-radius: 20px;
+            background: Theme.canvas.with-alpha(0.52);
+            backdrop-blur: 12px;
+            opacity: clamp(self.progress * 6, 0, 1);
+            TouchArea {}
+            Flickable {
+                width: root.panel-width; height: panel.full-height;
+                x: panel.width - self.width; y: 0px;
+                transform-origin: { x: self.width, y: 0px };
+                transform-scale-x: min(panel.width / self.width, panel.height / self.height);
+                transform-scale-y: self.transform-scale-x;
+                opacity: clamp((panel.progress - 0.18) / 0.62, 0, 1);
+                interactive: self.content-height > self.height;
+                content-width: self.width; content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    y: 0px; height: self.preferred-height;
+                    padding: root.inset; spacing: 2px;
+                    @children
+                }
+            }
+            if self.closing: TouchArea {}
+        }
+    }
+    Timer {
+        running: !panel.entered && !panel.closing; interval: 16ms;
+        triggered => { keys.focus(); panel.entered = true; }
+    }
+    finish := Timer {
+        running: false; interval: panel.close-duration + 10ms;
+        triggered => { self.stop(); root.close(); }
     }
 }
 
@@ -87,6 +220,8 @@ export component SortPopup inherits PopupWindow {
 }
 
 export component MenuItem inherits Rectangle {
+    in property <bool> show-hover: true;
+    in property <bool> checked;
     in property <string> text;
     in property <image> icon;
     in property <bool> destructive;
@@ -100,6 +235,7 @@ export component MenuItem inherits Rectangle {
     accessible-role: button;
     accessible-label: text;
     accessible-enabled: enabled;
+    accessible-item-selected: checked;
     accessible-action-default => { if root.enabled { root.clicked(); } }
 
     if root.separator: Rectangle {
@@ -109,16 +245,20 @@ export component MenuItem inherits Rectangle {
     Rectangle {
         y: parent.height - self.height; height: root.row-height;
         border-radius: 7px;
-        background: root.enabled && (hit.has-hover || keys.has-focus) ? Theme.hover : transparent;
+        background: root.enabled && root.show-hover && (hit.has-hover || keys.has-focus) ? Theme.hover : transparent;
         opacity: root.enabled ? 1 : 0.4;
         Image {
             x: 8px; width: 16px; height: 16px;
             source: root.icon; colorize: root.icon-color;
         }
         Text {
-            x: 32px; width: parent.width - 40px;
+            x: 32px; width: parent.width - (root.checked ? 64px : 40px);
             text: root.text; color: root.ink; font-size: 13px;
             vertical-alignment: center; overflow: elide;
+        }
+        if root.checked: Image {
+            x: parent.width - 26px; width: 18px; height: 18px;
+            source: @image-url("icons/check.svg"); colorize: root.ink;
         }
         keys := FocusScope {
             enabled: root.enabled;

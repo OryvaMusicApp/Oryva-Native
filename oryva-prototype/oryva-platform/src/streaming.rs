@@ -424,6 +424,8 @@ impl StreamingPlayer {
         if let Some(cancelled) = &self.remote_cancel { cancelled.store(true, Ordering::Relaxed); }
         self.shared.playing.store(false, Ordering::SeqCst);
         self.shared.stop.store(true, Ordering::SeqCst);
+        // The next track waits for this decoder to retire, even on a cache hit.
+        if let Some(worker) = &self.thread { worker.thread().unpark(); }
     }
 
     fn stop_thread(&mut self) {
@@ -821,6 +823,16 @@ fn indexed_seek(remote: &RemoteSeek, target_ms: u64, track_id: u32, sample_rate:
     Ok(Some((source, target, base_ms)))
 }
 
+fn pace_output(shared: &Shared, started: std::time::Instant, target_ms: u64) {
+    let deadline = Duration::from_millis(target_ms.saturating_sub(150));
+    while !shared.stop.load(Ordering::SeqCst) {
+        let Some(left) = deadline.checked_sub(started.elapsed()) else { break };
+        // A stop between the check and park leaves an unpark token. Recheck
+        // the clock after spurious wakeups to preserve the same lead.
+        std::thread::park_timeout(left);
+    }
+}
+
 fn decode_loop(
     mut format: Box<dyn FormatReader>,
     mut decoder: Box<dyn Decoder>,
@@ -1042,10 +1054,7 @@ fn decode_loop(
                 // Keep the submission close to real time so the pipe cannot
                 // swallow a whole track ahead of playback.
                 let target = pace_frames * 1000 / sample_rate.max(1);
-                let elapsed = started.elapsed().as_millis() as u64;
-                if target > elapsed + 150 {
-                    std::thread::sleep(Duration::from_millis(target - elapsed - 150));
-                }
+                pace_output(shared, started, target);
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(SymphoniaError::IoError(error))
@@ -1087,6 +1096,22 @@ fn bytemuck_i16(samples: &[i16]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_wakes_a_decoder_waiting_for_its_next_packet() {
+        let mut player = StreamingPlayer::new().unwrap();
+        let shared = player.shared.clone();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        player.thread = Some(std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            pace_output(&shared, std::time::Instant::now(), 5000);
+            let _ = done.send(());
+        }));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        player.request_stop();
+        finished.recv_timeout(Duration::from_secs(1)).expect("decoder remained parked");
+    }
 
     #[test]
     fn truncated_webm_seek_table_returns_an_error_without_unwinding() {

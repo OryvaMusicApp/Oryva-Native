@@ -160,6 +160,8 @@ impl Drop for Work { fn drop(&mut self) { self.cancel.store(true, Ordering::Rela
 
 #[derive(Default)]
 pub(crate) struct Controller {
+    #[cfg(target_os = "android")]
+    pending_alert: Option<String>,
     cache: Cache,
     keys: HashSet<String>,
     last_scan: Option<Instant>,
@@ -452,6 +454,19 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
                     for (key, result) in batch {
                         match result {
                             Ok(releases) => {
+                                #[cfg(target_os = "android")]
+                                if controller.owner.is_some() && controller.pending_alert.is_none()
+                                    && let Some(previous) = controller.cache.get(&key)
+                                    && let Some(release) = releases.iter().find(|r| {
+                                        in_week(&r.date, today) && !controller.cache.values()
+                                            .flat_map(|entry| &entry.releases)
+                                            .any(|old| old.item.id == r.item.id)
+                                            && previous.checked <= at
+                                    })
+                                {
+                                    // Never notify for the initial library import.
+                                    controller.pending_alert = Some(format!("{} — {}", release.artist, release.item.title));
+                                }
                                 let mut items: HashMap<_,_> = controller.cache.remove(&key).into_iter()
                                     .flat_map(|entry| entry.releases).filter(|release| in_week(&release.date, today))
                                     .map(|release| (release.item.id.clone(), release)).collect();
@@ -479,6 +494,11 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
         if controller.had_error { controller.next_refresh = Some(Instant::now() + Duration::from_secs(90)); }
         controller.work = None;
         if let Some(owner) = controller.owner.as_deref() { save_cache(owner, &controller.cache); }
+        #[cfg(target_os = "android")]
+        if let Some(body) = controller.pending_alert.take() {
+            let language = ui.global::<crate::Language>().get_selected() as usize;
+            crate::android_media::alert(crate::locale::lookup(language, "New releases"), &body, true);
+        }
         dirty = true;
     }
     if dirty { publish(ui, state, &mut controller, today); }

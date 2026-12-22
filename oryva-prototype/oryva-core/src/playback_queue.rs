@@ -156,6 +156,12 @@ impl PlaybackQueue {
         self.current.as_deref()
     }
 
+    /// Retain the current recording for session feedback without duplicating
+    /// the queue's strings and artist credits on each advance.
+    pub fn current_shared(&self) -> Option<Arc<Track>> {
+        self.current.clone()
+    }
+
     pub fn context(&self) -> Option<&str> {
         self.context.as_deref()
     }

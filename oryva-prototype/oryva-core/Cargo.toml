@@ -5,6 +5,7 @@ publish = false
 edition = "2024"
 
 [dependencies]
+regex = "1"
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 

@@ -211,7 +211,7 @@ pub fn title_fallback(title: &str, artist: &str, language: Language) -> bool {
     let lower = title.to_lowercase();
     if language.instrumental() {
         return lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| word == "instrumental")
-            || ["инструментал", "без слов", "без вокала"].iter().any(|term| lower.contains(term));
+            || ["инструментал", "(без слов)", "[без слов]", "без вокала"].iter().any(|term| lower.contains(term));
     }
     let name = format!("{title} {artist}");
     let from_name = script_verdict(&name, 35);
@@ -232,6 +232,9 @@ mod tests {
         assert_eq!(Language::from_model("guj"), Verdict::Language(Language::from_key("hi")));
         assert_eq!(Language::from_model("sun"), Verdict::Language(Language::from_key("id")));
         assert!(!title_fallback("Song", "Artist", Language::from_key("english")));
+        let instrumental = Language::from_key("instrumental");
+        assert!(!title_fallback("Песня без слов", "Кино", instrumental));
+        assert!(title_fallback("Весна (без слов)", "Группа", instrumental));
     }
     #[test]
     fn classifies_lyrics_instead_of_latin_names() {

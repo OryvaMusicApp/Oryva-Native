@@ -1,6 +1,7 @@
 //! Pure My Vibe taste and selection, derived from the Electron vibeTaste contract.
 use std::collections::{HashMap, HashSet};
 use oryva_core::client_track::Track;
+pub use oryva_core::vibe::is_vibe_track;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Character {
@@ -10,7 +11,7 @@ pub enum Character {
     Unfamiliar,
     Popular,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Mood {
     #[default]
     Any,
@@ -47,7 +48,8 @@ impl Character {
     pub fn index(self) -> i32 { match self { Self::Default => 0, Self::Favorite => 1, Self::Unfamiliar => 2, Self::Popular => 3 } }
     pub fn context(self, mood: Mood, language: crate::vibe_language::Language) -> String {
         let key = match self { Self::Default => "-", Self::Favorite => "favorite", Self::Unfamiliar => "unfamiliar", Self::Popular => "popular" };
-        format!("radio:vibe:{key}:{}:{}:native", mood.key(), language.key())
+        // A restart with identical settings is still a different radio wave.
+        format!("radio:vibe:{key}:{}:{}:{:x}", mood.key(), language.key(), fastrand::u64(..))
     }
     pub fn from_context(context: Option<&str>) -> Option<Self> {
         let context = context?;
@@ -57,8 +59,14 @@ impl Character {
             "unfamiliar" => Some(Self::Unfamiliar), "popular" => Some(Self::Popular), _ => None,
         }
     }
-    fn familiar_share(self) -> f64 {
-        match self { Self::Favorite => 0.6, Self::Unfamiliar => 0.0, _ => 0.15 }
+    pub fn familiar_share(self, mood: Mood, language_filtered: bool) -> f64 {
+        match self {
+            Self::Favorite => 0.6,
+            Self::Unfamiliar => 0.0,
+            _ if language_filtered => 0.2,
+            _ if mood != Mood::Any => 0.1,
+            _ => 0.15,
+        }
     }
 }
 
@@ -72,27 +80,58 @@ pub struct Taste {
 
 pub fn artist_key(track: &Track) -> String {
     if let Some(name) = track.artist_list.as_ref().and_then(|list| list.first()).map(|credit| credit.name.trim()).filter(|name| !name.is_empty()) {
-        return name.to_lowercase();
+        return crate::vibe_session::name_key(name);
     }
     let lower = track.artists.trim().to_lowercase();
     let mut end = lower.len();
     for separator in [", ", " & ", " feat. ", " feat ", " ft. ", " ft ", " x "] {
         if let Some(index) = lower.find(separator) { end = end.min(index); }
     }
-    lower[..end].trim().to_owned()
+    crate::vibe_session::name_key(&lower[..end])
 }
 
-pub fn is_vibe_track(track: &Track) -> bool {
-    if track.id.is_empty() || track.catalog_unavailable == Some(true)
-        || !track.duration_ms.is_finite() || !(track.duration_ms > 0.0 && track.duration_ms <= 900_000.0)
-        || !matches!(track.music_video_type.as_deref(), Some("MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"))
-        || track.artists.trim().is_empty() || track.artists.trim().eq_ignore_ascii_case("unknown artist") {
-        return false;
+pub fn track_key(id: &str) -> &str {
+    oryva_platform::catalog::youtube_video_id(id).unwrap_or(id)
+}
+
+/// A library snapshot may predate musicVideoType. Only use such a record
+/// to find a typed Music queue; never return it as a recommended song.
+pub fn is_signal(track: &Track) -> bool {
+    is_vibe_track(track) || (track.music_video_type.is_none()
+        && oryva_platform::catalog::youtube_video_id(&track.id).is_some()
+        && oryva_core::vibe::usable_metadata(track))
+}
+
+pub fn recording_key(track: &Track) -> (String, String) {
+    (artist_key(track), crate::vibe_session::name_key(&track.title))
+}
+
+/// The same draw is used for personal seeds, the three mood seeds, and the
+/// supplementary language round. Recently used seeds carry a tenth of the weight.
+pub fn pick_weighted(
+    mut pool: Vec<(&Track, f64)>, count: usize, avoid: &HashSet<String>, rng: &mut fastrand::Rng,
+) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    pool.retain(|(track, _)| seen.insert(track_key(&track.id)));
+    for (track, weight) in &mut pool {
+        if avoid.contains(track_key(&track.id)) { *weight *= 0.1; }
     }
-    let title = track.title.to_lowercase();
-    !["найкращі пісні", "найкращі хіти", "лучшие песни", "лучшие хиты", "хіти 20", "хиты 20",
-        "best songs 20", "best hits 20", "greatest hits 20", "nonstop mix", "non-stop mix"]
-        .iter().any(|fragment| title.contains(fragment))
+    let mut out = Vec::new();
+    let mut artists = HashSet::new();
+    while out.len() < count && !pool.is_empty() {
+        let total: f64 = pool.iter().map(|(_, weight)| weight.max(0.0001)).sum();
+        let mut r = rng.f64() * total;
+        let index = pool.iter().position(|(_, weight)| {
+            r -= weight.max(0.0001);
+            r <= 0.0
+        }).unwrap_or(pool.len() - 1);
+        let (track, _) = pool.remove(index);
+        let key = artist_key(track);
+        if artists.contains(&key) && pool.iter().any(|(t, _)| !artists.contains(&artist_key(t))) { continue; }
+        artists.insert(key);
+        out.push(track.clone());
+    }
+    out
 }
 
 impl Taste {
@@ -101,12 +140,17 @@ impl Taste {
         let mut positions = HashMap::<String, usize>::new();
         let mut bump = |taste: &mut Self, track: &Track, weight: f64| {
             if track.id.is_empty() { return; }
-            taste.known.insert(track.id.clone());
+            let id = track_key(&track.id);
+            taste.known.insert(id.into());
             let artist = artist_key(track);
             if !artist.is_empty() && artist != "unknown" { *taste.artists.entry(artist).or_default() += weight; }
-            if let Some(&index) = positions.get(&track.id) { taste.seeds[index].1 += weight; }
+            if let Some(&index) = positions.get(id) {
+                let (seed, total) = &mut taste.seeds[index];
+                *total += weight;
+                if seed.music_video_type.is_none() && track.music_video_type.is_some() { seed.clone_from(track); }
+            }
             else {
-                positions.insert(track.id.clone(), taste.seeds.len());
+                positions.insert(id.into(), taste.seeds.len());
                 taste.seeds.push((track.clone(), weight));
             }
         };
@@ -114,18 +158,18 @@ impl Taste {
         for (i, track) in history.iter().take(200).enumerate() { bump(&mut taste, track, 1.5 * (-(i as f64) / 60.0).exp()); }
         for track in session_liked { bump(&mut taste, track, 6.0); }
         for track in session_skipped {
-            taste.known.insert(track.id.clone());
+            let id = track_key(&track.id);
+            taste.known.insert(id.into());
             let artist = artist_key(track);
             if !artist.is_empty() { *taste.artists.entry(artist).or_default() -= 2.0; }
-            if let Some(&index) = positions.get(&track.id) { taste.seeds[index].1 = 0.0; }
+            if let Some(&index) = positions.get(id) { taste.seeds[index].1 = 0.0; }
         }
         taste.seeds.retain(|(_, weight)| *weight > 0.0);
         taste.seeds.sort_by(|a, b| b.1.total_cmp(&a.1));
-        // A large library for one artist must not dilute another artist's
-        // early-skip signal. Normalize positive evidence separately, once.
+        // Electron's affinity() uses the same denominator for likes and skips.
         let top = taste.artists.values().copied().fold(1.0, f64::max);
         for weight in taste.artists.values_mut() {
-            *weight = if *weight < 0.0 { (*weight / 2.0).max(-1.0) } else { *weight / top };
+            *weight = (*weight / top).clamp(-1., 1.);
         }
         taste
     }
@@ -133,7 +177,7 @@ impl Taste {
     pub fn downrank(&mut self, tracks: &HashSet<String>, artists: &HashSet<String>) {
         self.less_tracks.clone_from(tracks);
         for artist in artists { self.artists.insert(artist.clone(), -1.0); }
-        self.seeds.retain(|(t, _)| !tracks.contains(&t.id));
+        self.seeds.retain(|(t, _)| !tracks.contains(track_key(&t.id)));
         for (track, weight) in &mut self.seeds {
             if artists.contains(&artist_key(track)) { *weight *= 0.1; }
         }
@@ -143,91 +187,70 @@ impl Taste {
         self.artists.get(&artist_key(track)).copied().unwrap_or_default()
     }
 
-    pub fn seeds(&self, popular: &[Track], character: Character, use_pool: bool, avoid: &HashSet<String>, rng: &mut fastrand::Rng) -> Vec<Track> {
-        let from_pool = !popular.is_empty() && (use_pool || character == Character::Popular || self.seeds.is_empty());
-        let mut pool: Vec<_> = if from_pool {
-            popular.iter().filter(|track| is_vibe_track(track) && !self.less_tracks.contains(&track.id))
-                .map(|track| {
-                    let affinity = self.affinity(track);
-                    let weight = if affinity < 0.0 { 0.025 } else { 0.25 + 4.0 * affinity };
-                    (track.clone(), weight)
-                }).collect()
+    pub fn has_seeds(&self) -> bool { !self.seeds.is_empty() }
+
+    pub fn unfamiliar(&self, track: &Track) -> bool {
+        !self.known.contains(track_key(&track.id)) && self.affinity(track) <= 0.0
+    }
+
+    pub fn seeds(&self, source: &[Track], from_pool: bool, language: bool, avoid: &HashSet<String>, rng: &mut fastrand::Rng) -> Vec<Track> {
+        let pool: Vec<_> = if from_pool || self.seeds.is_empty() {
+            source.iter().filter(|t| is_vibe_track(t) && !self.less_tracks.contains(track_key(&t.id)))
+                .map(|track| (track, if from_pool { 0.25 + 4.0 * self.affinity(track).max(0.0) } else { 1.0 }))
+                .collect()
         } else {
-            self.seeds.iter().filter(|(track, _)| is_vibe_track(track)).take(250).cloned().collect()
+            self.seeds.iter().take(250).map(|(t, w)| (t, *w)).collect()
         };
-        let mut seen = HashSet::new();
-        pool.retain(|(track, _)| seen.insert(track.id.clone()));
-        for (track, weight) in &mut pool { if avoid.contains(&track.id) { *weight *= 0.1; } }
-        let mut out = Vec::new();
-        let mut artists = HashSet::new();
-        // Reserve a personal match before the other draws so the four radio
-        // requests stay distinct even when the pool has just one known song.
-        if from_pool {
-            let personal: HashSet<_> = self.seeds.iter().map(|(track, _)| &track.id).collect();
-            let matches: Vec<_> = pool.iter().enumerate()
-                .filter(|(_, (track, _))| !avoid.contains(&track.id)
-                    && personal.contains(&track.id) && self.affinity(track) > 0.0)
-                .map(|(index, _)| index).collect();
-            if !matches.is_empty() {
-                let (track, _) = pool.remove(matches[rng.usize(..matches.len())]);
-                artists.insert(artist_key(&track));
-                out.push(track);
-            }
-        }
-        while out.len() < 4 && !pool.is_empty() {
-            let total: f64 = pool.iter().map(|(_, weight)| weight.max(0.0001)).sum();
-            let mut r = rng.f64() * total;
-            let index = pool.iter().position(|(_, weight)| { r -= weight.max(0.0001); r <= 0.0 }).unwrap_or(pool.len() - 1);
-            let (track, _) = pool.remove(index);
-            let key = artist_key(&track);
-            if artists.contains(&key) && pool.iter().any(|(t, _)| !artists.contains(&artist_key(t))) { continue; }
-            artists.insert(key);
-            out.push(track);
+        let mut out = if from_pool {
+            let personal: HashSet<_> = self.seeds.iter().map(|(track, _)| track_key(&track.id)).collect();
+            let matches: Vec<_> = pool.iter().filter(|(t, _)| personal.contains(track_key(&t.id))
+                && !avoid.contains(track_key(&t.id)) && self.affinity(t) > 0.0).map(|(t, _)| (*t, 1.)).collect();
+            let mut reserved = pick_weighted(matches, 1, avoid, rng);
+            let remaining = pool.iter().copied().filter(|(t, _)| reserved.first().is_none_or(|s| s.id != t.id)).collect();
+            let mut three = pick_weighted(remaining, 3, avoid, rng);
+            three.append(&mut reserved);
+            three
+        } else {
+            pick_weighted(pool.clone(), 4, avoid, rng)
+        };
+        if language && out.len() < 6 {
+            let more = pool.into_iter().filter(|(t, _)| !out.iter().any(|seed| seed.id == t.id))
+                .map(|(t, _)| (t, 1.)).collect();
+            out.extend(pick_weighted(more, 6 - out.len(), avoid, rng));
         }
         out
     }
 
-    pub fn select(&self, candidates: Vec<Track>, character: Character, count: usize, exclude: &HashSet<String>, mood_ids: &HashSet<String>, language_filtered: bool, rng: &mut fastrand::Rng) -> Vec<Track> {
+    pub fn select(&self, candidates: Vec<Track>, character: Character, count: usize, exclude: &HashSet<String>, mood_ids: &HashSet<String>, familiar_share: f64, rng: &mut fastrand::Rng) -> Vec<Track> {
         let mut seen = HashSet::new();
+        let mut recordings = HashSet::new();
         let mut fresh = Vec::new();
         let mut familiar = Vec::new();
         for track in candidates {
-            if !is_vibe_track(&track) || exclude.contains(&track.id) || !seen.insert(track.id.clone()) { continue; }
+            let id = track_key(&track.id);
+            if !is_vibe_track(&track) || exclude.contains(id) || !seen.insert(id.to_owned())
+                || !recordings.insert(recording_key(&track)) { continue; }
             let artist = artist_key(&track);
             let affinity = self.artists.get(&artist).copied().unwrap_or_default();
-            if character == Character::Unfamiliar && (self.known.contains(&track.id) || affinity > 0.0) { continue; }
-            let score = affinity * 0.6 - (if self.less_tracks.contains(&track.id) { 2.0 } else { 0.0 }) + (if mood_ids.contains(&track.id) { 0.8 } else { 0.0 }) + rng.f64() * 0.7;
-            let pool = if self.known.contains(&track.id) { &mut familiar } else { &mut fresh };
+            if character == Character::Unfamiliar && (self.known.contains(id) || affinity > 0.0) { continue; }
+            let score = affinity * 0.6 - (if self.less_tracks.contains(id) { 2.0 } else { 0.0 }) + (if mood_ids.contains(id) { 0.8 } else { 0.0 }) + rng.f64() * 0.7;
+            let pool = if self.known.contains(id) { &mut familiar } else { &mut fresh };
             pool.push((track, score, artist));
         }
         fresh.sort_by(|a, b| b.1.total_cmp(&a.1));
         familiar.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let slots = ((count as f64 * (if language_filtered && character != Character::Favorite && character != Character::Unfamiliar { 0.2 } else if character == Character::Default && !mood_ids.is_empty() { 0.1 } else { character.familiar_share() })).round() as usize).min(familiar.len());
-        // Space familiar tracks throughout the batch. Look beyond the score
-        // cutoff for a different artist before accepting a consecutive repeat.
-        let total = count.min(fresh.len() + familiar.len());
-        let familiar_count = slots.max(total.saturating_sub(fresh.len()));
-        let mut remaining = familiar_count;
-        let mut out = Vec::with_capacity(total);
+        let slots = ((count as f64 * familiar_share).round() as usize).min(familiar.len());
+        // selectFresh fixes the membership before spreading artists. A lower
+        // ranked song cannot displace a pick just to break a run.
+        fresh.truncate(count - slots);
+        fresh.extend(familiar.into_iter().take(count - fresh.len()));
+        let mut out = Vec::with_capacity(fresh.len());
         let mut last = String::new();
-        for i in 1..=total {
-            let due = i * familiar_count / total > familiar_count - remaining;
-            let fresh_index = fresh.iter().position(|t| t.2 != last);
-            let familiar_index = familiar.iter().position(|t| t.2 != last);
-            let take_familiar = match (fresh_index, familiar_index) {
-                _ if remaining == 0 => false,
-                _ if remaining == total - i + 1 => true,
-                (Some(_), None) => false,
-                (None, Some(_)) => true,
-                _ => due,
-            };
-            let (mut track, _, artist) = if take_familiar {
-                remaining -= 1;
-                familiar.remove(familiar_index.unwrap_or(0))
-            } else {
-                fresh.remove(fresh_index.unwrap_or(0))
-            };
+        while !fresh.is_empty() {
+            let index = fresh.iter().position(|t| t.2 != last).unwrap_or(0);
+            let (mut track, _, artist) = fresh.remove(index);
             last = artist;
+            track.queued_by_user = None;
             track.recommended = Some(true);
             out.push(track);
         }
@@ -253,7 +276,7 @@ mod tests {
         assert_eq!(taste.affinity(&b), -1.0);
         assert!(!taste.seeds.iter().any(|(t, _)| t.id == a.id));
         assert!(taste.seeds.iter().any(|(t, _)| t.id == c.id));
-        let ranked = taste.select(vec![a,b,c], Character::Default, 3, &HashSet::new(), &HashSet::new(), false, &mut fastrand::Rng::with_seed(19));
+        let ranked = taste.select(vec![a,b,c], Character::Default, 3, &HashSet::new(), &HashSet::new(), 0.15, &mut fastrand::Rng::with_seed(19));
         assert_eq!(ranked.len(), 3);
         assert_eq!(ranked[0].id, "c");
         assert_eq!(ranked[2].id, "a");
@@ -281,36 +304,34 @@ mod tests {
         candidates.push(video);
         let excluded = HashSet::from(["new1".into()]);
         let mut rng = fastrand::Rng::with_seed(42);
-        let batch = taste.select(candidates.clone(), Character::Default, 20, &excluded, &HashSet::new(), false, &mut rng);
+        let batch = taste.select(candidates.clone(), Character::Default, 20, &excluded, &HashSet::new(), 0.15, &mut rng);
         assert_eq!(batch.len(), 20);
         assert_eq!(batch.iter().filter(|track| taste.known.contains(&track.id)).count(), 3);
         assert_eq!(batch.iter().map(|track| &track.id).collect::<HashSet<_>>().len(), 20);
         assert!(batch.iter().all(|track| track.id != "video" && track.id != "new1" && track.recommended == Some(true)));
-        let unseen = taste.select(candidates, Character::Unfamiliar, 20, &excluded, &HashSet::new(), false, &mut rng);
+        let unseen = taste.select(candidates, Character::Unfamiliar, 20, &excluded, &HashSet::new(), 0., &mut rng);
         assert!(unseen.iter().all(|track| taste.affinity(track) <= 0.0 && !taste.known.contains(&track.id)));
     }
 
     #[test]
-    fn heavy_listener_skips_still_demote_other_songs_by_the_same_artist() {
+    fn skips_use_the_same_artist_scale_as_likes_in_electron() {
         let likes = vec![song("favorite", "Favorite"); 200];
         let taste = Taste::build(&likes, &[], &[], &[song("skip", "Skipped")]);
-        let mut rng = fastrand::Rng::with_seed(19);
-        let mut neutral_wins = 0;
-        for _ in 0..100 {
-            let batch = taste.select(vec![song("other", "Skipped"), song("new", "Neutral")],
-                Character::Default, 1, &HashSet::new(), &HashSet::new(), false, &mut rng);
-            neutral_wins += usize::from(batch[0].id == "new");
-        }
-        assert!(neutral_wins >= 90);
+        let affinity = taste.affinity(&song("other", "Skipped"));
+        assert!(affinity < taste.affinity(&song("new", "Neutral")));
+        assert!((affinity - (-2.0 / 500.5)).abs() < 1e-10);
     }
 
     #[test]
-    fn diverse_candidates_beyond_cutoff_break_up_a_dominant_artist() {
+    fn spread_only_reorders_the_selected_tracks_like_electron() {
         let taste = Taste::build(&[song("like", "A")], &[], &[], &[]);
         let candidates = vec![song("a1", "A"), song("a2", "A"), song("a3", "A"), song("b", "B")];
         let mood = HashSet::from(["a1".into(), "a2".into(), "a3".into()]);
-        let batch = taste.select(candidates, Character::Default, 3, &HashSet::new(), &mood,
-            false, &mut fastrand::Rng::with_seed(33));
+        let batch = taste.select(candidates.clone(), Character::Default, 3, &HashSet::new(), &mood,
+            0.1, &mut fastrand::Rng::with_seed(33));
+        assert!(batch.iter().all(|track| track.artists == "A"));
+        let batch = taste.select(candidates, Character::Default, 4, &HashSet::new(), &mood,
+            0.1, &mut fastrand::Rng::with_seed(33));
         assert_eq!(batch[1].id, "b");
     }
 
@@ -319,7 +340,7 @@ mod tests {
         let taste = Taste::default();
         let candidates = vec![song("plain", "A"), song("mood", "B")];
         let batch = taste.select(candidates, Character::Default, 1, &HashSet::new(),
-            &HashSet::from(["mood".into()]), false, &mut fastrand::Rng::with_seed(11));
+            &HashSet::from(["mood".into()]), 0.1, &mut fastrand::Rng::with_seed(11));
         assert_eq!(batch[0].id, "mood");
     }
 
@@ -341,7 +362,7 @@ mod tests {
         let avoid = HashSet::from(["recent".into()]);
         let mut rng = fastrand::Rng::with_seed(73);
         for _ in 0..20 {
-            let seeds = taste.seeds(&pool, Character::Default, true, &avoid, &mut rng);
+            let seeds = taste.seeds(&pool, true, false, &avoid, &mut rng);
             assert!(seeds.iter().any(|t| t.id == "match"));
             assert!(seeds.iter().all(|t| t.id != "less"));
             assert_eq!(seeds.iter().map(|t| &t.id).collect::<HashSet<_>>().len(), 4);
@@ -352,8 +373,52 @@ mod tests {
     fn seeds_prefer_distinct_artists() {
         let songs = vec![song("a", "A"), song("b", "A"), song("c", "B"), song("d", "C"), song("e", "D")];
         let taste = Taste::build(&songs, &[], &[], &[]);
-        let seeds = taste.seeds(&[], Character::Default, false, &HashSet::new(), &mut fastrand::Rng::with_seed(7));
+        let seeds = taste.seeds(&[], false, false, &HashSet::new(), &mut fastrand::Rng::with_seed(7));
         assert_eq!(seeds.len(), 4);
         assert_eq!(seeds.iter().map(artist_key).collect::<HashSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn familiar_limits_match_electron_for_every_combination() {
+        for (mood, language, ordinary) in [
+            (Mood::Any, false, 0.15), (Mood::Calm, false, 0.1),
+            (Mood::Any, true, 0.2), (Mood::Sad, true, 0.2),
+        ] {
+            assert_eq!(Character::Favorite.familiar_share(mood, language), 0.6);
+            assert_eq!(Character::Unfamiliar.familiar_share(mood, language), 0.0);
+            assert_eq!(Character::Popular.familiar_share(mood, language), ordinary);
+            assert_eq!(Character::Default.familiar_share(mood, language), ordinary);
+        }
+    }
+
+    #[test]
+    fn language_samples_six_distinct_seeds_and_context_restarts_are_distinct() {
+        let songs: Vec<_> = (0..20).map(|i| song(&format!("t{i}"), &format!("A{i}"))).collect();
+        let mut rng = fastrand::Rng::with_seed(73);
+        for (pool, size) in [(true, 3), (false, 4)] {
+            let taste = if pool { Taste::default() } else { Taste::build(&songs, &[], &[], &[]) };
+            assert_eq!(taste.seeds(&songs, pool, false, &HashSet::new(), &mut rng).len(), size);
+            let seeds = taste.seeds(&songs, pool, true, &HashSet::new(), &mut rng);
+            assert_eq!(seeds.iter().map(|t| &t.id).collect::<HashSet<_>>().len(), 6);
+        }
+        let start = || Character::Default.context(Mood::Calm, Default::default());
+        assert_ne!(start(), start());
+        assert_eq!(Character::from_context(Some("radio:vibe:-:-:-:native")), Some(Character::Default));
+    }
+
+    #[test]
+    fn duplicate_releases_and_provider_aliases_do_not_repeat() {
+        let mut a = song("fixture0001", "Café");
+        a.queued_by_user = Some(true);
+        let mut b = a.clone();
+        b.id = "fixture0002".into();
+        b.artists = " CAFE\u{301}".into();
+        let mut alias = a.clone();
+        alias.id = "yt:fixture0001".into();
+        alias.title = "Translated name".into();
+        let batch = Taste::default().select(vec![a, b, alias], Character::Default, 20,
+            &HashSet::new(), &HashSet::new(), 0.15, &mut fastrand::Rng::with_seed(14));
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].queued_by_user, None);
     }
 }

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor-slint-skia"]
 members = [
     "oryva-core",
     "oryva-storage",
@@ -19,3 +20,7 @@ serde_json = "1"
 thiserror = "1"
 tracing = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[patch.crates-io]
+# Slint 1.19.1 with Android status and tab bar backdrop masks (see draw_backdrop_blur).
+i-slint-renderer-skia = { path = "vendor-slint-skia" }

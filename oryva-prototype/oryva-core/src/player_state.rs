@@ -168,6 +168,7 @@ pub struct Preferences {
     pub theme_preset: String,
     pub custom_color: String,
     pub overlay: OverlayPreferences,
+    pub close_to_tray: bool,
     pub show_liked_collection: bool,
     pub show_cached_collection: bool,
     pub show_local_collection: bool,
@@ -229,6 +230,7 @@ impl Default for Preferences {
             custom_color: "#9288ad".into(),
             overlay: OverlayPreferences::default(),
             show_liked_collection: true,
+            close_to_tray: true,
             show_cached_collection: true,
             show_local_collection: true,
             hide_yandex_imports: false,
@@ -494,12 +496,16 @@ impl PlayerState {
         }
     }
 
-    pub fn seek(&mut self, requested_ms: f64) -> PlayerEffect {
-        let duration = if self.duration_ms != 0.0 {
+    pub fn timeline_duration_ms(&self) -> f64 {
+        if self.duration_ms > 0.0 {
             self.duration_ms
         } else {
-            self.queue.current().map_or(0.0, |track| track.duration_ms)
-        };
+            self.queue.current().map_or(0.0, |track| track.duration_ms.max(0.0))
+        }
+    }
+
+    pub fn seek(&mut self, requested_ms: f64) -> PlayerEffect {
+        let duration = self.timeline_duration_ms();
         let upper = if duration == 0.0 {
             requested_ms
         } else {
@@ -584,6 +590,20 @@ mod transport_tests {
         let prefs: Preferences = serde_json::from_str(r#"{"trackDoubleClickBehavior":"queue"}"#).unwrap();
         assert_eq!(prefs.track_double_click_behavior, "queue");
         assert_eq!(serde_json::to_value(prefs).unwrap()["trackDoubleClickBehavior"], "queue");
+    }
+
+    #[test]
+    fn timeline_uses_track_until_audio_reports_duration() {
+        let track = Track { id: "track".into(), duration_ms: 200_000., ..Track::default() };
+        let mut player = PlayerState {
+            queue: PlaybackQueue::from_selection(vec![track], 0).unwrap(),
+            position_ms: 50_000.,
+            ..PlayerState::default()
+        };
+        assert_eq!(player.position_ms / player.timeline_duration_ms(), 0.25);
+        assert!(matches!(player.seek(220_000.), PlayerEffect::Seek(ms) if ms == 200_000.));
+        player.duration_ms = 210_000.;
+        assert_eq!(player.timeline_duration_ms(), 210_000.);
     }
 
     #[test]

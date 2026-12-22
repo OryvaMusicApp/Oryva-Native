@@ -1,0 +1,9 @@
+<resources>
+    <string name="media_more">More controls</string>
+    <string name="media_speed">Playback speed</string>
+    <string name="repeat_off">Repeat off</string>
+    <string name="repeat_all">Repeat all</string>
+    <string name="repeat_one">Repeat one</string>
+    <string name="add_favorite">Add to favorites</string>
+    <string name="remove_favorite">Remove from favorites</string>
+</resources>

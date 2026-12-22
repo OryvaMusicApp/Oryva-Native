@@ -141,6 +141,35 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_theme(), 2, "theme menu did not select Violet");
             }
             5 => {
+                #[cfg(any(target_os = "linux", windows))]
+                {
+                    click(window, left + 222.0, top + 34.0);
+                    window.dispatch_event(WindowEvent::KeyPressed { text: "Minimize to tray".into() });
+                    assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
+                    assert!(!settings.get_tray_available());
+                    #[cfg(target_os = "linux")]
+                    {
+                        let clicked = Rc::new(std::cell::Cell::new(false));
+                        let seen = clicked.clone();
+                        settings.on_open_tray_help(move || seen.set(true));
+                        settings.set_gnome_tray(true);
+                        click(window, right - 110.0, top + 182.0);
+                        assert!(clicked.get(), "GNOME extension link must receive pointer clicks");
+                        settings.set_gnome_tray(false);
+                        clicked.set(false);
+                        click(window, right - 110.0, top + 182.0);
+                        assert!(!clicked.get(), "GNOME help must be hidden on other desktops");
+                    }
+                    assert!(settings.get_close_to_tray());
+                    click(window, right - 64.0, top + 124.0);
+                    assert!(settings.get_close_to_tray(), "unavailable tray must preserve the preference");
+                    settings.set_tray_available(true);
+                    click(window, right - 64.0, top + 124.0);
+                    assert!(!settings.get_close_to_tray(), "available tray must allow disabling");
+                    settings.set_tray_available(false);
+                    click(window, right - 64.0, top + 124.0);
+                    assert!(!settings.get_close_to_tray(), "cannot enable an unavailable tray");
+                }
                 click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Liked Songs".into() });
                 assert_eq!(settings.get_theme_entries().row_count(), 0);
@@ -325,6 +354,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(prefs.logout_youtube);
                 assert_eq!(prefs.overlay_shortcuts["focusMainWindow"].key, "q");
                 assert!(!prefs.show_liked_collection);
+                #[cfg(any(target_os = "linux", windows))]
+                assert!(!prefs.close_to_tray);
                 assert!(prefs.is_eq_enabled);
                 assert_eq!(prefs.volume_shortcut_step, 10);
                 assert!(!prefs.volume_shortcut_repeats);
@@ -1662,7 +1693,7 @@ pub fn start_home(ui: &MainWindow) -> Timer {
             }
             24 => {
                 let visible = ui.invoke_search_display_rows(ui.get_search_model(), app.get_search_collections(),
-                    app.get_search_active_filter(), ui.global::<crate::Language>().get_selected(), app.get_search_prefix(), app.get_search_text());
+                    app.get_search_active_filter(), ui.global::<crate::Language>().get_selected(), app.get_search_prefix(), app.get_search_text(), ui.get_mobile());
                 let ids: Vec<_> = visible.iter().filter(|row| row.kind == crate::SearchDisplayKind::Collection)
                     .map(|row| row.collection.id.to_string()).collect();
                 assert_eq!(ids, ["first", "second"], "grouped collections must have distinct rows in catalog order");
@@ -2255,6 +2286,8 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
         }
         match step {
             0 if window.is_visible() && window.size().width > 0 => {
+                #[cfg(windows)]
+                assert_window_corners(window);
                 shell.invoke_window_action(1);
                 step = 1;
             }
@@ -2263,6 +2296,8 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
                 step = 2;
             }
             2 if !window.is_maximized() && !shell.get_maximized() && !shell.get_edge_to_edge() && window.is_visible() => {
+                #[cfg(windows)]
+                assert_window_corners(window);
                 println!("WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true");
                 let _ = slint::quit_event_loop();
                 step = 3;
@@ -2273,6 +2308,15 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
     timer
 }
 
+
+#[cfg(windows)]
+fn assert_window_corners(window: &Window) {
+    use slint::winit_030::WinitWindowAccessor;
+    if window.with_winit_window(crate::window_region::corners_clipped) != Some(true) {
+        eprintln!("WINDOW_STATE_SMOKE_FAIL invalid native window corners");
+        std::process::exit(1);
+    }
+}
 
 /// Read-only production account smoke. Never print credentials or account data.
 /// A dedicated runner profile is mandatory; no playback, likes or shares are written.
@@ -2466,6 +2510,79 @@ mod menu_tests {
             frame(32);
             frame(300)
         }
+    }
+
+    #[test]
+    fn mobile_history_continued_swipe_removes_only_on_release() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        let app = ui.global::<App>();
+        app.set_search_history(slint::ModelRc::new(slint::VecModel::from(vec![crate::SearchHistoryRow {
+            key: "query:fixture".into(), title: "fixture".into(), ..Default::default()
+        }])));
+        app.set_search_history_height(46.0);
+        let removed = Rc::new(RefCell::new(Vec::new()));
+        app.on_remove_search_item({
+            let removed = removed.clone();
+            move |key| removed.borrow_mut().push(key.to_string())
+        });
+        ui.show().unwrap();
+        ui.global::<Shell>().set_search_open(true);
+        clock.settled_frame(&ui);
+        let swipe = |distance: f32| {
+            let button = PointerEventButton::Left;
+            let position = LogicalPosition::new(260., 180.);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            let position = LogicalPosition::new(260. - distance, 180.);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            assert!(removed.borrow().is_empty());
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            assert!(removed.borrow().is_empty());
+            clock.settled_frame(&ui);
+        };
+        swipe(60.);
+        assert!(removed.borrow().is_empty());
+        swipe(100.);
+        assert_eq!(&*removed.borrow(), &["query:fixture"]);
+        removed.borrow_mut().clear();
+        swipe(180.);
+        assert_eq!(&*removed.borrow(), &["query:fixture"]);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn tray_close_hides_and_panel_loss_restores_the_window() {
+        let clock = SnapshotClock::default();
+        slint::platform::set_platform(Box::new(clock.clone())).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let settings = ui.global::<crate::Settings>();
+        settings.set_close_to_tray(true);
+        let online = Rc::new(Cell::new(true));
+        let _timer = crate::tray::install_with(&ui, {
+            let online = online.clone();
+            move |_, _| online.get()
+        });
+        let tick = || {
+            clock.0.set(clock.0.get() + Duration::from_millis(200));
+            slint::platform::update_timers_and_animations();
+        };
+        ui.show().unwrap();
+        tick();
+        assert!(settings.get_tray_available());
+        assert!(settings.invoke_close_main_window());
+        assert!(!ui.window().is_visible());
+        online.set(false);
+        tick();
+        assert!(ui.window().is_visible());
+        assert!(!settings.get_tray_available());
+        online.set(true);
+        tick();
+        ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert!(!ui.window().is_visible());
     }
 
     #[test]

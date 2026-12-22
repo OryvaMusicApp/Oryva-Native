@@ -15,13 +15,14 @@ pub const HOME_FEED_COUNT: usize = 3;
 const MAX_SEARCH_JOBS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SearchFilter { All, Users, Library, Songs, Youtube, SoundCloud, Artists, Albums, Playlists }
+pub enum SearchFilter { All, Users, Library, Songs, Youtube, SoundCloud, Artists, Albums, Playlists, Audius }
 impl SearchFilter {
     pub fn from_index(index: i32, query: &str) -> Self {
         if query.trim_start().starts_with('@') { return Self::Users; }
         match index {
             1 => Self::Users, 2 => Self::Library, 3 => Self::Songs, 4 => Self::Youtube,
             5 => Self::SoundCloud, 6 => Self::Artists, 7 => Self::Albums, 8 => Self::Playlists,
+            9 => Self::Audius,
             _ => Self::All,
         }
     }
@@ -91,6 +92,7 @@ fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter
         },
         SearchFilter::Youtube => Search::catalog(catalog.search_youtube(query)),
         SearchFilter::SoundCloud => Search::catalog(catalog.search_soundcloud(query).map(|tracks| (tracks, Vec::new()))),
+        SearchFilter::Audius => Search::catalog(catalog.search_audius(query).map(|tracks| (tracks, Vec::new()))),
         SearchFilter::Artists | SearchFilter::Albums | SearchFilter::Playlists => {
             let kind = match filter { SearchFilter::Artists => "artist", SearchFilter::Albums => "album", _ => "playlist" };
             Search::catalog(catalog.search_typed_collections(query, kind).map(|collections| (Vec::new(), collections)))
@@ -138,9 +140,14 @@ fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter
     let _ = send.send(result);
 }
 
+pub enum HomeUpdate {
+    Chart(Feed, Result<Vec<ChartEntry>, String>),
+    Artwork(Vec<(String, String)>),
+}
+
 pub struct Fetches {
     catalog: Catalog,
-    home: Receiver<(Feed, Result<Vec<ChartEntry>, String>)>,
+    home: Receiver<HomeUpdate>,
     search: Vec<SearchJob>,
     pending: Option<(String, String, SearchFilter, Instant)>,
     revision: u64,
@@ -159,7 +166,14 @@ impl Fetches {
                     Feed::Trending => client.trending().map(|tracks| tracks.into_iter()
                         .map(|track| ChartEntry { track, played_duration_ms: None }).collect()),
                 };
-                let _ = sender.send((feed, result));
+                let missing: Vec<u64> = result.iter().flatten()
+                    .filter(|entry| entry.track.cover_url.is_empty())
+                    .filter_map(|entry| entry.track.id.strip_prefix("sc:")?.parse().ok())
+                    .collect();
+                // Publish the chart before the optional provider lookup.
+                if sender.send(HomeUpdate::Chart(feed, result)).is_ok() && !missing.is_empty() {
+                    let _ = sender.send(HomeUpdate::Artwork(client.soundcloud_chart_artwork(&missing)));
+                }
             });
         }
         Self {
@@ -171,7 +185,7 @@ impl Fetches {
         }
     }
 
-    pub fn next_feed(&self) -> Option<(Feed, Result<Vec<ChartEntry>, String>)> {
+    pub fn next_feed(&self) -> Option<HomeUpdate> {
         self.home.try_recv().ok()
     }
 
@@ -216,6 +230,7 @@ mod search_tests {
         assert!(SearchFilter::from_index(2, "Song").local());
         assert!(!SearchFilter::from_index(5, "Song").local());
         assert_eq!(SearchFilter::from_index(8, "List").index(), 8);
+        assert_eq!(SearchFilter::from_index(9, "Song").index(), 9);
     }
 }
 

@@ -1,13 +1,21 @@
 package app.oryva;
 
+import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Bitmap;
+import java.nio.ByteBuffer;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
+import android.media.VolumeProvider;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Build;
@@ -17,14 +25,95 @@ import android.view.KeyEvent;
 
 // One instance per Rust UI lifetime. Do not retain the Activity or its account.
 final class PlaybackControls extends MediaSession.Callback {
+    // Android removes the service notification asynchronously on stopService.
+    // Use a separate ID so that removal cannot also erase the paused session.
+    private static final int SESSION_ID = 1004;
     private final Context context;
     private final AudioManager audio;
     private final MediaSession session;
     private final AudioFocusRequest focus;
+    private final AudioAttributes attributes;
+    private VolumeProvider remoteVolume;
     private final Handler main = new Handler(Looper.getMainLooper());
     private boolean listening, closed;
+    private final NotificationManager notifications;
+    private final PendingIntent open;
+    private final int icon;
+    private int lastState;
+    private boolean lastRemote;
     private String title, artist;
     private long duration;
+    private Bitmap artwork;
+    private int favorite = -1;
+    static final String FAVORITE = "app.oryva.FAVORITE";
+    static final String MORE = "app.oryva.MORE";
+    static final String REPEAT = "app.oryva.REPEAT";
+    static final String SPEED = "app.oryva.SPEED";
+    private int repeatMode = -1, rate = 100;
+    private boolean expanded;
+    private PlaybackState transport;
+    private final Runnable collapse = () -> {
+        synchronized (PlaybackControls.this) {
+            if (!closed && expanded && transport != null) {
+                expanded = false;
+                refreshActions();
+            }
+        }
+    };
+
+    private int drawable(String name) {
+        return context.getResources().getIdentifier(name, "drawable", context.getPackageName());
+    }
+
+    private String label(String name) {
+        return context.getString(context.getResources().getIdentifier(name, "string", context.getPackageName()));
+    }
+
+    private int heartIcon() {
+        return drawable(favorite == 1 ? "heart_full" : "heart_outline");
+    }
+
+    private String heartLabel() {
+        return label(favorite == 1 ? "remove_favorite" : "add_favorite");
+    }
+
+    // Both MediaSession (Android 13+) and legacy notifications have two
+    // extra slots after previous/play/next. Keep their actions identical.
+    private void extras(PlaybackState.Builder playback, Notification.Builder notification) {
+        boolean menu = favorite >= 0 && repeatMode >= 0;
+        if (menu && !expanded) {
+            extra(playback, notification, FAVORITE, KeyEvent.KEYCODE_BOOKMARK, heartLabel(), heartIcon());
+            extra(playback, notification, MORE, -3, label("media_more"), drawable("media_more"));
+            return;
+        }
+        if (repeatMode >= 0) {
+            String mode = repeatMode == 0 ? "repeat_off" : repeatMode == 1 ? "repeat_all" : "repeat_one";
+            extra(playback, notification, REPEAT, -1, label(mode), drawable(mode));
+        } else if (favorite >= 0) {
+            extra(playback, notification, FAVORITE, KeyEvent.KEYCODE_BOOKMARK, heartLabel(), heartIcon());
+        }
+        int icon = drawable("rate_" + rate);
+        extra(playback, notification, SPEED, -2, label("media_speed") + " " + (rate / 100f) + "×",
+            icon == 0 ? drawable("rate_other") : icon);
+    }
+
+    private void extra(PlaybackState.Builder playback, Notification.Builder notification,
+                       String id, int key, String name, int icon) {
+        if (playback != null) playback.addCustomAction(id, name, icon);
+        if (notification != null) notification.addAction(action(key, icon, name));
+    }
+
+    private void publishTransport() {
+        // Copy the original timestamp, so opening the controls cannot rewind the seek bar.
+        PlaybackState.Builder builder = new PlaybackState.Builder(transport);
+        extras(builder, null);
+        session.setPlaybackState(builder.build());
+    }
+
+    private void refreshActions() {
+        publishTransport();
+        show(lastState == PlaybackState.STATE_PLAYING || lastState == PlaybackState.STATE_BUFFERING, lastRemote);
+    }
 
     private native void command(int key, long position);
 
@@ -32,8 +121,16 @@ final class PlaybackControls extends MediaSession.Callback {
         this.context = context;
         audio = context.getSystemService(AudioManager.class);
         session = new MediaSession(context, "Oryva");
+        notifications = context.getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel("playback", "Oryva Player", NotificationManager.IMPORTANCE_LOW));
+        notifications.createNotificationChannel(new NotificationChannel("news", "Oryva", NotificationManager.IMPORTANCE_DEFAULT));
+        icon = context.getResources().getIdentifier("ic_stat_lane", "drawable", context.getPackageName());
+        open = PendingIntent.getActivity(context, 0,
+            context.getPackageManager().getLaunchIntentForPackage(context.getPackageName()),
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        session.setSessionActivity(open);
         session.setCallback(this, main);
-        AudioAttributes attributes = new AudioAttributes.Builder()
+        attributes = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
         session.setPlaybackToLocal(attributes);
@@ -58,43 +155,191 @@ final class PlaybackControls extends MediaSession.Callback {
         audio.abandonAudioFocusRequest(focus);
     }
 
+    void requestNotifications(Activity activity) {
+        if (Build.VERSION.SDK_INT < 33 || notifications.areNotificationsEnabled()) return;
+        android.content.SharedPreferences prefs = context.getSharedPreferences("alerts", Context.MODE_PRIVATE);
+        if (prefs.getBoolean("asked", false)) return;
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            prefs.edit().putBoolean("asked", true).apply();
+            activity.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1002);
+        });
+    }
+
+    int takeShortcut() { return ShortcutActivity.pending.getAndSet(-1); }
+
+    void alert(String heading, String body, boolean release) {
+        if (!notifications.areNotificationsEnabled()) return;
+        notifications.notify(release ? 1003 : 1002, new Notification.Builder(context, "news")
+            .setSmallIcon(icon).setContentIntent(open).setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentTitle(heading).setContentText(body)
+            .setStyle(new Notification.BigTextStyle().bigText(body)).build());
+    }
+
+    private Notification.Action action(int key, int drawable, String label) {
+        Intent intent = new Intent(context, MediaAction.class)
+            .putExtra("session", session.getSessionToken()).putExtra("key", key);
+        return new Notification.Action.Builder(drawable, label, PendingIntent.getBroadcast(
+            context, key, intent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)).build();
+    }
+
+    private void stopService() {
+        if (PlaybackService.current != null) {
+            PlaybackService.current = null;
+            context.stopService(new Intent(context, PlaybackService.class));
+        }
+    }
+
+    private void show(boolean playing, boolean remote) {
+        Notification.Builder builder = new Notification.Builder(context, "playback")
+            .setSmallIcon(icon).setContentTitle(title).setContentText(artist)
+            .setContentIntent(open).setCategory(Notification.CATEGORY_TRANSPORT)
+            .setOnlyAlertOnce(true).setShowWhen(false).setOngoing(playing)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
+                .setShowActionsInCompactView(0, 1, 2))
+            .addAction(action(KeyEvent.KEYCODE_MEDIA_PREVIOUS, android.R.drawable.ic_media_previous, "Previous"))
+            .addAction(playing ? action(KeyEvent.KEYCODE_MEDIA_PAUSE, android.R.drawable.ic_media_pause, "Pause")
+                : action(KeyEvent.KEYCODE_MEDIA_PLAY, android.R.drawable.ic_media_play, "Play"))
+            .addAction(action(KeyEvent.KEYCODE_MEDIA_NEXT, android.R.drawable.ic_media_next, "Next"));
+        if (artwork != null) builder.setLargeIcon(artwork).setColorized(true);
+        extras(null, builder);
+        Notification notification = builder.build();
+        boolean foreground = playing && !remote;
+        if (foreground) {
+            notifications.cancel(SESSION_ID);
+            boolean start = PlaybackService.current == null;
+            PlaybackService.current = notification;
+            if (start) {
+                try {
+                    context.startForegroundService(new Intent(context, PlaybackService.class));
+                } catch (IllegalStateException unavailable) {
+                    PlaybackService.current = null;
+                }
+            }
+        } else {
+            stopService();
+            notifications.cancel(PlaybackService.ID);
+        }
+        notifications.notify(foreground ? PlaybackService.ID : SESSION_ID, notification);
+    }
+
+    synchronized void clear() {
+        stopService();
+        notifications.cancel(PlaybackService.ID);
+        notifications.cancel(SESSION_ID);
+        notifications.cancel(1003);
+        abandon();
+        session.setActive(false);
+        routeVolume(false, 0);
+        session.setMetadata(null);
+        session.setPlaybackState(null);
+        title = artist = null;
+        artwork = null;
+        favorite = -1;
+        main.removeCallbacks(collapse);
+        expanded = false;
+        transport = null;
+        lastState = PlaybackState.STATE_NONE;
+    }
+
+    private void routeVolume(boolean remote, int level) {
+        if (!remote) {
+            if (remoteVolume != null) {
+                remoteVolume = null;
+                session.setPlaybackToLocal(attributes);
+            }
+        } else if (remoteVolume == null) {
+            remoteVolume = new VolumeProvider(VolumeProvider.VOLUME_CONTROL_ABSOLUTE, 100, level) {
+                @Override public void onAdjustVolume(int direction) {
+                    if (direction == AudioManager.ADJUST_LOWER || direction == AudioManager.ADJUST_RAISE)
+                        onSetVolumeTo(getCurrentVolume() + 4 * direction);
+                }
+                @Override public void onSetVolumeTo(int value) {
+                    synchronized (PlaybackControls.this) {
+                        if (closed || remoteVolume != this) return;
+                        int target = Math.max(0, Math.min(100, value));
+                        setCurrentVolume(target);
+                        command(KeyEvent.KEYCODE_VOLUME_UP, target);
+                    }
+                }
+            };
+            session.setPlaybackToRemote(remoteVolume);
+        } else if (remoteVolume.getCurrentVolume() != level) {
+            remoteVolume.setCurrentVolume(level);
+        }
+    }
+
     // Called on the Slint thread; system callbacks are dispatched on the main looper.
-    synchronized boolean update(String name, String by, long length, long position, int state, float speed) {
+    synchronized boolean update(String name, String by, long length, long position, int state, float speed,
+                                boolean remote, int level, boolean resetArt, byte[] rgba, int like, int repeat) {
         boolean playing = state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING;
-        if (playing && !listening) {
+        if (playing && !remote && !listening) {
             if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false;
             IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
             if (Build.VERSION.SDK_INT >= 33)
                 context.registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
             else context.registerReceiver(noisy, filter);
             listening = true;
-        } else if (!playing) abandon();
+        } else if (!playing || remote) abandon();
         if (state == PlaybackState.STATE_NONE) {
-            session.setActive(false);
-            session.setMetadata(null);
-            session.setPlaybackState(null);
-            title = artist = null;
+            clear();
             return true;
         }
-        if (!name.equals(title) || !by.equals(artist) || duration != length) {
+        routeVolume(remote, level);
+        boolean changed = resetArt || rgba != null || !name.equals(title) || !by.equals(artist) || duration != length;
+        if (resetArt) artwork = null;
+        if (rgba != null && rgba.length == 256 * 256 * 4) {
+            artwork = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
+            artwork.copyPixelsFromBuffer(ByteBuffer.wrap(rgba));
+        }
+        boolean controlsChanged = favorite != like || repeatMode != repeat || rate != Math.round(speed * 100);
+        favorite = like;
+        repeatMode = repeat;
+        rate = Math.round(speed * 100);
+        if (resetArt || favorite < 0 || repeatMode < 0) {
+            main.removeCallbacks(collapse);
+            expanded = false;
+        }
+        if (changed) {
             title = name;
             artist = by;
             duration = length;
-            session.setMetadata(new MediaMetadata.Builder()
+            MediaMetadata.Builder metadata = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, name)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, by)
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, length).build());
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, length);
+            if (artwork != null) metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork);
+            session.setMetadata(metadata.build());
         }
         long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE |
             PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT |
             PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_STOP;
         if (length > 0) actions |= PlaybackState.ACTION_SEEK_TO;
-        session.setPlaybackState(new PlaybackState.Builder().setActions(actions)
-            .setState(state, position, state == PlaybackState.STATE_PLAYING ? speed : 0).build());
+        transport = new PlaybackState.Builder().setActions(actions)
+            .setState(state, position, state == PlaybackState.STATE_PLAYING ? speed : 0).build();
+        publishTransport();
         session.setActive(true);
+        if (changed || controlsChanged || lastState != state || lastRemote != remote) show(playing, remote);
+        lastState = state;
+        lastRemote = remote;
         return true;
     }
 
+    @Override public synchronized void onCustomAction(String action, android.os.Bundle extras) {
+        if (closed || transport == null) return;
+        if (MORE.equals(action) && favorite >= 0 && repeatMode >= 0) {
+            expanded = true;
+            refreshActions();
+        } else if (FAVORITE.equals(action) && favorite >= 0) command(KeyEvent.KEYCODE_BOOKMARK, 0);
+        else if (REPEAT.equals(action) && repeatMode >= 0) command(-1, 0);
+        else if (SPEED.equals(action)) command(-2, 0);
+        if (expanded) {
+            main.removeCallbacks(collapse);
+            main.postDelayed(collapse, 8000);
+        }
+    }
     @Override public synchronized void onPlay() { if (!closed) command(KeyEvent.KEYCODE_MEDIA_PLAY, 0); }
     @Override public synchronized void onPause() { if (!closed) command(KeyEvent.KEYCODE_MEDIA_PAUSE, 0); }
     @Override public void onStop() { onPause(); }
@@ -104,7 +349,7 @@ final class PlaybackControls extends MediaSession.Callback {
 
     synchronized void close() {
         closed = true;
-        abandon();
+        clear();
         session.release();
     }
 }

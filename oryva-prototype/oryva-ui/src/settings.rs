@@ -217,6 +217,13 @@ const PLAYBACK: &[Entry] = &[
         "Automatically pause playback when the audio output device changes.",
         "",
     ),
+    #[cfg(any(target_os = "linux", windows))]
+    (
+        SettingId::CloseToTray,
+        "Minimize to tray on close",
+        "Keep playing in the background when the system tray is available.",
+        "трей фон закрытие tray background appindicator gnome",
+    ),
 ];
 
 const APPEARANCE: &[Entry] = &[
@@ -1011,7 +1018,7 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
             || crate::locale::matches(title, query),
         SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
-        SettingId::Exclusions | SettingId::Output | SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
+        SettingId::CloseToTray | SettingId::Exclusions | SettingId::Output | SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
         | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
         | SettingId::Cached | SettingId::CacheLimit | SettingId::LocalFiles | SettingId::AudioCache => {
             matches(query, &[title, description, keywords])
@@ -1235,6 +1242,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
             .unwrap_or(2) as i32,
     );
     settings.set_show_liked(prefs.show_liked_collection);
+    settings.set_close_to_tray(prefs.close_to_tray);
     settings.set_show_cached(prefs.show_cached_collection);
     settings.set_show_local(prefs.show_local_collection);
     settings.set_hide_yandex_imports(prefs.hide_yandex_imports);
@@ -1742,6 +1750,35 @@ fn install_playback(ui: &MainWindow, state: Rc<RefCell<State>>) {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn is_gnome(desktop: &str) -> bool {
+    desktop.split(':').any(|name| name.trim().eq_ignore_ascii_case("gnome"))
+}
+
+#[cfg(target_os = "linux")]
+fn install_tray_help(ui: &MainWindow) {
+    const URL: &str = "https://extensions.gnome.org/extension/615/appindicator-support/";
+    let desktop = ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
+        .into_iter().filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.trim().is_empty()).unwrap_or_default();
+    let settings = ui.global::<Settings>();
+    settings.set_gnome_tray(is_gnome(&desktop));
+    let weak = ui.as_weak();
+    settings.on_open_tray_help(move || {
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            // Ask GNOME to dispatch HTTPS, including browsers installed via Flatpak.
+            let opened = std::process::Command::new("gio").args(["open", URL])
+                .status().is_ok_and(|status| status.success())
+                || std::process::Command::new("xdg-open").arg(URL)
+                    .status().is_ok_and(|status| status.success());
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.global::<Settings>().set_tray_help_url(if opened { "" } else { URL }.into());
+            });
+        });
+    });
+}
+
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let options = ui.global::<Settings>();
     install_playback(ui, state.clone());
@@ -1812,6 +1849,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let shortcut_feedback = Rc::new(Timer::default());
     settings.set_legacy_effects(std::env::var("ORYVA_UI_SETTINGS_RENDER").as_deref() == Ok("legacy"));
     settings.set_macos(cfg!(target_os = "macos"));
+    #[cfg(target_os = "linux")]
+    install_tray_help(ui);
     if let Some(font) = shortcut_font() {
         settings.set_ui_font(font.family.as_str().into());
     }
@@ -2079,6 +2118,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports != value,
                 crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports != value,
                 crate::SettingsToggle::Liked => prefs.show_liked_collection != value,
+                crate::SettingsToggle::CloseToTray => prefs.close_to_tray != value,
                 crate::SettingsToggle::Cached => prefs.show_cached_collection != value,
                 crate::SettingsToggle::Local => prefs.show_local_collection != value,
                 crate::SettingsToggle::RememberCategory => prefs.remember_library_category != value,
@@ -2098,6 +2138,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     }
                 }
                 crate::SettingsToggle::Liked => prefs.show_liked_collection = value,
+                crate::SettingsToggle::CloseToTray => prefs.close_to_tray = value,
                 crate::SettingsToggle::Cached => prefs.show_cached_collection = value,
                 crate::SettingsToggle::Local => prefs.show_local_collection = value,
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports = value,
@@ -2408,6 +2449,16 @@ fn show_shortcut_error(ui: &MainWindow, timer: &Timer, message: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_help_is_specific_to_gnome() {
+        assert!(super::is_gnome("GNOME"));
+        assert!(super::is_gnome("ubuntu:GNOME"));
+        assert!(super::is_gnome("gnome"));
+        for desktop in ["", "KDE", "X-Cinnamon", "Hyprland", "GNOME-Flashback:Unity"] {
+            assert!(!super::is_gnome(desktop));
+        }
+    }
     use super::*;
 
     #[test]
@@ -2444,6 +2495,11 @@ mod tests {
         assert!(matching_entries(PLAYBACK, "queue behavior").is_empty());
         assert_eq!(groups("queue behavior", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
         assert_eq!(matching_entries(APPEARANCE, "overall appearance").len(), 1);
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            assert_eq!(matching_entries(PLAYBACK, "трей")[0].id, SettingId::CloseToTray);
+            assert!(matching_entries(APPEARANCE, "трей").is_empty());
+        }
         assert_eq!(matching_entries(APPEARANCE, "remember").len(), 2);
         assert_eq!(matching_entries(APPEARANCE, "язык")[0].id, SettingId::Language);
         assert_eq!(matching_entries(APPEARANCE, "idioma")[0].id, SettingId::Language);
