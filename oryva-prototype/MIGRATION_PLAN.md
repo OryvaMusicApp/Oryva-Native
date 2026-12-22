@@ -2806,3 +2806,14 @@ verified that the snapshot bytes and version survive the ID change.
   through `provider_auth` (vault cookie, TOTP token, Pathfinder with `/v1/`
   fallback). Sign-out also clears the WebView partition. Covered by workspace
   tests; real desktop sign-in and private imports still need a manual check.
+
+### Account startup and Spotify diagnostics — 2026-12-22
+
+- A second desktop instance used to exit its account worker on lock contention.
+  Keep the receiver alive for Retry and reacquire exclusive ownership before
+  restoring. Do not replay logout while waiting. The original process must
+  release the lock first.
+- Spotify sign-in still failed after the login window closed in a user report.
+  Separate browser, session, profile, network, rate limit and keyring errors.
+  Synthetic tests cover message selection and retry commands. Authenticated
+  sign-in and imports remain unverified; the screenshot did not establish 403.

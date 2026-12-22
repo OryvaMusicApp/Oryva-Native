@@ -369,41 +369,58 @@ fn password_reset_checks_capability_before_requesting_mail() {
     assert_eq!(receipt.retry_after, 30);
 }
 
-fn run_worker(commands: Receiver<Command>, events: Events) {
-    #[cfg(not(target_os = "android"))]
-    let Some(_lock) = account_lock() else {
-        let _ = events.send(Event::Failed(
-            "Close the other Oryva window and reopen this one.",
-            true,
-        ));
-        return;
-    };
-    // A previous NativeActivity can still be finishing a network request.
-    // Keep the receiver alive for Retry, but never access the vault without
-    // exclusive ownership or replay a write submitted while locked.
-    #[cfg(target_os = "android")]
-    let _lock = loop {
+fn wait_for_restore(commands: &Receiver<Command>, mut notify: impl FnMut(&'static str) -> bool) -> bool {
+    loop {
         match commands.recv() {
-            Ok(Command::Restore) => {}
-            Ok(Command::ActivityDestroyed) | Err(_) => return,
-            _ => continue,
+            Ok(Command::Restore) => return true,
+            #[cfg(target_os = "android")]
+            Ok(Command::ActivityDestroyed) => return false,
+            Err(_) => return false,
+            Ok(Command::Logout { .. }) => {
+                if !notify(ACCOUNT_BUSY) { return false; }
+            }
+            _ => {}
         }
+    }
+}
+
+const ACCOUNT_BUSY: &str = "Close the other Oryva window and retry.";
+
+#[test]
+fn retry_waits_for_restore_and_never_replays_logout() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(Command::Restore).unwrap();
+    tx.send(Command::Logout { owner: String::new(), downloads: None, youtube: false }).unwrap();
+    tx.send(Command::Restore).unwrap();
+    drop(tx);
+    assert!(wait_for_restore(&rx, |_| panic!()));
+    let mut messages = Vec::new();
+    assert!(wait_for_restore(&rx, |message| { messages.push(message); true }));
+    assert_eq!(messages, [ACCOUNT_BUSY]);
+    assert!(!wait_for_restore(&rx, |_| panic!()));
+}
+
+fn run_worker(commands: Receiver<Command>, events: Events) {
+    // Retry must reach a live receiver. Never replay a write or open the
+    // credential store while another instance owns the account lock.
+    let failed = |message| events.send(Event::Failed(message, true)).is_ok();
+    let (_lock, mut client) = loop {
+        if !wait_for_restore(&commands, failed) { return; }
+        #[allow(unused_mut)]
         let mut acquired = account_lock();
+        #[cfg(target_os = "android")]
         for _ in 0..20 {
             if acquired.is_some() { break; }
             std::thread::sleep(std::time::Duration::from_millis(100));
             acquired = account_lock();
         }
-        if let Some(lock) = acquired { break lock; }
-        if events.send(Event::Failed("Close the other Oryva window and reopen this one.", true)).is_err() {
-            return;
-        }
-    };
-    let mut client = match AccountClient::new() {
-        Ok(client) => client,
-        Err(error) => {
-            let _ = events.send(Event::Failed(error.message(), true));
-            return;
+        let Some(lock) = acquired else {
+            if !failed(ACCOUNT_BUSY) { return; }
+            continue;
+        };
+        match AccountClient::new() {
+            Ok(client) => break (lock, client),
+            Err(error) => if !failed(error.message()) { return; },
         }
     };
     let mut library = LikedLibrary::default();
@@ -415,11 +432,12 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
     let mut pending_deletion: Option<(String, String)> = None;
     let mut cache = library_cache::LibraryCache::default();
     let mut playback_delivery = crate::playback_history::DeliveryState::default();
-    let mut batch = cfg!(target_os = "android").then_some(Command::Restore);
+    let mut initial = Some(Command::Restore);
+    let mut batch = None;
     let mut vibe_page = None;
     loop {
         // Yield between writes so playback lookups can still meet their deadline.
-        let command = match commands.try_recv() {
+        let command = match initial.take().map(Ok).unwrap_or_else(|| commands.try_recv()) {
             Ok(command) => command,
             Err(mpsc::TryRecvError::Disconnected) => break,
             Err(mpsc::TryRecvError::Empty) => match batch.take().or_else(|| vibe_page.take()).or_else(|| commands.recv().ok()) {

@@ -510,7 +510,7 @@ fn registration(provider: Provider, id: &str) -> Result<Registration, Error> {
     }
 }
 
-fn error_text(error: Error) -> &'static str {
+pub(crate) fn error_text(error: Error) -> &'static str {
     match error {
         Error::Browser => "Could not open the browser.",
         Error::Port => "The sign-in port is busy.",
@@ -518,6 +518,9 @@ fn error_text(error: Error) -> &'static str {
         Error::Configuration => "Sign-in is unavailable in this build.",
         Error::Network => "Unable to reach the server. Please check your connection.",
         Error::Vault => "Check your system keyring.",
+        Error::RateLimited => "Too many requests. Wait a bit and try again.",
+        Error::SpotifyProfile => "Could not read the Spotify profile.",
+        Error::SpotifySession => "Spotify did not return a usable session.",
         Error::Forbidden => "Access denied. Check app permissions.",
         Error::YoutubePermission => "Sign in again and allow access to YouTube.",
         Error::Cancelled | Error::Failed => "Couldn’t complete this step. Try again.",

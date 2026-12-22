@@ -48,6 +48,9 @@ pub enum Error {
     Expired,
     Forbidden,
     YoutubePermission,
+    RateLimited,
+    SpotifyProfile,
+    SpotifySession,
     Failed,
 }
 
@@ -228,9 +231,14 @@ fn profile(http: &Client, provider: Provider, tokens: &Tokens) -> Result<String,
         };
         let response = request.send().map_err(|_| Error::Network)?;
         match response.status() {
-            StatusCode::OK => read_json(response),
+            StatusCode::OK => read_json(response).map_err(|error| match (provider, error) {
+                (Provider::Spotify, Error::Failed) => Error::SpotifyProfile,
+                (_, error) => error,
+            }),
             StatusCode::UNAUTHORIZED => Err(Error::Expired),
             StatusCode::FORBIDDEN => Err(Error::Forbidden),
+            StatusCode::TOO_MANY_REQUESTS if provider == Provider::Spotify => Err(Error::RateLimited),
+            _ if provider == Provider::Spotify => Err(Error::SpotifyProfile),
             _ => Err(Error::Failed),
         }
     };
@@ -245,7 +253,14 @@ fn profile(http: &Client, provider: Provider, tokens: &Tokens) -> Result<String,
         }
         Provider::Youtube => return youtube::profile_name(tokens.scope.as_deref(), get),
     };
-    name.ok_or(Error::Failed)
+    name.ok_or(if provider == Provider::Spotify { Error::SpotifyProfile } else { Error::Failed })
+}
+
+fn spotify_session_error(error: Error) -> Error {
+    match error {
+        Error::Failed => Error::SpotifySession,
+        other => other,
+    }
 }
 
 fn display_name(user: &Value, fields: &[&str]) -> Option<String> {
@@ -402,10 +417,10 @@ impl Attempt {
         };
         self.check()?;
         if !spotify_web::valid_cookie(&cookie) {
-            return Err(Error::Failed);
+            return Err(Error::SpotifySession);
         }
         self.check()?;
-        let web = spotify_web::token(&cookie)?;
+        let web = spotify_web::token(&cookie).map_err(spotify_session_error)?;
         self.check()?;
         let http = http()?;
         let session = Session {
@@ -434,7 +449,7 @@ impl Attempt {
         let cookie = session.cookie.take().ok_or(Error::Configuration)?;
         let web = spotify_web::token(&cookie);
         session.cookie = Some(cookie);
-        let web = web?;
+        let web = web.map_err(spotify_session_error)?;
         session.tokens.access_token = web.access.to_string();
         session.tokens.expires_in = web.expires.saturating_sub(now()).max(60);
         session.issued = now();

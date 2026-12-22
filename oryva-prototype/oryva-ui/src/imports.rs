@@ -282,7 +282,7 @@ fn spotify_web_login(
 ) -> Result<Option<zeroize::Zeroizing<String>>, oryva_platform::provider_auth::Error> {
     crate::provider_window::spotify_login(owner, alive)
         .map(|cookie| cookie.map(zeroize::Zeroizing::new))
-        .map_err(|_| oryva_platform::provider_auth::Error::Failed)
+        .map_err(|_| oryva_platform::provider_auth::Error::Browser)
 }
 
 #[cfg(target_os = "android")]
@@ -305,8 +305,17 @@ fn spotify_profile(
             Error::Cancelled => "Cancelled",
             Error::Expired => "Session expired. Sign in again.",
             Error::Forbidden => "Spotify access denied",
-            _ => "Could not update your Spotify sign-in. Try again.",
+            other => crate::provider_accounts::error_text(other),
         })
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
+#[test]
+fn spotify_failure_stages_have_distinct_messages() {
+    use oryva_platform::provider_auth::Error::*;
+    let messages = [Browser, Network, SpotifySession, SpotifyProfile, RateLimited, Vault, Forbidden, Expired]
+        .map(|error| spotify_profile(Err(error)).err().unwrap());
+    assert_eq!(messages.iter().collect::<std::collections::HashSet<_>>().len(), messages.len());
 }
 
 impl Link {

@@ -84,7 +84,7 @@ pub(super) fn token(cookie: &str) -> Result<WebToken, Error> {
         StatusCode::OK => {}
         // The cookie is gone or the account changed: sign in again.
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Error::Expired),
-        StatusCode::TOO_MANY_REQUESTS => return Err(Error::Timeout),
+        StatusCode::TOO_MANY_REQUESTS => return Err(Error::RateLimited),
         _ => return Err(Error::Failed),
     }
     let data: Value = read_json(reply)?;
