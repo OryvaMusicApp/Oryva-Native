@@ -210,6 +210,12 @@ pub fn validate_audio_file(path: &Path) -> Result<(), String> {
     validate_audio_file_at(path, 0)
 }
 
+#[cfg(test)]
+pub(crate) fn validate_element_reader(reader: Box<dyn MediaSource>, ext: &str, position: u64) -> Result<(), String> {
+    let source = open_media_source(reader, Some(ext))?;
+    validate_source_at(source, position)
+}
+
 fn seek_ms(format: &mut dyn FormatReader, track_id: u32, ms: u64) -> Result<u64, String> {
     let time = Time::from(Duration::from_millis(ms));
     format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) })
@@ -296,10 +302,24 @@ impl StreamingPlayer {
 
     /// Open remote media without waiting for the whole track.
     pub fn prepare_audio_file_at(&mut self, file: &crate::catalog::AudioFile, position_ms: u64) -> Result<(), String> {
+        self.prepare_audio_file_cancellable(file, position_ms, Arc::default())
+    }
+
+    pub fn prepare_audio_file_cancellable(&mut self, file: &crate::catalog::AudioFile, position_ms: u64, cancelled: Arc<AtomicBool>) -> Result<(), String> {
         use crate::catalog::AudioStream;
-        let cancelled = Arc::new(AtomicBool::new(false));
+        if cancelled.load(Ordering::Acquire) { return Err("Audio startup cancelled".into()); }
         let remote = match &file.1 {
             None => return self.prepare_file_at(file.path(), position_ms),
+            Some(AudioStream::Element(audio)) => {
+                self.stop_thread();
+                let extension=file.path().extension().and_then(|s|s.to_str());
+                let mut source=open_media_source(audio.reader(cancelled.clone()),extension)?;
+                if source.duration.is_zero() && audio.duration>0. {
+                    source.duration=Duration::from_secs_f64(audio.duration/1000.);
+                }
+                self.remote_cancel=Some(cancelled);
+                return self.start_source(file.path(),position_ms,false,source,None);
+            }
             Some(AudioStream::Hls(hls)) => {
                 self.stop_thread();
                 let seekable = Arc::new(AtomicBool::new(false));

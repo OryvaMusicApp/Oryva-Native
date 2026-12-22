@@ -3,6 +3,7 @@
 use std::{path::PathBuf, sync::{Arc, Mutex, mpsc}, thread, time::Instant};
 use oryva_core::player_state::Preferences;
 use oryva_platform::{catalog::AudioFile, streaming::StreamingPlayer};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Source {
     pub path: PathBuf,
@@ -27,6 +28,7 @@ impl From<&Preferences> for Config {
 
 enum Slot { Pending, Cancelled, Done(Result<Ready, String>) }
 pub struct Pending {
+    cancelled: Arc<AtomicBool>,
     slot: Arc<Mutex<Slot>>,
     pub session: u64,
     pub position_ms: f64,
@@ -41,6 +43,7 @@ impl Pending {
         None
     }
     fn cancel(&self) -> Option<Ready> {
+        self.cancelled.store(true, Ordering::Release);
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         match std::mem::replace(&mut *slot, Slot::Cancelled) {
             Slot::Done(Ok(ready)) => Some(ready), _ => None,
@@ -49,7 +52,7 @@ impl Pending {
 }
 
 enum Job {
-    Open { slot: Arc<Mutex<Slot>>, source: Source, config: Config, position: u64, session: u64, queued: Instant, wake: Wake },
+    Open { slot: Arc<Mutex<Slot>>, cancelled: Arc<AtomicBool>, source: Source, config: Config, position: u64, session: u64, queued: Instant, wake: Wake },
     Retire(Ready),
 }
 #[derive(Default, Clone)]
@@ -74,7 +77,7 @@ impl Lifecycle {
             while let Ok(job) = receive.recv() {
                 match job {
                     Job::Retire(ready) => { drop(ready.audio); drop(ready.file); }
-                    Job::Open { slot, source, config, position, session, queued, wake } => {
+                    Job::Open { slot, cancelled, source, config, position, session, queued, wake } => {
                         if matches!(*slot.lock().unwrap_or_else(|e| e.into_inner()), Slot::Cancelled) { continue; }
                         oryva_platform::catalog::playback_debug(format_args!("stage=lifecycle_wait session={session} elapsed_s={:.3}", queued.elapsed().as_secs_f64()));
                         let started = Instant::now();
@@ -84,7 +87,7 @@ impl Lifecycle {
                             audio.set_effects(config.eq_enabled, &config.gains, config.reverb, config.reverb_level);
                             audio.set_rate(config.rate, config.pitch, config.linked);
                             if let Some(file) = &source.file {
-                                audio.prepare_audio_file_at(file, position)?;
+                                audio.prepare_audio_file_cancellable(file, position, cancelled)?;
                             } else {
                                 audio.prepare_file_at(&source.path, position)?;
                             }
@@ -110,10 +113,11 @@ impl Lifecycle {
     }
     pub fn open(&self, source: Source, prefs: &Preferences, session: u64, position_ms: f64, new_history: bool) -> Pending {
         let slot = Arc::new(Mutex::new(Slot::Pending));
-        if self.send.send(Job::Open { slot: slot.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64, session, queued: Instant::now(), wake: self.wake.clone() }).is_err() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if self.send.send(Job::Open { slot: slot.clone(), cancelled: cancelled.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64, session, queued: Instant::now(), wake: self.wake.clone() }).is_err() {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Slot::Done(Err("Audio lifecycle worker stopped".into()));
         }
-        Pending { slot, session, position_ms, new_history }
+        Pending { slot, cancelled, session, position_ms, new_history }
     }
     pub fn cancel(&self, pending: Pending) {
         if let Some(ready) = pending.cancel() { self.retire(ready); }
@@ -133,7 +137,7 @@ impl Lifecycle {
 mod tests {
     use super::*;
     fn pending(slot: Slot) -> Pending {
-        Pending { slot: Arc::new(Mutex::new(slot)), session: 42, position_ms: 0.0, new_history: true }
+        Pending { slot: Arc::new(Mutex::new(slot)), cancelled: Default::default(), session: 42, position_ms: 0.0, new_history: true }
     }
     #[test]
     fn result_is_consumed_once() {
@@ -145,6 +149,7 @@ mod tests {
     fn cancellation_discards_unaccepted_result() {
         let request = pending(Slot::Done(Err("old request".into())));
         assert!(request.cancel().is_none());
+        assert!(request.cancelled.load(Ordering::Acquire));
         assert!(request.take_ready().is_none());
         assert!(matches!(*request.slot.lock().unwrap(), Slot::Cancelled));
     }

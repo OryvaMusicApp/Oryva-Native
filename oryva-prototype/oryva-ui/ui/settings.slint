@@ -5,7 +5,7 @@ import { OryvaMenu, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
-export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Account, Storage, About }
+export enum SettingsPage { Playback, Audio, Shortcuts, Appearance, Overlay, Youtube, Yandex, Spotify, Connect, Discord, Profile, Account, Storage, About, Element }
 export enum AccountDialog { Closed, Email, Password, Delete }
 import { TrackOrigin, SourceLine } from "source-badge.slint";
 export struct HiddenItem {
@@ -14,7 +14,7 @@ export struct HiddenItem {
     album-id: string, album-title: string, cover-slot: int, cover-url: string,
 }
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
-export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
 export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray }
@@ -120,6 +120,7 @@ export global Settings {
     in property <bool> show-local;
     in property <bool> show-cached;
     in property <bool> hide-yandex-imports;
+    in property <bool> hide-element-imports;
     in property <bool> hide-spotify-imports;
     in property <bool> remember-category;
     in property <bool> remember-layout;
@@ -178,9 +179,16 @@ export global Settings {
     callback open-import();
     in property <bool> import-saving;
     in property <bool> import-yandex;
+    in property <bool> import-element;
     in property <string> yandex-import-id;
     in property <bool> import-from-link;
     in property <bool> youtube-connected;
+    in property <bool> element-connected;
+    in property <image> element-avatar;
+    in property <bool> element-busy;
+    in property <bool> element-verify;
+    in property <string> element-error;
+    callback element-login(string,string);
     in property <string> youtube-name;
     in property <string> youtube-subtitle;
     in property <image> youtube-avatar;
@@ -769,38 +777,50 @@ component YandexAction inherits ActionButton {
     }
 }
 
-component YandexAccount inherits Rectangle {
+component ImportAccount inherits Rectangle {
+    in property <bool> element;
     private property <ProviderAccount> account: Settings.yandex-account;
-    private property <bool> own-import: Settings.import-yandex && !Settings.import-from-link;
+    private property <bool> connected: element ? Settings.element-connected : account.connected;
+    private property <bool> own-import: (element ? Settings.import-element : Settings.import-yandex) && !Settings.import-from-link;
     private property <bool> importing: self.own-import && Settings.import-busy;
+    private property <bool> confirming: self.element && self.own-import && Settings.import-ready;
     private property <bool> matching: self.importing && !Settings.import-saving && Settings.import-fraction >= 0;
-    private property <bool> busy: self.account.busy || Settings.import-ready || Settings.import-busy;
+    private property <bool> busy: (element ? Settings.element-busy : self.account.busy) || Settings.import-ready || Settings.import-busy;
     private property <length> column: self.width - 28px >= 480px ? 0px :
-        self.account.connected ? (self.width - 36px) / 2 : self.width - 28px;
+        self.connected ? (self.width - 36px) / 2 : self.width - 28px;
     border-radius: 16px; background: Theme.foreground.transparentize(0.93);
     height: body.preferred-height;
     body := VerticalLayout {
         ServiceCard {
             yandex: true; background: transparent;
-            logo: @image-url("icons/settings-yandex.svg"); logo-size: 28px; tint: #ffde00;
-            avatar: root.account.connected ? root.account.avatar : @image-url("");
-            title: root.account.connected && root.account.name != "" ? root.account.name : Language.t("Yandex Music");
-            subtitle: Language.t(root.account.connecting ? "Waiting for Yandex sign-in…" : root.account.connected ? "Connected" : "Not signed in");
-            if root.account.connected: YandexAction {
-                column-width: root.column; label: Language.t("Import");
-                enabled: !root.busy;
-                clicked => { Settings.import-tracks(true, ""); }
+            logo: root.element ? @image-url("icons/element.svg") : @image-url("icons/settings-yandex.svg");
+            logo-size: root.element ? 32px : 28px; tint: root.element ? (Theme.light ? #18181b : white) : #ffde00;
+            avatar: root.element ? Settings.element-avatar : root.account.connected ? root.account.avatar : @image-url("");
+            title: root.element ? "Element" : root.account.connected && root.account.name != "" ? root.account.name : Language.t("Yandex Music");
+            subtitle: Language.t(!root.element && root.account.connecting ? "Waiting for Yandex sign-in…" : root.connected ? "Connected" : "Not signed in");
+            if root.connected: YandexAction {
+                column-width: root.column;
+                label: Language.t(root.confirming ? (Settings.import-retry ? "Retry" : "Import") : root.element ? "Import favorites" : "Import");
+                enabled: root.confirming || !root.busy;
+                clicked => {
+                    if root.confirming { Settings.confirm-import(); }
+                    else { Settings.import-tracks(!root.element, root.element ? "element-likes" : ""); }
+                }
             }
             YandexAction {
-                column-width: root.column; secondary: root.account.connected;
-                label: Language.t(root.importing ? "Cancel" : root.account.connected ? "Sign out" : "Sign in");
-                enabled: root.importing || (Settings.provider-ready && !Auth.locked && !Auth.busy && !root.busy);
-                clicked => { if root.importing { Settings.cancel-import(); } else { Settings.yandex-link(); } }
+                column-width: root.column; secondary: root.connected;
+                label: Language.t(root.importing || root.confirming ? "Cancel" : root.connected ? "Sign out" : "Sign in");
+                enabled: root.importing || root.confirming || ((root.element || Settings.provider-ready) && !Auth.locked && !Auth.busy && !root.busy);
+                clicked => {
+                    if root.importing || root.confirming { Settings.cancel-import(); }
+                    else if root.element { Settings.element-login("", ""); }
+                    else { Settings.yandex-link(); }
+                }
             }
         }
-        if root.account.message != "" || (root.own-import && (Settings.import-message != "" || root.importing)): VerticalLayout {
+        if (!root.element && root.account.message != "") || (root.own-import && (Settings.import-message != "" || root.importing)): VerticalLayout {
             padding-left: 14px; padding-right: 14px; padding-bottom: 14px; spacing: 8px;
-            if root.account.message != "": Text {
+            if !root.element && root.account.message != "": Text {
                 text: Language.t(root.account.message); color: #ef4444; font-size: 13px; wrap: word-wrap;
             }
             if root.own-import && Settings.import-message != "": HorizontalLayout {
@@ -824,7 +844,7 @@ component YandexAccount inherits Rectangle {
                     animate width { duration: 300ms; easing: ease-out; }
                 }
             }
-            if root.own-import && Settings.import-ready: HorizontalLayout {
+            if !root.element && root.own-import && Settings.import-ready: HorizontalLayout {
                 spacing: 8px; alignment: end;
                 AccountButton { width: 94px; height: 34px; label: Language.t("Cancel"); clicked => { Settings.cancel-import(); } }
                 AccountButton {
@@ -836,20 +856,55 @@ component YandexAccount inherits Rectangle {
     }
 }
 
+component ElementLogin inherits VerticalLayout {
+    spacing: 30px;
+    padding: 14px;
+    ServiceCard {
+        background: transparent;
+        logo: @image-url("icons/element.svg"); tint: Theme.light ? #18181b : white;
+        title: "Element"; subtitle: Language.t("Not signed in");
+    }
+    email := LoginField {
+        enabled: !Settings.element-busy;
+        label: Language.t("Email"); placeholder: Language.t("you@example.com");
+        accepted => { secret.activate(); }
+    }
+    secret := LoginField {
+        enabled: !Settings.element-busy;
+        label: Language.t(Settings.element-verify ? "Six-digit code" : "Password");
+        secret: true;
+        accepted => { root.submit(); }
+    }
+    function submit() {
+        if !Settings.element-busy && email.text != "" && secret.text != "" {
+            Settings.element-login(email.text,secret.text);
+            secret.text = "";
+            secret.conceal();
+        }
+    }
+    AccountButton {
+        primary: true; height: 40px;
+        enabled: !Settings.element-busy;
+        label: Language.t("Sign in");
+        clicked => { root.submit(); }
+    }
+    if Settings.element-error != "": Text { text: Language.t(Settings.element-error); color: Theme.foreground; wrap: word-wrap; }
+}
+
 component ProviderSettings inherits VerticalLayout {
     private property <bool> spotify: Settings.page == SettingsPage.Spotify;
     private property <bool> yandex: Settings.page == SettingsPage.Yandex;
     private property <bool> youtube: Settings.page == SettingsPage.Youtube;
     spacing: 28px;
     if root.youtube && Settings.query == "": YoutubeAccount {}
-    if root.yandex: YandexAccount {}
+    if root.yandex: ImportAccount {}
     private property <ProviderAccount> account: Settings.spotify-account;
     if root.spotify: ServiceCard {
         logo: @image-url("icons/spotify.svg"); tint: #1ed760;
         avatar: root.account.avatar;
         title: root.account.name != "" ? root.account.name : root.account.connected ? "Spotify" : Language.t("Not signed in");
         subtitle: root.account.connected && !root.account.busy && root.account.subtitle != "" ? root.account.subtitle :
-            Language.t(root.account.busy ? "Checking Spotify sign-in…" : root.account.connected ? "Connected" : "Sign in to import personal playlists.");
+            Language.t(root.account.connected ? "Connected" : "Sign in to import personal playlists.");
         HorizontalLayout {
             spacing: 8px;
             if root.spotify && root.account.connected: ActionButton {
@@ -881,7 +936,7 @@ component ProviderSettings inherits VerticalLayout {
     if !Settings.import-from-link && !root.youtube && root.yandex == Settings.import-yandex && Settings.import-choices.length > 0: ImportReview {
         height: 320px;
     }
-    if !Settings.import-from-link && root.spotify && !Settings.import-yandex && (Settings.import-message != "" || Settings.import-busy): SettingCard {
+    if !Settings.import-from-link && root.spotify && !Settings.import-yandex && !Settings.import-element && (Settings.import-message != "" || Settings.import-busy): SettingCard {
         SettingRow {
             title: Language.t(Settings.import-message);
             HorizontalLayout {
@@ -1899,7 +1954,7 @@ export component ProfileCrop inherits Rectangle {
                         }
                         ActionButton {
                             height: 40px; corner-radius: 10px; font-size: 13px;
-                            label: Language.t(Auth.media-busy ? "Saving…" : "Save"); enabled: !root.busy;
+                            label: Language.t("Save"); enabled: !root.busy;
                             clicked => { root.save(); }
                         }
                     }
@@ -2123,9 +2178,8 @@ component AccountPrompt inherits Rectangle {
                             wrap: word-wrap; font-size: 13px;
                         }
                     }
-                    if !root.reset && !root.change && !root.remove: Text {
-                        text: Language.t(Auth.loading-sessions ? "Checking…" :
-                            Auth.session-error != "" ? Auth.session-error :
+                    if !root.reset && !root.change && !root.remove && !Auth.loading-sessions: Text {
+                        text: Language.t(Auth.session-error != "" ? Auth.session-error :
                             root.deletion ? "Account deletion is unavailable on this server." :
                             root.email ? "Email change is unavailable for this account." : "Password reset is unavailable.");
                         color: Theme.secondary; font-size: 13px; wrap: word-wrap;
@@ -3198,6 +3252,22 @@ export component SettingsDialog inherits Rectangle {
                             if Settings.overlay-message != "": SettingRow { title: Language.t(Settings.overlay-message); }
                             if Settings.shortcut-message != "": SettingRow { title: Language.t(Settings.shortcut-message); }
                         }
+                        if Settings.page == SettingsPage.Element && Settings.element-connected: ImportAccount { element: true; }
+                        if Settings.page == SettingsPage.Element && !Settings.element-connected: Rectangle {
+                            height: element-login.preferred-height;
+                            border-radius: 16px; background: Theme.foreground.transparentize(0.93);
+                            element-login := ElementLogin {}
+                        }
+                        if Settings.page == SettingsPage.Element: SettingCard {
+                            hide-element := SettingRow {
+                                glyph: @image-url("icons/eye-off.svg"); font-family: Settings.shortcut-font;
+                                title: Language.t("Hide the imported tracks playlist");
+                                SettingSwitch {
+                                    label: hide-element.title; checked: Settings.hide-element-imports;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.HideElementImports, value); }
+                                }
+                            }
+                        }
                         if Settings.page == SettingsPage.Yandex || Settings.page == SettingsPage.Spotify || Settings.page == SettingsPage.Youtube: ProviderSettings {}
                         if Settings.page == SettingsPage.Discord: DiscordSettings {}
                         if Settings.page == SettingsPage.Connect: ConnectSettings {}
@@ -3228,7 +3298,7 @@ export component SettingsDialog inherits Rectangle {
                                         }
                                         SettingButton {
                                             width: Language.selected == 0 ? 168px : 230px; height: 32px; corner-radius: 8px;
-                                            label: Language.t(Settings.diagnostics-busy ? "Checking…" : "Run checks and save");
+                                            label: Language.t("Run checks and save");
                                             font-family: Settings.shortcut-font; font-size: 14px; font-weight: 500;
                                             text-color: Theme.foreground;
                                             background: Theme.panel;
@@ -3334,6 +3404,7 @@ export component SettingsDialog inherits Rectangle {
         if page == SettingsPage.Youtube { return @image-url("icons/youtube.svg"); }
         if page == SettingsPage.Yandex { return @image-url("icons/settings-yandex.svg"); }
         if page == SettingsPage.Spotify { return @image-url("icons/spotify.svg"); }
+        if page == SettingsPage.Element { return @image-url("icons/element.svg"); }
         if page == SettingsPage.Connect { return @image-url("icons/connect.svg"); }
         if page == SettingsPage.Discord { return @image-url("icons/discord.svg"); }
         if page == SettingsPage.Account { return @image-url("icons/user-question.svg"); }

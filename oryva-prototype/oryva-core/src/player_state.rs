@@ -173,6 +173,8 @@ pub struct Preferences {
     pub show_cached_collection: bool,
     pub show_local_collection: bool,
     pub hide_yandex_imports: bool,
+    #[serde(default)]
+    pub hide_element_imports: bool,
     pub hide_spotify_imports: bool,
     pub remember_library_category: bool,
     pub remember_library_layout: bool,
@@ -234,6 +236,7 @@ impl Default for Preferences {
             show_cached_collection: true,
             show_local_collection: true,
             hide_yandex_imports: false,
+            hide_element_imports: false,
             hide_spotify_imports: false,
             discord: DiscordPreferences::default(),
             youtube_account_playback: true,

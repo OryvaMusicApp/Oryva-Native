@@ -49,6 +49,47 @@ pub(super) fn get(files: &AudioCache, id: &str, quality: AudioQuality) -> Option
     })
 }
 
+pub(super) fn save_offline(
+    files: &AudioCache, cache: Option<&AudioCache>, catalog: &oryva_platform::catalog::Catalog,
+    track: &oryva_core::client_track::Track, quality: AudioQuality, limit_gb: u8,
+    cancel: &AtomicBool, generation: u64,
+) -> Result<(), &'static str> {
+    const FAILED: &str = "Unable to cache track";
+    if get(files, &track.id, quality).is_some() { return Ok(()); }
+    let limit = if limit_gb == 255 { u64::MAX } else { u64::from(limit_gb) << 30 };
+    let (audio, actual) = if let Some(audio) = cache.and_then(|cache| get(cache, &track.id, quality)) {
+        (audio, quality)
+    } else {
+        if !catalog.element.connected() { return Err("Not signed in"); }
+        catalog.download_track_audio_with_quality(track, quality, cancel).map_err(|_| FAILED)?
+    };
+    if cancel.load(Ordering::Acquire) || generation != files.generation() || audio.is_streaming() { return Err(FAILED); }
+    let size = audio.path().metadata().map_err(|_| FAILED)?.len();
+    if size > limit.saturating_sub(files.usage().map_err(|_| FAILED)?.1) { return Err("Download limit reached"); }
+    oryva_platform::streaming::validate_audio_file(audio.path()).map_err(|_| FAILED)?;
+    files.for_track(track).put(&track.id, actual, &audio, generation).map_err(|_| FAILED)?;
+    files.contains(&track.id, actual).then_some(()).ok_or(FAILED)
+}
+
+#[test]
+fn offline_element_survives_logout_restart_and_quality_change_only_for_owner() {
+    use oryva_platform::catalog::{Catalog, audio_test_fixtures::offline_tone};
+    let root = tempfile::tempdir().unwrap();
+    let open = |owner| AudioCache::new(root.path(), owner, u64::MAX);
+    let cache = open("stream");
+    let files = open("downloads-a");
+    let catalog = Catalog::new().unwrap();
+    let track = oryva_core::client_track::Track { id: "el:42".into(), ..Default::default() };
+    cache.put(&track.id, AudioQuality::Low, &offline_tone(), cache.generation()).unwrap();
+    save_offline(&files, Some(&cache), &catalog, &track, AudioQuality::High, 2,
+        &AtomicBool::new(false), files.generation()).unwrap();
+    catalog.element.sign_out();
+    cache.clear().unwrap();
+    drop(files);
+    assert!(get(&open("downloads-a"), &track.id, AudioQuality::Standard).is_some());
+    assert!(get(&open("downloads-b"), &track.id, AudioQuality::Standard).is_none());
+}
+
 struct Job {
     owner: String,
     cancel: Arc<AtomicBool>,

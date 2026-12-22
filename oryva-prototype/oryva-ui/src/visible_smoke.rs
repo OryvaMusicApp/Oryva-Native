@@ -2757,6 +2757,33 @@ mod menu_tests {
     }
 
     #[test]
+    fn element_settings_render_in_desktop_and_mobile_layouts() {
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let settings = ui.global::<crate::Settings>();
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<crate::Shell>().set_settings_open(true);
+        settings.set_page(crate::SettingsPage::Element);
+        settings.set_title("Element".into());
+        ui.global::<crate::Language>().on_translate(|i, source, _|
+            crate::locale::lookup(i as usize, &source).into());
+        for (width, height) in [(1000,720), (390,844)] {
+            ui.window().set_size(PhysicalSize::new(width,height));
+            ui.set_mobile(width < 500);
+            ui.show().unwrap();
+            for (verify, connected) in [(false,false),(true,false),(false,true)] {
+                settings.set_element_verify(verify);
+                settings.set_element_connected(connected);
+                slint::platform::update_timers_and_animations();
+                let frame = ui.window().take_snapshot().unwrap();
+                assert_eq!((frame.width(), frame.height()), (width,height));
+            }
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn youtube_account_switch_tracks_logout_preference() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -3400,6 +3427,76 @@ mod menu_tests {
     }
 
     #[test]
+    fn desktop_artist_scrolls_with_wheel_but_not_mouse_drag() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 600));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(9);
+        app.set_detail(crate::CollectionRow {
+            kind: 3, id: "el_artist:42".into(), title: "Test artist".into(), ..Default::default()
+        });
+        app.set_detail_ready(true);
+        app.set_detail_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow::default(); 5])));
+        app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from(vec![0, 1, 2, 3, 4])));
+        ui.show().unwrap();
+        // Compare only the title and controls, away from pointer hover and the player.
+        let header = || {
+            let frame = clock.settled_frame(&ui);
+            frame.as_bytes().chunks_exact(1200 * 4).skip(120).take(260)
+                .flat_map(|row| row[100 * 4..460 * 4].iter().copied()).collect::<Vec<_>>()
+        };
+        let initial = header();
+        drag(ui.window(), 850., 330., 160.);
+        assert!(initial == header(), "mouse drag moved the artist header");
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(850., 260.), delta_x: 0., delta_y: -120.,
+        });
+        assert!(initial != header(), "wheel did not scroll the artist page");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn fullscreen_cover_blocks_clicks_on_artist_tracks_underneath() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 900));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(9);
+        app.set_detail(crate::CollectionRow {
+            kind: 3, id: "el_artist:42".into(), title: "Test artist".into(), ..Default::default()
+        });
+        app.set_detail_ready(true);
+        app.set_detail_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow::default(); 5])));
+        app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from(vec![0, 1, 2, 3, 4])));
+        app.set_double_click_queues(false);
+        app.set_now_index(0);
+        let hits = Rc::new(Cell::new(0));
+        app.on_play_collection({ let hits = hits.clone(); move |_| hits.set(hits.get() + 1) });
+        app.on_next_track({ let hits = hits.clone(); move || hits.set(hits.get() + 1) });
+        app.on_prev_track({ let hits = hits.clone(); move || hits.set(hits.get() + 1) });
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        let x = cover[0] + cover[2] * 0.5;
+        let y = cover[1] + cover[3] * 0.75;
+        click(ui.window(), x, y);
+        clock.settled_frame(&ui);
+        assert_eq!(hits.get(), 0, "cover activated a background track");
+        app.set_fullscreen_player(false);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        click(ui.window(), x, y);
+        assert_eq!(hits.get(), 1, "same point should activate a row after closing");
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn desktop_home_scrolls_with_wheel_but_not_mouse_drag() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -3509,6 +3606,17 @@ mod menu_tests {
         wheel();
         draw();
         assert_eq!(saved.get(), unfiltered);
+        app.set_library_query("".into());
+        app.set_search_text("fixture".into());
+        ui.global::<Shell>().set_search_open(true);
+        draw();
+        let before = app.get_library_offset();
+        wheel();
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(610., 380.), delta_x: 0., delta_y: -120.,
+        });
+        draw();
+        assert_eq!(app.get_library_offset(), before, "search leaked scrolling to the library");
         ui.hide().unwrap();
     }
 
@@ -3688,6 +3796,30 @@ mod menu_tests {
         assert_eq!(opened.get(), 0);
         click(ui.window(), 1148., 731.);
         assert_eq!(nav.get(), 7);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn select_all_in_global_search_with_cyrillic_layout() {
+        use slint::platform::{Key, WindowEvent};
+        let adapter = MinimalSoftwareWindow::new(Default::default());
+        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        ui.show().unwrap();
+        ui.global::<Shell>().set_search_open(true);
+        slint::platform::update_timers_and_animations();
+        let app = ui.global::<App>();
+        for key in ["ф","a","а"] {
+            app.set_search_text("запрос".into());
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
+            assert_eq!(app.get_search_text(), "x");
+        }
         ui.hide().unwrap();
     }
 

@@ -95,7 +95,7 @@ fn romanized(value: &str) -> String {
     out
 }
 
-fn artist_name_matches(left: &str, right: &str) -> bool {
+pub fn artist_name_matches(left: &str, right: &str) -> bool {
     let a = normalize(left);
     let b = normalize(right);
     if a.is_empty() || b.is_empty() { return false; }
@@ -119,6 +119,30 @@ fn artist_name_matches(left: &str, right: &str) -> bool {
     let b = romanized(right);
     // Transliteration is used for exact words only, not substring guesses.
     !a.is_empty() && a == b
+}
+
+pub fn release_key(title: &str) -> String {
+    romanized(&base_title(title))
+}
+
+pub fn same_artist_recording(a: &Track, b: &Track) -> bool {
+    if !a.id.is_empty() && a.id == b.id { return true; }
+    if a.duration_ms > 0. && b.duration_ms > 0. && (a.duration_ms - b.duration_ms).abs() > 4000. { return false; }
+    let title = release_key(&a.title);
+    !title.is_empty() && title == release_key(&b.title) && versions(&a.title) == versions(&b.title)
+        && artist_quality(&a.artists, b) > 0 && artist_quality(&b.artists, a) > 0
+}
+
+#[test]
+fn artist_duplicates_preserve_versions_and_different_recordings() {
+    let a = Track { id:"el:1".into(), title:"Тест".into(), artists:"ЛСП".into(), duration_ms:180000., ..Default::default() };
+    let mut b = Track { id:"sc:2".into(), title:"TEST".into(), artists:"LSP".into(), ..a.clone() };
+    assert!(same_artist_recording(&a,&b));
+    b.title = "Test (Live)".into();
+    assert!(!same_artist_recording(&a,&b));
+    b.title = "Test".into();
+    b.duration_ms += 6000.;
+    assert!(!same_artist_recording(&a,&b));
 }
 
 fn split_artists(value: &str) -> Vec<String> {

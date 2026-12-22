@@ -220,6 +220,7 @@ fn primary_artist(track: &Track) -> Option<&str> {
 }
 
 fn badge_id<'a>(state: &'a State, track: &'a Track) -> Option<&'a str> {
+    if track.id.starts_with("el:") { return None; }
     primary_artist(track).or_else(|| primary_artist(state.track(state.desktop.index_of(&track.id)?)?))
 }
 
@@ -253,9 +254,25 @@ impl BadgeCache {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !presence.prefs.artist_badge || !presence.badge.is_empty()
-            || presence.track.id.starts_with("local:") || presence.track.only_on_device.is_some()
+        if presence.track.id.starts_with("local:") || presence.track.only_on_device.is_some()
             || (presence.state == PresenceState::Paused && !presence.prefs.paused) { return; }
+        if presence.track.id.starts_with("el:") {
+            if !presence.prefs.artwork || public_image(&presence.track.cover_url) { return; }
+            let key = format!("cover:{}", presence.track.id);
+            if let Some((_, url)) = self.entries.iter().find(|(k, _)| k == &key) {
+                if !url.is_empty() { presence.track.cover_url.clone_from(url); }
+            } else if self.pending.is_none() && presence.state == PresenceState::Playing
+                && let Some(catalog) = state.catalog.clone() {
+                let track = presence.track.clone();
+                let (send, receive) = mpsc::sync_channel(1);
+                if std::thread::Builder::new().name("discord-element-art".into()).spawn(move || {
+                    let url = catalog.element_presence_cover(&track).unwrap_or_default();
+                    let _ = send.send((key, url));
+                }).is_ok() { self.pending = Some(receive); }
+            }
+            return;
+        }
+        if !presence.prefs.artist_badge || !presence.badge.is_empty() { return; }
         let Some(id) = badge_id(state, &presence.track) else { return };
         if let Some((_, url)) = self.entries.iter().find(|(key, _)| key == id) {
             presence.badge.clone_from(url);
@@ -307,6 +324,11 @@ fn active_sample(state: &State) -> Option<Sample> {
         rate: player.preferences.playback_rate,
     };
     sample(wall_ms(), select_device(remote, local), &player.preferences.discord)
+}
+
+fn public_image(url: &str) -> bool {
+    url.len() <= 256 && url.starts_with("https://")
+        && !url.contains(['?', '#', '@']) && url::Url::parse(url).is_ok()
 }
 
 fn activity(
@@ -373,9 +395,12 @@ fn activity(
         a["timestamps"] = json!({"start":start,"end":start.saturating_add(duration)});
     }
     // Never pass local paths, signed URLs or account-specific query strings to Discord.
-    let public = |url: &str| url.len() <= 256 && url.starts_with("https://")
-        && !url.contains(['?', '#', '@']) && url::Url::parse(url).is_ok();
-    if local && p.artwork {
+    let public = public_image;
+    let element = oryva_platform::element::track_link(&track.id);
+    if element.is_some() && p.artwork && !public(&track.cover_url) {
+        a["assets"]["large_image"] = json!("https://web.elemsocial.com/logo192.png");
+        a["assets"]["large_text"] = json!("Element");
+    } else if local && p.artwork {
         a["assets"]["large_image"] = json!("https://avatars.githubusercontent.com/u/368020446");
         a["assets"]["large_text"] = json!("Oryva");
     } else if !local && p.artwork && public(&track.cover_url) {
@@ -393,7 +418,9 @@ fn activity(
         a["assets"]["small_text"] = json!(field(&artist));
     }
     let mut buttons = vec![];
-    if p.listen_button && !track.id.is_empty() {
+    if p.listen_button && let Some(link) = element {
+        buttons.push(json!({"label":"Listen on Element","url":link}));
+    } else if p.listen_button && !track.id.is_empty() {
         buttons.push(
             json!({"label":"Oryva on GitHub","url":"https://github.com/OryvaMusicApp/oryva-app"}),
         );
@@ -908,6 +935,28 @@ mod tests {
         let card = activity(&loading.presence.track, &prefs, loading.presence.state, 0, loading.presence.duration_secs, "");
         assert_eq!(card["details"], "Loading");
         assert!(card.get("timestamps").is_none());
+    }
+
+    #[test]
+    #[ignore = "requires public YouTube Music search"]
+    fn live_element_public_album_art() {
+        let song = track("el:42", "Білі ночі", "Маша Кондратенко, OSTY", 170000.);
+        let url = oryva_platform::catalog::Catalog::new().unwrap().element_presence_cover(&song).unwrap();
+        assert!(public_image(&url));
+        let song = Track { cover_url: url.clone(), ..song };
+        let prefs = DiscordPreferences { artwork: true, ..Default::default() };
+        let card = activity(&song, &prefs, PresenceState::Playing, 10, 170, "");
+        assert_eq!(card["assets"]["large_image"], url);
+    }
+
+    #[test]
+    fn element_activity_links_only_to_public_track() {
+        let prefs = DiscordPreferences { artwork: true, listen_button: true, ..Default::default() };
+        let song = Track { id:"el:42".into(), cover_url:"element:1234".into(), ..Default::default() };
+        let card = activity(&song, &prefs, PresenceState::Playing, 10, 100, "");
+        assert_eq!(card["buttons"][0]["url"], "https://elemsocial.com/music/t/42");
+        assert_eq!(card["assets"]["large_text"], "Element");
+        assert!(!card.to_string().contains("element:1234"));
     }
 
     #[test]

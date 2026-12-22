@@ -872,6 +872,7 @@ impl Desktop {
 
     pub fn restore_account_player(&mut self, owner: String) -> Result<bool, Box<dyn Error>> {
         if self.player_owner.as_deref() == Some(&owner) { return Ok(false); }
+        if let Some(catalog) = &self.catalog {catalog.element.reset();}
         self.cancel_vibe();
         self.vibe_memory = Arc::default();
         self.radio_refill = None;
@@ -900,6 +901,7 @@ impl Desktop {
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
         ));
         self.downloads = crate::downloads::storage(&owner);
+        if let Some(catalog) = &self.catalog {catalog.element.restore(&owner);}
         self.youtube = None;
         self.session_storage = Some(SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.clone()))?);
         self.player_owner = Some(owner);
@@ -909,6 +911,7 @@ impl Desktop {
     }
 
     pub fn detach_account_player(&mut self, expanded: bool) -> Result<(), Box<dyn Error>> {
+        if let Some(catalog) = &self.catalog {catalog.element.reset();}
         let saved = self.save_session(expanded);
         self.session_storage = None;
         self.player_owner = None;
@@ -1863,6 +1866,9 @@ impl Desktop {
                             // High can resolve to a Standard AAC cache entry.
                             if quality == oryva_core::player_state::AudioQuality::High && oryva_platform::catalog::youtube_video_id(&id).is_some() {
                                 cache.get_playable(&id, oryva_core::player_state::AudioQuality::Standard)
+                            } else if id.starts_with("el:") {
+                                crate::downloads::QUALITIES.into_iter().filter(|q| *q != quality)
+                                    .find_map(|q| cache.get_playable(&id, q))
                             } else { None }
                         })
                     }))
@@ -1965,6 +1971,15 @@ impl Desktop {
             let adopted = self.adopted_prefetch.take().is_some_and(|(id, _)| id == session);
             match result {
                 Ok(file) => {
+                    if let Some(catalog) = &self.catalog
+                        && let Some(id) = self.player.queue().current().and_then(|t|t.id.strip_prefix("el:"))
+                        && let Ok(id) = id.parse()
+                        && let Some(song) = catalog.element.cached(id) {
+                        let _ = self.player.edit_queue(0., |queue| {
+                            queue.enrich_metadata(&song.track);
+                            oryva_core::playback_queue::PlaybackAction::Unchanged
+                        });
+                    }
                     let path = file.path().to_path_buf();
                     self.schedule_audio(session, self.player.position_ms, path, Some(file),
                         self.source_retry_new_history.unwrap_or(true));

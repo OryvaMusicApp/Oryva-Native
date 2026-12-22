@@ -19,6 +19,7 @@ pub mod audio_cache;
 pub mod artwork_cache;
 pub mod audio_adapter;
 pub mod catalog;
+pub mod element;
 pub mod connect;
 pub mod integrations;
 pub mod streaming;

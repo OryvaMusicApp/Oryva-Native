@@ -22,6 +22,11 @@ struct Pending {
     result: Receiver<Result<Option<Lyrics>, String>>,
 }
 
+struct ExtraSources {
+    cancel: Arc<AtomicBool>,
+    result: Receiver<(&'static str, Lyrics)>,
+}
+
 struct EditorTarget {
     owner: String,
     track_id: String,
@@ -146,6 +151,8 @@ pub(crate) fn active_line_at(lines: ModelRc<LyricRow>, progress_ms: f32, offset_
 pub(crate) struct View {
     client: Option<LyricsClient>,
     pending: Option<Pending>,
+    extra: Option<ExtraSources>,
+    extra_needed: bool,
     owner: Option<String>,
     target: Option<String>,
     sources: Vec<(&'static str, Lyrics)>,
@@ -160,6 +167,8 @@ pub(crate) struct View {
 
 impl View {
     fn clear(&mut self, ui: &MainWindow, target: Option<String>) {
+        if let Some(extra) = &self.extra { extra.cancel.store(true, Ordering::Release); }
+        self.extra_needed = target.is_some();
         if let Some(request) = &self.pending { request.cancelled.store(true, Ordering::Relaxed); }
         let app = ui.global::<App>();
         app.set_lyrics_can_edit(target.is_some() && self.owner.is_some());
@@ -240,7 +249,7 @@ impl View {
         app.set_lyrics_status("".into());
     }
 
-    fn update(&mut self, ui: &MainWindow, track: Option<&Track>, position: f64, online: bool, owner: Option<&str>) {
+    fn update(&mut self, ui: &MainWindow, track: Option<&Track>, position: f64, catalog: Option<&oryva_platform::catalog::Catalog>, owner: Option<&str>) {
         self.set_owner(ui, owner);
         let app = ui.global::<App>();
         let queue_open = if app.get_fullscreen_player() { app.get_fullscreen_queue_open() }
@@ -270,23 +279,46 @@ impl View {
                         self.offer(ui, lyrics, "LRCLIB");
                     }
                     _ if !self.sources.is_empty() => {}
-                    Ok(None) => app.set_lyrics_status("No matching lyrics found in LRCLIB".into()),
+                    Ok(None) => app.set_lyrics_status(crate::locale::lookup(ui.global::<crate::Language>().get_selected() as usize, "No results found").into()),
                     Err(error) => app.set_lyrics_status(error.into()),
                 }
             }
         }
 
+        if let Some(extra) = &self.extra {
+            match extra.result.try_recv() {
+                Err(TryRecvError::Disconnected) => self.extra = None,
+                Ok((name, lyrics)) if !extra.cancel.load(Ordering::Acquire) => self.offer(ui, lyrics, name),
+                _ => {}
+            }
+        }
         if let Some(track) = track.filter(|_| visible) {
             if !self.attempted {
                 self.attempted = true;
-                self.needs_provider = self.show_immediate(ui, track, online);
+                self.needs_provider = self.show_immediate(ui, track, catalog.is_some());
+            }
+            if self.extra_needed && self.extra.is_none() && !track.id.starts_with("local:")
+                && let Some(catalog) = catalog {
+                self.extra_needed = false;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (send, result) = mpsc::sync_channel(2);
+                for source in ["Element", "YouTube Music"] {
+                    if source == "Element" && !catalog.element.connected() { continue; }
+                    let (send, flag, track, catalog) = (send.clone(), cancel.clone(), track.clone(), catalog.clone());
+                    let _ = std::thread::Builder::new().name("lyrics-source".into()).spawn(move || {
+                        let lyrics = if source == "Element" { catalog.element.lyrics(&track, &flag) }
+                            else { catalog.youtube_music_lyrics(&track, &flag) };
+                        if let Some(lyrics) = lyrics && !flag.load(Ordering::Acquire) { let _ = send.send((source, lyrics)); }
+                    });
+                }
+                self.extra = Some(ExtraSources { cancel, result });
             }
             if self.needs_provider && self.pending.is_none() {
                 self.needs_provider = false;
                 self.start_provider_request(ui, track);
             }
         }
-        app.set_lyrics_pending(self.sources.is_empty() && self.target.is_some() && (self.needs_provider || self.pending.as_ref()
+        app.set_lyrics_pending(self.sources.is_empty() && self.target.is_some() && (self.needs_provider || self.extra.is_some() || self.pending.as_ref()
             .is_some_and(|request| !request.cancelled.load(Ordering::Relaxed))));
         let active = self.sources.get(self.selected).filter(|(_, lyrics)| lyrics.synced).map_or(-1, |(_, lyrics)| {
             let time = position - f64::from(self.offset_ms) + f64::from(LINE_LEAD_MS);
@@ -446,7 +478,7 @@ pub(crate) fn publish(ui: &MainWindow, state: &mut State) {
     let player = &state.desktop.player;
     let (track, position) = state.mirror.as_ref().map(|r| (Some(&r.queue[0]), r.position()))
         .unwrap_or_else(|| (player.queue().current(), player.position_ms));
-    state.lyrics_view.update(ui, track, position, state.catalog.is_some(), state.desktop.account_owner());
+    state.lyrics_view.update(ui, track, position, state.catalog.as_ref(), state.desktop.account_owner());
 }
 
 fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool) {

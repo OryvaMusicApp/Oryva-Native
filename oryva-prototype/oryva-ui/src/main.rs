@@ -394,6 +394,10 @@ impl State {
         self.desktop.providers.set_owner(ui, None, None);
         self.session_restore_error = false;
         ui.global::<App>().set_home_share_open(false);
+        ui.global::<App>().set_share_element_url("".into());
+        ui.global::<App>().set_share_element_id("".into());
+        ui.global::<App>().set_share_element_title("".into());
+        ui.global::<App>().set_share_element_artists("".into());
         ui.global::<App>().set_home_download_open(false);
         ui.global::<App>().set_download_title("".into());
         ui.global::<App>().set_download_artist("".into());
@@ -428,6 +432,12 @@ impl State {
         ui.global::<App>().set_speed_open(false);
         ui.global::<App>().set_devices_open(false);
         ui.global::<App>().set_volume_open(false);
+        let settings = ui.global::<Settings>();
+        settings.set_element_busy(false);
+        settings.set_element_connected(false);
+        settings.set_element_avatar(Default::default());
+        settings.set_element_verify(false);
+        settings.set_element_error("".into());
         if let Err(error) = self.desktop.detach_account_player(ui.global::<Shell>().get_expanded()) {
             eprintln!("Save account playback state: {error}");
         }
@@ -996,6 +1006,8 @@ fn track_origin(id: &str) -> TrackOrigin {
     let id = id.trim();
     if id.starts_with("local:") {
         TrackOrigin::Local
+    } else if id.starts_with("el:") {
+        TrackOrigin::Element
     } else if id.starts_with("au:") {
         TrackOrigin::Audius
     } else if id.starts_with("sc:") || id.starts_with("sc_") || id.starts_with("soundcloud:")
@@ -1016,6 +1028,7 @@ fn track_origins_leave_youtube_and_unknown_sources_unmarked() {
     }
     assert_eq!(track_origin("local:abc"), TrackOrigin::Local);
     assert_eq!(track_origin("au:abc"), TrackOrigin::Audius);
+    assert_eq!(track_origin("el:123"), TrackOrigin::Element);
 }
 
 /// A transport cursor change should not reset a large virtualized queue.
@@ -2223,7 +2236,7 @@ fn refresh_search_library(ui: &MainWindow, state: &mut State, reset: bool) {
         tracks.extend(state.search_results.iter().copied().skip(previous.tracks as usize)
             .filter(|&index| state.track(index).is_some_and(|track| seen.insert(track.id.clone()))));
         collections.extend(app.get_search_collections().iter().skip(previous.collections as usize));
-        if !tracks.is_empty() || !collections.is_empty() {
+        if (!tracks.is_empty() || !collections.is_empty()) && !ui.get_search_status().starts_with("Searching ") {
             ui.set_search_status("".into());
         } else if filter == remote::SearchFilter::Library {
             ui.set_search_status("No results".into());
@@ -2234,6 +2247,44 @@ fn refresh_search_library(ui: &MainWindow, state: &mut State, reset: bool) {
     app.set_search_collections(ModelRc::new(VecModel::from(collections)));
     let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
     ui.set_search_model(ModelRc::new(VecModel::from(rows)));
+}
+
+// Each provider publishes independently. Rebuild the same order after every
+// batch without disturbing the library prefix or each service's own ranking.
+fn mixed_song_order(indices: &[usize], origin: impl Fn(usize) -> TrackOrigin) -> Vec<usize> {
+    let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for &i in indices {
+        let group = match origin(i) {
+            TrackOrigin::SoundCloud => 1,
+            TrackOrigin::Audius => 2,
+            TrackOrigin::Element => 3,
+            _ => 0,
+        };
+        groups[group].push(i);
+    }
+    let mut sources = groups.map(Vec::into_iter);
+    let mut ordered = Vec::with_capacity(indices.len());
+    while ordered.len() < indices.len() {
+        ordered.extend(sources[0].by_ref().take(2));
+        for source in &mut sources[1..] { ordered.extend(source.next()); }
+    }
+    ordered
+}
+
+#[test]
+fn mixed_search_order_is_independent_of_network_timing() {
+    let origin = |i| match i {
+        0..=2 => TrackOrigin::Unmarked,
+        3..=4 => TrackOrigin::SoundCloud,
+        5 => TrackOrigin::Audius,
+        _ => TrackOrigin::Element,
+    };
+    for input in [[5,3,4,6,0,1,2], [0,1,2,6,3,4,5], [6,3,4,0,1,2,5]] {
+        let order = mixed_song_order(&input, origin);
+        assert_eq!(order, [0,1,3,5,6,2,4]);
+        assert_eq!(mixed_song_order(&order, origin), order);
+    }
+    assert_eq!(mixed_song_order(&[5,3,4], origin), [3,5,4]);
 }
 
 fn search_display_rows(
@@ -2253,7 +2304,7 @@ fn search_display_rows(
         kind: SearchDisplayKind::Collection, collection, ..Default::default()
     };
     let mut rows = Vec::new();
-    if matches!(filter, 0 | 2 | 4) {
+    if matches!(filter, 0 | 2 | 4 | 10) {
         let mut group = |title: &str, entries: Vec<SearchDisplayRow>| {
             if entries.is_empty() { return; }
             if !mobile {
@@ -2271,7 +2322,7 @@ fn search_display_rows(
         group("People", remaining().filter(|row| row.kind == USER).map(collection_row).collect());
         let query = query.trim().to_lowercase();
         let mut artists: Vec<_> = remaining().filter(|row| row.kind == ARTIST).collect();
-        if filter == 0 && !query.is_empty() && artists.iter().any(|row| row.title.to_lowercase() == query) {
+        if matches!(filter, 0 | 10) && !query.is_empty() && artists.iter().any(|row| row.title.to_lowercase() == query) {
             let music_match = artists.iter().any(|row| row.id.starts_with("UC") && row.title.to_lowercase() == query);
             artists.sort_by_cached_key(|row| (music_match && !row.id.starts_with("UC"), row.title.to_lowercase() != query));
             group("Artists", artists.drain(..).map(collection_row).collect());
@@ -2630,6 +2681,10 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 }
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
+    ui.global::<App>().on_cover_pending({
+        let state = state.clone();
+        move |slot, _, _| slot > 0 && state.try_borrow().is_ok_and(|s| s.covers.awaiting_cover(slot as usize - 1))
+    });
     state.borrow_mut().desktop.listen_for_audio(ui.as_weak());
     ui.on_audio_ready({
         let state = Rc::downgrade(&state);
@@ -3055,6 +3110,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(catalog) = state.catalog.clone() else { return };
             if track.catalog_unavailable == Some(true) || track.id.starts_with("local:") { return; }
             if action == 0 {
+                app.set_download_element(track.id.starts_with("el:"));
                 app.set_download_index(index);
                 app.set_download_title(track.title.into());
                 app.set_download_artist(track.artists.into());
@@ -3065,6 +3121,28 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let cache = state.desktop.audio_cache.clone().filter(|_| state.desktop.player.preferences.audio_cache_limit_gb > 0);
             let quality = state.desktop.player.preferences.audio_quality;
             let generation = cache.as_ref().map(|c| c.generation());
+            if action == 4 && track.id.starts_with("el:") {
+                let artwork = state.covers.disk.clone();
+                let Some(files) = state.desktop.downloads.clone() else { return };
+                let generation = files.generation();
+                let limit = state.desktop.player.preferences.download_limit_gb;
+                let weak = ui.as_weak();
+                app.set_home_download_busy(true);
+                app.set_home_download_status("Loading…".into());
+                std::thread::spawn(move || {
+                    let result = downloads::save_offline(&files, cache.as_ref(), &catalog, &track, quality,
+                        limit, &Default::default(), generation);
+                    if result.is_ok() && let Some(disk) = artwork {
+                        covers::save_element_art(&disk, &catalog, &track.cover_url);
+                    }
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        let app = ui.global::<App>();
+                        app.set_home_download_busy(false);
+                        app.set_home_download_status(result.err().unwrap_or("Download saved.").into());
+                    });
+                });
+                return;
+            }
             drop(state);
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             {
@@ -3730,6 +3808,7 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
         rows.extend(collections::search_rows(state, result.collections));
         let mut ids = HashSet::new();
         rows.retain(|row| ids.insert((if row.kind == collections::OWNED { collections::PLAYLIST } else { row.kind }, row.id.to_string())));
+        collections::merge_artist_rows(&mut rows, app.get_search_prefix().collections as usize);
         let has_collections = !rows.is_empty();
         app.set_search_collections(ModelRc::new(VecModel::from(rows)));
         let mut ids: HashSet<_> = state.search_results.iter().filter_map(|&index| state.track(index).map(|track| track.id.clone())).collect();
@@ -3743,21 +3822,16 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
                 state.search_results.push(index);
             }
         }
-        if ui.get_mobile() && app.get_search_active_filter() == remote::SearchFilter::All.index() {
-            // Preserve the library prefix and the first three primary matches.
-            let mut cursor = app.get_search_prefix().tracks as usize + 3;
-            for provider in [TrackOrigin::SoundCloud, TrackOrigin::Audius] {
-                if let Some(position) = state.search_results.iter().enumerate().skip(cursor)
-                    .find_map(|(pos, &i)| (track_origin(&state.track(i)?.id) == provider).then_some(pos))
-                {
-                    state.search_results[cursor..=position].rotate_right(1);
-                    cursor += 1;
-                }
-            }
+        if matches!(remote::SearchFilter::from_index(app.get_search_active_filter(), &app.get_search_text()),
+            remote::SearchFilter::All | remote::SearchFilter::Songs) {
+            let prefix = (app.get_search_prefix().tracks as usize).min(state.search_results.len());
+            let ordered = mixed_song_order(&state.search_results[prefix..], |i|
+                state.track(i).map_or(TrackOrigin::Unmarked, |t| track_origin(&t.id)));
+            state.search_results[prefix..].copy_from_slice(&ordered);
         }
         let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
         let has_results = !rows.is_empty() || has_collections;
-        if has_results {
+        if result.complete && has_results {
             ui.set_search_status("".into());
         } else if result.complete {
             ui.set_search_status(result.error.unwrap_or_else(|| "No results".into()).into());

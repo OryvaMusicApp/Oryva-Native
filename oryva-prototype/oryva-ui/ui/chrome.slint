@@ -14,6 +14,7 @@ export global Shell {
     out property <image> youtube-liked-cover: @image-url("icons/youtube-liked.svg");
     public pure function provider-cover(source: string) -> image {
         return source == "spotify" ? @image-url("icons/spotify-playlist-cover.svg")
+            : source == "element" ? @image-url("icons/element-playlist-cover.svg")
             : source == "yandex" ? @image-url("icons/yandex-playlist-cover.svg") : @image-url("");
     }
     in-out property <length> window-width;
@@ -231,6 +232,21 @@ export component ChromeButton inherits Rectangle {
         }
         clicked => { root.clicked(); }
     }
+}
+
+export component TrackLikeButton inherits ChromeButton {
+    in property <bool> liked;
+    in property <color> outline: Theme.foreground;
+    icon: @image-url("icons/heart.svg");
+    alternate-icon: @image-url("icons/liked.svg");
+    show-alternate: root.liked;
+    icon-size: 20px;
+    selected: root.liked;
+    nav: true;
+    tint: root.liked ? #ff3b5c : root.outline;
+    animate tint { duration: 150ms; }
+    disabled-opacity: root.liked ? 1 : 0.55;
+    label: Language.t(root.liked ? "Unlike" : "Like");
 }
 
 export component OryvaSidebar inherits Rectangle {

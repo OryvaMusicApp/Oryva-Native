@@ -215,6 +215,7 @@ impl AudioCache {
     pub fn watch_stream(&self, id: &str, quality: AudioQuality, audio: &AudioFile, generation: u64) {
         use crate::catalog::AudioStream;
         match &audio.1 {
+            Some(AudioStream::Element(remote)) => remote.attach_cache(self.clone(), id, quality, generation),
             Some(AudioStream::Ranges(remote)) => remote.attach_cache(self.clone(), id, quality, generation),
             Some(AudioStream::Hls(hls)) => hls.attach_cache(self.clone(), id, quality, generation),
             None => {}

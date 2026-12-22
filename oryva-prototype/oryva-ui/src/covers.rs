@@ -22,6 +22,8 @@ const RETRY_BELOW: usize = MAX_PENDING * 3 / 4;
 const NETWORK_LIMIT: usize = 12; // four active, at most eight waiting when saturated
 const FRESH: Duration = Duration::from_secs(24 * 3600);
 const REFRESH_RETRY: Duration = Duration::from_secs(60);
+const ELEMENT_GRID: u32 = 320;
+const ELEMENT_ART: u32 = 896;
 type Fetch = Result<Option<(Vec<u8>, String)>, String>; // None = HTTP 304
 
 #[derive(Default, Debug)]
@@ -167,14 +169,31 @@ impl CoverCache {
                     disk_notify();
                     continue;
                 }
+                if let (Some(cache), Some(url)) = (&request.disk, request.source.url())
+                    && url.starts_with("element:") && request.target <= ELEMENT_GRID
+                {
+                    let key = format!("grid-v1:{url}");
+                    if let Some(entry) = cache.lookup(&key, Duration::MAX) {
+                        let hit = decode(&request, &local_fetch, Some(&entry.bytes));
+                        if hit.decoded.is_ok() {
+                            if disk_result.send(Completion::Ready(hit)).is_err() { break; }
+                            disk_notify();
+                            continue;
+                        }
+                        invalid.fetch_add(1, Ordering::Relaxed);
+                        cache.discard_corrupt(&key, &entry.bytes);
+                    }
+                }
                 if let Some(cache) = &request.disk
                     && let Some(url) = request.source.url()
                     && let Some(entry) = cache.lookup_cover(url)
                 {
                     let mut hit = decode(&request, &local_fetch, Some(&entry.bytes));
                     if hit.decoded.is_ok() {
-                        let stale = entry.age >= FRESH;
-                        hit.check_at = Some(Instant::now() + if stale { REFRESH_RETRY } else { FRESH - entry.age });
+                        // Element keys identify a file, not a mutable HTTP resource.
+                        let immutable = url.starts_with("element:");
+                        let stale = !immutable && entry.age >= FRESH;
+                        hit.check_at = (!immutable).then(|| Instant::now() + if stale { REFRESH_RETRY } else { FRESH - entry.age });
                         if disk_result.send(Completion::Ready(hit)).is_err() { break; }
                         disk_notify();
                         // Paint first. Only the disk thread reserves slots; leave
@@ -436,6 +455,11 @@ impl CoverCache {
         before != self.failed.len()
     }
 
+    pub fn awaiting_cover(&self, cover: usize) -> bool {
+        self.pending.iter().any(|key| key.cover == cover)
+            || self.deferred.iter().any(|key| key.cover == cover)
+    }
+
     pub fn progress(&self) -> (usize, usize) {
         (self.requested, self.pending.len())
     }
@@ -479,7 +503,8 @@ fn decode(
     let mut downloaded = None;
     let response = |decoded, decode_time| Response {
         key: request.key, disk: request.disk.clone(), refresh: request.refresh.is_some(),
-        check_at: (network && request.disk.is_some()).then(|| Instant::now() + FRESH),
+        check_at: (network && request.disk.is_some() && !request.source.url().is_some_and(|s| s.starts_with("element:")))
+            .then(|| Instant::now() + FRESH),
         decoded, network, disk_hit: cached.is_some(), decode_time,
     };
     let decoded = match &request.source {
@@ -507,7 +532,9 @@ fn decode(
                 let bytes = cached.unwrap_or_else(|| downloaded.as_ref().unwrap().0.as_slice());
                 started = Instant::now();
                 let reader = Cursor::new(bytes);
-                let image = if matches!(request.source, CoverSource::Banner(_)) {
+                let image = if url.starts_with("element:") {
+                    decode_element_cover(reader, request.target, request.disk.as_ref(), url, cached.is_none())?
+                } else if matches!(request.source, CoverSource::Banner(_)) {
                     read_image(reader)?.thumbnail(request.target, request.target).into_rgba8()
                 } else {
                     decode_image(reader, request.target)?
@@ -531,17 +558,23 @@ fn decode(
     if decoded.is_ok() && let (Some(cache), Some(url), Some((bytes, validator))) =
         (&request.disk, request.source.url(), downloaded)
     {
-        let _ = cache.store_artwork(url, &bytes, &validator);
+        if !url.starts_with("element:") {
+            let _ = cache.store_artwork(url, &bytes, &validator);
+        }
     }
     response(decoded.map(Some), decode_time)
 }
 
 fn read_image(reader: impl Read + Seek + std::io::BufRead) -> Result<image::DynamicImage, String> {
+    read_bounded(reader, 2048, 32)
+}
+
+fn read_bounded(reader: impl Read + Seek + std::io::BufRead, side: u32, mib: u64) -> Result<image::DynamicImage, String> {
     let mut reader = image::ImageReader::new(reader).with_guessed_format().map_err(|error| error.to_string())?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(32 * 1024 * 1024);
+    limits.max_image_width = Some(side);
+    limits.max_image_height = Some(side);
+    limits.max_alloc = Some(mib * 1024 * 1024);
     reader.limits(limits);
     reader.decode().map_err(|error| error.to_string())
 }
@@ -577,8 +610,71 @@ fn cover_side(image: &image::DynamicImage) -> u32 {
 }
 
 fn decode_image(reader: impl Read + Seek + std::io::BufRead, target: u32) -> Result<image::RgbaImage, String> {
+    square_cover(read_image(reader)?, target)
+}
+
+/// Called by explicit download workers, including for rows never scrolled into view.
+pub(super) fn save_element_art(cache: &ArtworkCache, catalog: &Catalog, url: &str) {
+    if !url.starts_with("element:") { return; }
+    if let Some(entry) = cache.lookup_cover(url) {
+        if cache.lookup(&format!("grid-v1:{url}"), Duration::MAX).is_some() { return; }
+        if decode_element_cover(Cursor::new(&entry.bytes), ELEMENT_GRID, Some(cache), url, false).is_ok() { return; }
+    }
+    if let Ok(bytes) = catalog.cover(url) {
+        let _ = decode_element_cover(Cursor::new(&bytes), ELEMENT_GRID, Some(cache), url, true);
+    }
+}
+
+fn store_element_art(cache: &ArtworkCache, key: &str, image: &image::DynamicImage) -> std::io::Result<()> {
+    let mut bytes = Cursor::new(Vec::new());
+    if image.color().has_alpha() {
+        image.write_to(&mut bytes, image::ImageFormat::Png).map_err(std::io::Error::other)?;
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88)
+            .encode_image(image).map_err(std::io::Error::other)?;
+    }
+    cache.store(key, bytes.get_ref())
+}
+
+fn decode_element_cover(reader: Cursor<&[u8]>, target: u32, disk: Option<&ArtworkCache>, url: &str, downloaded: bool) -> Result<image::RgbaImage, String> {
+    // Element sends original album art, commonly 3000px. Bound peak allocation
+    // to one full-resolution decode across disk and network workers.
+    static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let bytes = *reader.get_ref();
+    let (width, height) = image::ImageReader::new(reader.clone()).with_guessed_format()
+        .map_err(|e| e.to_string())?.into_dimensions().map_err(|e| e.to_string())?;
+    let side = width.max(height);
+    if !downloaded && side <= ELEMENT_GRID { return decode_image(reader, target); }
+    let image = if side > ELEMENT_ART {
+        let _guard = DECODE.lock().unwrap_or_else(|e| e.into_inner());
+        read_bounded(reader, 4096, 64)?.thumbnail(ELEMENT_ART, ELEMENT_ART)
+    } else {
+        read_image(reader)?
+    };
+    if let Some(cache) = disk {
+        // Migrate old full-resolution entries on first read. Keep unmasked
+        // pixels so cards, circular portraits and the player share the files.
+        if side > ELEMENT_ART {
+            if store_element_art(cache, url, &image).is_err() && downloaded {
+                let _ = cache.store(url, bytes);
+            }
+        } else if downloaded {
+            let _ = cache.store(url, bytes);
+        }
+        if side > ELEMENT_GRID {
+            let key = format!("grid-v1:{url}");
+            if downloaded || target <= ELEMENT_GRID || side > ELEMENT_ART {
+                let grid = image.thumbnail(ELEMENT_GRID, ELEMENT_GRID);
+                let _ = store_element_art(cache, &key, &grid);
+                if target <= ELEMENT_GRID { return square_cover(grid, target); }
+            }
+        }
+    }
+    square_cover(image, target)
+}
+
+fn square_cover(image: image::DynamicImage, target: u32) -> Result<image::RgbaImage, String> {
     use image::{GenericImageView, imageops};
-    let image = read_image(reader)?;
     let (width, height) = image.dimensions();
     if width == height {
         return Ok(if width == target { image.into_rgba8() } else {
@@ -618,6 +714,113 @@ fn round_corners(image: &mut image::RgbaImage, radius: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a linked local Element account; reports only artwork diagnostics"]
+    fn live_element_grid() {
+        let mut account = oryva_platform::account::AccountClient::new().ok().unwrap();
+        let user = account.restore().ok().flatten().expect("Oryva session unavailable");
+        let owner = account.account_key(&user).unwrap();
+        let disk = ArtworkCache::new(&crate::desktop::profile_dir().unwrap(), &owner);
+        let catalog = Catalog::new().unwrap();
+        catalog.element.restore(&owner);
+        let start = Instant::now();
+        while !catalog.element.connected() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let tracks = catalog.element.favorites(|| false).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = ArtworkCache::new(temp.path(), "synthetic");
+        let mut failed = 0;
+        let mut seen = HashSet::new();
+        for (i, track) in tracks.iter().enumerate().take(40).skip(10) {
+            let url = &track.cover_url;
+            if !url.starts_with("element:") || !seen.insert(url) { continue; }
+            let cached = disk.lookup(&format!("grid-v1:{url}"), Duration::MAX).or_else(|| disk.lookup(url, Duration::MAX));
+            let now = Instant::now();
+            let result = if let Some(entry) = cached {
+                decode_element_cover(Cursor::new(&entry.bytes), 192, Some(&scratch), url, false).map(|_| "disk")
+            } else {
+                catalog.cover(url).and_then(|bytes| {
+                    decode_element_cover(Cursor::new(&bytes), 192, Some(&scratch), url, true).map(|_| "network")
+                })
+            };
+            failed += usize::from(result.is_err());
+            eprintln!("art {}: {result:?} {:?}", i+1, now.elapsed());
+        }
+        assert_eq!(failed, 0);
+    }
+
+    #[test]
+    fn saturated_element_grid_retries_visible_tiles_without_scrolling() {
+        let root = tempfile::tempdir().unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(48, 48).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = CoverCache::with_fetch(16 << 20, true, move |_, _|
+            Ok(Some((png.get_ref().clone(), String::new()))), move || { let _ = tx.send(()); });
+        cache.disk = Some(ArtworkCache::new(root.path(), "grid"));
+        let count = MAX_PENDING + 12;
+        let render = |cache: &mut CoverCache| {
+            for cover in 0..count {
+                let key = CoverKey { cover, size: 64, corner_radius: 6, blurred: false };
+                cache.get_or_request(key, || CoverSource::Remote(format!("element:{}", cover + 1).into()));
+            }
+        };
+        render(&mut cache);
+        assert!(cache.awaiting_cover(0));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while cache.entries.len() < count {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if let Some((_, true)) = cache.poll() { render(&mut cache); }
+        }
+        assert_eq!(cache.metrics.network_requests, count);
+        assert!((0..count).all(|cover| !cache.awaiting_cover(cover)));
+    }
+
+    #[test]
+    fn element_grid_and_player_reopen_without_network_or_cross_account_access() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = ArtworkCache::new(root.path(), "a");
+        let url = "element:42";
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1200, 1200).write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = CoverCache::with_fetch(4 << 20, true, move |_, _| {
+            Ok(Some((bytes.get_ref().clone(), String::new())))
+        }, move || { let _ = tx.send(()); });
+        cache.disk = Some(disk.clone());
+        let key = CoverKey { cover: 0, size: 192, corner_radius: 10, blurred: false };
+        cache.get_or_request(key, || CoverSource::Remote(url.into()));
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        cache.poll().unwrap();
+        drop(cache);
+        for (name, side) in [(url, ELEMENT_ART), ("grid-v1:element:42", ELEMENT_GRID)] {
+            let data = disk.read(name, Duration::MAX).unwrap();
+            assert_eq!(image::load_from_memory(&data).unwrap().width(), side);
+            assert!(ArtworkCache::new(root.path(), "b").read(name, Duration::MAX).is_none());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut offline = CoverCache::with_fetch(4 << 20, true, |_, _| panic!("network"), move || { let _ = tx.send(()); });
+        offline.disk = Some(disk);
+        for size in [128, 640] {
+            let key = CoverKey { size, ..key };
+            offline.get_or_request(key, || CoverSource::Remote(url.into()));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            offline.poll().unwrap();
+            assert_eq!(offline.pixels(key).unwrap().width(), u32::from(size));
+        }
+        assert_eq!(offline.metrics.disk_hits, 2);
+        assert_eq!(offline.metrics.network_requests, 0);
+    }
+
+    #[test]
+    fn element_art_above_standard_image_limit_is_resized() {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3000, 2160).write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
+        bytes.set_position(0);
+        assert_eq!(decode_element_cover(Cursor::new(bytes.get_ref().as_slice()), 144, None, "element:1", true).unwrap().dimensions(), (144, 144));
+    }
 
     #[test]
     fn letterboxed_video_art_fills_the_square_without_cropping_regular_covers() {

@@ -1054,7 +1054,18 @@ impl AccountClient {
         Ok(share.url)
     }
 
-    /// Public links for catalog tracks and albums, using the same share service as playlists.
+    fn catalog_snapshot(title: &str, subtitle: &str, cover: &str) -> Value {
+        let mut snapshot = json!({"title": title});
+        if !subtitle.trim().is_empty() { snapshot["subtitle"] = json!(subtitle); }
+        if let Ok(url) = Url::parse(cover)
+            && url.scheme() == "https" && url.has_host() && url.username().is_empty()
+            && url.password().is_none() && url.fragment().is_none() && url.query().is_none() {
+            snapshot["coverUrl"] = json!(cover);
+        }
+        snapshot
+    }
+
+    /// Public links for catalog tracks, artists and albums.
     pub fn share_catalog_entity(&mut self, kind: &str, id: &str, title: &str, subtitle: &str, cover_url: &str) -> Result<String, Error> {
         if !matches!(kind, "track" | "album" | "artist") || id.is_empty()
             || ["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| id.starts_with(*prefix)) {
@@ -1066,7 +1077,7 @@ impl AccountClient {
         let share: Share = self.request(Method::POST, endpoint(LEGACY_API, &["v1", "shares"]),
             Some(json!({
                 "type": kind, "entityId": id,
-                "snapshot": { "title": title, "subtitle": subtitle, "coverUrl": cover_url },
+                "snapshot": Self::catalog_snapshot(title, subtitle, cover_url),
                 "authBackend": backend,
             })))?;
         if !share.url.starts_with("https://") { return Err(Error::InvalidResponse); }
@@ -1534,6 +1545,7 @@ fn resolve_cover(base: &Url, track: &mut AccountTrack) {
 }
 
 fn media_url(base: &Url, path: &str) -> String {
+    if path.starts_with("element:") { return path.to_owned(); }
     if path.starts_with("data:image/") { return path.to_owned(); }
     if path.starts_with("//") { return format!("https:{path}"); }
     if path.is_empty() || path.starts_with("https://") || path.starts_with("http://") {
@@ -1751,6 +1763,14 @@ fn solve(challenge: Challenge) -> Result<Value, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_snapshot_omits_empty_and_private_artwork() {
+        for url in ["", "element:42", "https://example.org/a?key=test"] {
+            assert_eq!(super::AccountClient::catalog_snapshot("Artist", "", url), serde_json::json!({"title":"Artist"}));
+        }
+        assert_eq!(super::AccountClient::catalog_snapshot("Song", "Artist", "https://example.org/a"),
+            serde_json::json!({"title":"Song","subtitle":"Artist","coverUrl":"https://example.org/a"}));
+    }
     mod security_contract;
     use super::*;
 

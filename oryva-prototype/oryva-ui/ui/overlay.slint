@@ -1,4 +1,4 @@
-import { ChromeButton } from "chrome.slint";
+import { ChromeButton, TrackLikeButton } from "chrome.slint";
 import { Language } from "language.slint";
 import { TrackOrigin, SourceLine } from "source-badge.slint";
 import { Settings, ShortcutAction, ShortcutScope } from "settings.slint";
@@ -120,11 +120,10 @@ export component OverlayWindow inherits Window {
                         clicked => { if !self.dragging { root.restore-main(); } }
                     }
                 }
-                ChromeButton {
-                    width: 26px; height: 26px; icon-size: 15px;
-                    icon: root.liked ? @image-url("icons/liked.svg") : @image-url("icons/heart.svg");
-                    label: Language.t(root.liked ? "Unlike" : "Like"); enabled: root.can-like;
-                    tint: root.liked ? #ff3b5c : self.hovered ? white : #ffffff66; clicked => { root.like(); }
+                TrackLikeButton {
+                    width: 26px; height: 26px;
+                    liked: root.liked; outline: white; enabled: root.can-like;
+                    clicked => { root.like(); }
                 }
                 ChromeButton {
                     width: 26px; height: 26px; icon-size: 15px; icon: @image-url("icons/previous.svg");

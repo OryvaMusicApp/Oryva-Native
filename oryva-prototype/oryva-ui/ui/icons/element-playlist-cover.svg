@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="base" x2="1" y2="1">
+      <stop stop-color="#635d71"/><stop offset=".54" stop-color="#282532"/><stop offset="1" stop-color="#0e0d12"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#ece7ff" stop-opacity=".3"/><stop offset="1" stop-color="#eee8ff" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="corners"><rect width="512" height="512" rx="36"/></clipPath>
+  </defs>
+  <g clip-path="url(#corners)">
+  <path fill="url(#base)" d="M0 0h512v512H0z"/>
+  <circle cx="412" cy="68" r="385" fill="url(#halo)"/>
+  <g fill="none" stroke="#fff" stroke-opacity=".09" stroke-width="1.5">
+    <circle cx="426" cy="79" r="172"/><circle cx="426" cy="79" r="206"/>
+    <circle cx="85" cy="419" r="213"/><circle cx="85" cy="419" r="248"/>
+  </g>
+  <g fill="#fff" transform="translate(125 125) scale(20.3)">
+    <path d="M4.972 2.383A5.023 5.023 0 1 0 10.63 6.963A3.865 3.865 0 0 1 4.972 2.383Z"/>
+    <circle cx="8.614" cy="3.668" r="3.521"/>
+  </g>
+  </g>
+</svg>

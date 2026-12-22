@@ -1,5 +1,7 @@
 //! Catalog-only YouTube Music search through the public Oryva web transport.
-use std::{collections::HashSet, io::Read, time::{Duration, Instant}};
+use std::{collections::HashSet, io::Read, time::Instant};
+#[cfg(test)]
+use std::time::Duration;
 
 use oryva_core::catalog::{
     Album, AlbumCredit, Artist, ArtistCredit, Cover, Playlist, SearchResult, Track,
@@ -17,15 +19,6 @@ const WEB_REMIX_VERSION: &str = "1.20260911.08.00";
 const ARTIST: &str = "MUSIC_PAGE_TYPE_ARTIST";
 const ALBUM: &str = "MUSIC_PAGE_TYPE_ALBUM";
 const PLAYLIST: &str = "MUSIC_PAGE_TYPE_PLAYLIST";
-
-pub(super) fn search(
-    client: &Client,
-    origin: &Url,
-    query: &str,
-    kind: &str,
-) -> Result<Vec<SearchResult>, String> {
-    search_until(client, origin, query, kind, Instant::now() + Duration::from_secs(6))
-}
 
 pub(super) fn search_until(
     client: &Client, origin: &Url, query: &str, kind: &str, deadline: Instant,

@@ -152,6 +152,7 @@ const GROUPS: &[(&str, &[SettingsPage])] = &[
             SettingsPage::Youtube,
             SettingsPage::Yandex,
             SettingsPage::Spotify,
+            SettingsPage::Element,
             SettingsPage::Connect,
             SettingsPage::Discord,
         ],
@@ -1078,6 +1079,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
             "Import your liked tracks from Yandex Music.",
             "яндекс музыка импорт",
         ),
+        SettingsPage::Element => ("Element", "elemsocial.com", "music музыка sign in"),
         SettingsPage::Spotify => (
             "Spotify",
             "Export your Liked Songs or a playlist in Exportify, then import the CSV here.",
@@ -1246,6 +1248,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_show_cached(prefs.show_cached_collection);
     settings.set_show_local(prefs.show_local_collection);
     settings.set_hide_yandex_imports(prefs.hide_yandex_imports);
+    settings.set_hide_element_imports(prefs.hide_element_imports);
     settings.set_hide_spotify_imports(prefs.hide_spotify_imports);
     settings.set_remember_category(prefs.remember_library_category);
     settings.set_remember_layout(prefs.remember_library_layout);
@@ -1781,6 +1784,40 @@ fn install_tray_help(ui: &MainWindow) {
 
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let options = ui.global::<Settings>();
+    if let Some(element) = state.borrow().catalog.as_ref().map(|c| c.element.clone()) {
+        let weak = ui.as_weak();
+        options.on_element_login(move |email, secret| {
+            let Some(ui) = weak.upgrade() else { return };
+            let settings = ui.global::<Settings>();
+            if settings.get_element_busy() {return}
+            settings.set_element_error("".into());
+            if element.connected() {
+                element.sign_out();
+                settings.set_element_avatar(Default::default());
+                settings.set_element_connected(false);
+                settings.set_element_verify(false);
+                return;
+            }
+            let element = element.clone();
+            let epoch = element.epoch();
+            let weak = weak.clone();
+            let verify = settings.get_element_verify();
+            settings.set_element_busy(true);
+            let email = email.to_string();
+            let secret = zeroize::Zeroizing::new(secret.to_string());
+            std::thread::spawn(move || {
+                let result = element.login(epoch, &email, &secret, verify);
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if element.epoch()!=epoch {return}
+                    let settings = ui.global::<Settings>();
+                    settings.set_element_busy(false);
+                    settings.set_element_connected(element.connected());
+                    settings.set_element_verify(matches!(result, Ok(false)));
+                    if result.is_err() {settings.set_element_error("Couldn’t complete this step. Try again.".into());}
+                });
+            });
+        });
+    }
     install_playback(ui, state.clone());
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     state.borrow().desktop.providers.install(ui);
@@ -1949,6 +1986,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_title(title.into());
                 settings.set_description(description.into());
                 settings.set_page(page);
+                if page == SettingsPage::Element && let Ok(state) = state.try_borrow() {
+                    settings.set_element_connected(state.catalog.as_ref().is_some_and(|c| c.element.connected()));
+                }
                 settings.invoke_refresh_provider();
                 if page == SettingsPage::Shortcuts {
                     // A hidden page may have skipped a preferences refresh.
@@ -2116,6 +2156,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::VolumeRepeats => prefs.volume_shortcut_repeats != value,
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled != value,
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports != value,
+                crate::SettingsToggle::HideElementImports => prefs.hide_element_imports != value,
                 crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports != value,
                 crate::SettingsToggle::Liked => prefs.show_liked_collection != value,
                 crate::SettingsToggle::CloseToTray => prefs.close_to_tray != value,
@@ -2142,6 +2183,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::Cached => prefs.show_cached_collection = value,
                 crate::SettingsToggle::Local => prefs.show_local_collection = value,
                 crate::SettingsToggle::HideYandexImports => prefs.hide_yandex_imports = value,
+                crate::SettingsToggle::HideElementImports => prefs.hide_element_imports = value,
                 crate::SettingsToggle::HideSpotifyImports => prefs.hide_spotify_imports = value,
                 crate::SettingsToggle::RememberCategory => {
                     prefs.remember_library_category = value;
@@ -2163,6 +2205,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 setting,
                 crate::SettingsToggle::Liked | crate::SettingsToggle::Local | crate::SettingsToggle::Cached
                 | crate::SettingsToggle::HideYandexImports | crate::SettingsToggle::HideSpotifyImports
+                | crate::SettingsToggle::HideElementImports
             ) {
                 crate::collections::library_rows(&ui, &state);
             }
@@ -2468,8 +2511,9 @@ mod tests {
                 .iter()
                 .map(|group| group.tabs.row_count())
                 .collect::<Vec<_>>(),
-            [3, 2, 5, 4]
+            [3, 2, 6, 4]
         );
+        assert_eq!(groups("elemsocial.com", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Element);
         assert_eq!(groups("сменить почту", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Account);
         assert_eq!(groups("из препорука", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
         let matched = groups("  ЭКВАЛАЙЗЕР  ", false);

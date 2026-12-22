@@ -106,6 +106,31 @@ fn playlist_songs(body: &Value) -> impl Iterator<Item = catalog::Track> + '_ {
         })
 }
 
+fn youtube_lyrics_text(body: &Value) -> Option<crate::lyrics::Lyrics> {
+    let section = &body["contents"]["sectionListRenderer"]["contents"][0];
+    let timed = &section["musicLyricsRenderer"]["lyrics"]["timedLyricsModel"]["lyricsData"]["timedLyricsData"];
+    if let Some(rows) = timed.as_array()
+        && let Some(lyrics) = crate::lyrics::timed_lines(rows.iter().filter_map(|row| {
+            let start = &row["cueRange"]["startTimeMilliseconds"];
+            Some((start.as_u64().or_else(|| start.as_str()?.parse().ok())?, row["lyricLine"].as_str()?))
+        })) { return Some(lyrics); }
+    let runs = section["musicDescriptionShelfRenderer"]["description"]["runs"].as_array()?;
+    let raw = runs.iter().filter_map(|r| r["text"].as_str()).collect::<String>();
+    let lyrics = crate::lyrics::Lyrics::from_text(&raw);
+    (!lyrics.lines.is_empty()).then_some(lyrics)
+}
+
+#[test]
+fn youtube_lyrics_ignore_attribution_and_parse_timing() {
+    let plain = json!({"contents":{"sectionListRenderer":{"contents":[{"musicDescriptionShelfRenderer":{
+        "description":{"runs":[{"text":"One\nTwo"}]},"footer":{"runs":[{"text":"Credit"}]}}}]}}});
+    assert_eq!(youtube_lyrics_text(&plain).unwrap().lines.len(), 2);
+    let timed = json!({"contents":{"sectionListRenderer":{"contents":[{"musicLyricsRenderer":{"lyrics":{
+        "timedLyricsModel":{"lyricsData":{"timedLyricsData":[{"cueRange":{"startTimeMilliseconds":"1000"},"lyricLine":"Test"}]}}
+    }}}]}}});
+    assert_eq!(youtube_lyrics_text(&timed).unwrap().lines[0].at_ms, Some(1000));
+}
+
 fn remaining(deadline: Instant) -> Result<Duration, String> {
     deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
         .ok_or_else(|| "My Vibe: request timed out".into())
@@ -132,6 +157,54 @@ impl Catalog {
             }
             result => result,
         }
+    }
+
+    // Discord cannot fetch authenticated Element images. Only use a public
+    // catalogue match; never upload cover bytes or pass through a session URL.
+    pub fn element_presence_cover(&self, track: &Track) -> Option<String> {
+        if !self.default_vibe_catalog() || crate::element::track_link(&track.id).is_none()
+            || track.only_on_device.is_some() || track.artists.trim().is_empty()
+            || track.title.trim().is_empty() || track.duration_ms <= 0. { return None; }
+        let query = format!("{} {}", track.artists, track.title);
+        let rows = self.vibe_search(&query, "track", Instant::now() + Duration::from_secs(6)).ok()?;
+        rows.into_iter().find_map(|row| {
+            let SearchResult::Track { track: hit, .. } = row else { return None };
+            let hit = self.oryva_track(hit);
+            if youtube_video_id(&hit.id).is_none() || hit.duration_ms <= 0.
+                || !crate::chart_match::same_artist_recording(track, &hit) { return None; }
+            let url = &hit.cover_url;
+            if url.len() <= 256 && !url.contains(['?', '#', '@']) && [
+                "https://yt3.googleusercontent.com/", "https://lh3.googleusercontent.com/",
+                "https://i.ytimg.com/", "https://yt3.ggpht.com/",
+            ].iter().any(|prefix| url.starts_with(prefix)) {
+                return Some(url.clone());
+            }
+            Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", youtube_video_id(&hit.id)?))
+        })
+    }
+
+    pub fn youtube_music_lyrics(&self, track: &Track, cancel: &std::sync::atomic::AtomicBool) -> Option<crate::lyrics::Lyrics> {
+        let stopped = || cancel.load(std::sync::atomic::Ordering::Acquire);
+        if stopped() || track.id.starts_with("local:") || !self.default_vibe_catalog() { return None; }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let video = if let Some(video) = youtube_video_id(&track.id) { video.to_owned() } else {
+            let q = format!("{} {}", track.artists, track.title);
+            self.vibe_search(&q, "track", deadline).ok()?.into_iter().find_map(|r| {
+                let SearchResult::Track { track: hit, .. } = r else { return None };
+                let hit = self.oryva_track(hit);
+                if !crate::chart_match::same_artist_recording(track, &hit) { return None; }
+                youtube_video_id(&hit.id).map(str::to_owned)
+            })?
+        };
+        if stopped() { return None; }
+        let _slot = ResponseSlot::acquire(deadline).ok()?;
+        let next = self.vibe_music("next", json!({"videoId":video,"context":music_context()}), deadline).ok()?;
+        let tabs = &next["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"];
+        let browse = tabs.as_array()?.iter().find_map(|t| t["tabRenderer"]["endpoint"]["browseEndpoint"]["browseId"]
+            .as_str().filter(|id| id.starts_with("MPLY") && id.len() <= 512))?;
+        if stopped() { return None; }
+        let body = self.vibe_music("browse", json!({"browseId":browse,"context":music_context()}), deadline).ok()?;
+        youtube_lyrics_text(&body)
     }
 
     fn music_radio(&self, video: &str, deadline: Instant) -> Result<Vec<Track>, String> {
@@ -175,7 +248,7 @@ impl Catalog {
             .filter(is_vibe_track).take(RADIO_SIZE).collect())
     }
 
-    fn vibe_search(&self, query: &str, kind: &str, deadline: Instant) -> Result<Vec<SearchResult>, String> {
+    pub(in crate::catalog) fn vibe_search(&self, query: &str, kind: &str, deadline: Instant) -> Result<Vec<SearchResult>, String> {
         let _slot = ResponseSlot::acquire(deadline)?;
         if self.default_vibe_catalog() {
             match self.vibe_music("search", search_payload(query, kind)?, deadline) {

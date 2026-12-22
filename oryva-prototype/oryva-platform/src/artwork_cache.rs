@@ -46,7 +46,7 @@ pub fn fetch_artwork(
     let plain = || catalog.cover(url).map(|bytes| Some((bytes, String::new())));
     // The full-size resource and its small fallback have different validators.
     // Keep the original URL as the cache key and let Catalog try both.
-    if url.starts_with("data:") || crate::catalog::yandex_full_cover(url).is_some() { return plain(); }
+    if url.starts_with("element:") || url.starts_with("data:") || crate::catalog::yandex_full_cover(url).is_some() { return plain(); }
     let conditional = condition(validator);
     let pool = if conditional.is_some() { &CONDITIONAL } else { &PLAIN };
     let Some(client) = pool.get_or_init(|| Client::builder()

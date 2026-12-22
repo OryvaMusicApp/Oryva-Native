@@ -780,10 +780,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 return;
             }
             let spotify_likes = link == "spotify-likes";
+            let element_likes = link == "element-likes";
             let playlist = oryva_platform::integrations::playlist::parse(if spotify_likes {
                 "https://open.spotify.com/collection/tracks"
             } else { &link });
-            if !link.is_empty() && playlist.is_none() {
+            if !link.is_empty() && playlist.is_none() && !element_likes {
                 settings.set_import_message("Unrecognized or unsupported link".into());
                 return;
             }
@@ -800,6 +801,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             import.job = Some(receive);
             settings.set_import_busy(true);
             settings.set_import_yandex(yandex);
+            settings.set_import_element(element_likes);
             settings.set_import_from_link(playlist.is_some() && !spotify_likes);
             if import.owner.is_none() {
                 reset(&settings, &mut import);
@@ -812,7 +814,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 return;
             }
             settings.set_import_message(
-                if playlist.is_some() {
+                if playlist.is_some() || element_likes {
                     "Importing…"
                 } else if yandex {
                     "Reading liked tracks from Yandex Music…"
@@ -829,6 +831,17 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         let source = playlist.as_ref().map(|p| p.source)
                             .unwrap_or(if yandex { "yandex" } else { "spotify" });
                         let cancelled = || alive.strong_count() == 0;
+                        if element_likes {
+                            let catalog = catalog.as_ref().ok_or("Could not reach the Oryva catalog")?;
+                            let tracks = catalog.element.favorites(cancelled)
+                                .map_err(|_| "Couldn’t complete this step. Try again.")?;
+                            if tracks.is_empty() { return Err("No results found"); }
+                            return Ok(Review {
+                                title: "Liked Songs from Element".into(), total: tracks.len(), tracks,
+                                source: "element", proposals: Vec::new(), yandex_likes: false,
+                                progress: SaveProgress::default(),
+                            });
+                        }
                         let last = std::sync::Mutex::new(None::<Instant>);
                         let progress = |done: usize, total: usize| {
                             if cancelled() { return false; }
@@ -1159,10 +1172,23 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let mut native_youtube = false;
     let mut youtube_avatar_slot = 0;
     let mut youtube_avatar_loaded = false;
+    let mut avatar_epoch = None;
+    let mut avatar_request = None::<std::sync::mpsc::Receiver<Result<String, String>>>;
+    let mut avatar_slot = 0;
+    let mut avatar_checked = None::<Instant>;
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
         let current_owner = state.borrow().desktop.account_owner().map(str::to_owned);
+        let element = state.borrow().catalog.as_ref().map(|c| c.element.clone());
+        let epoch = element.as_ref().filter(|e| e.connected()).map(|e| e.epoch());
+        if owner != current_owner || avatar_epoch != epoch {
+            avatar_epoch = epoch;
+            avatar_slot = 0;
+            avatar_request = None;
+            avatar_checked = None;
+            settings.set_element_avatar(Default::default());
+        }
         if owner != current_owner {
             generation.set(generation.get().wrapping_add(1));
             shared.borrow_mut().take();
@@ -1275,6 +1301,39 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         if owner.is_some() && ui.global::<crate::Shell>().get_settings_open() {
             let mut state = state.borrow_mut();
             let scale = ui.window().scale_factor();
+            if settings.get_page() == crate::SettingsPage::Element {
+                settings.set_element_connected(epoch.is_some());
+                if let (Some(element), Some(epoch)) = (element, epoch) {
+                    if avatar_request.is_none() && avatar_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(900)) {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        avatar_checked = Some(Instant::now());
+                        if std::thread::Builder::new().name("element-avatar".into()).spawn(move || {
+                            let _ = tx.send(element.account_avatar(epoch));
+                        }).is_ok() { avatar_request = Some(rx); }
+                    }
+                    if let Some(rx) = &avatar_request {
+                        match rx.try_recv() {
+                            Ok(Ok(url)) => {
+                                avatar_request = None;
+                                avatar_slot = state.register_cover(&url);
+                                if url.is_empty() { settings.set_element_avatar(Default::default()); }
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                            _ => {
+                                avatar_request = None;
+                                avatar_checked = Instant::now().checked_sub(Duration::from_secs(870));
+                            }
+                        }
+                    }
+                    if avatar_slot > 0 {
+                        let image = state.cover_image(crate::cover_key(avatar_slot as usize - 1, scale, 64.0, 14.0));
+                        if image.size().width > 0 {
+                            settings.set_element_avatar(image);
+                            avatar_slot = 0;
+                        }
+                    }
+                }
+            }
             if settings.get_page() == crate::SettingsPage::Youtube && settings.get_youtube_connected()
                 && youtube_avatar_slot > 0 && !youtube_avatar_loaded {
                 let image = state.cover_image(crate::cover_key(youtube_avatar_slot as usize - 1, scale, 64.0, 14.0));
@@ -1377,7 +1436,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     format!("{} · {}/{}", crate::locale::lookup(ui.global::<crate::Language>().get_selected() as usize,
                         "Review Import"), review.tracks.len(), review.total).into()
                 } else {
-                    format!("{} · {matched}/{}", review.title, review.total).into()
+                    let title = crate::locale::imported_title(ui.global::<crate::Language>().get_selected() as usize,
+                        review.source, &review.title).unwrap_or(&review.title);
+                    format!("{title} · {matched}/{}", review.total).into()
                 });
                 import.review = Some(review);
             }
@@ -1395,7 +1456,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
 
 #[test]
 fn import_cover_preserves_source_and_resume_identity() {
-    for source in ["spotify", "apple", "youtube", "yandex-playlist", "deezer", "soundcloud"] {
+    for source in ["spotify", "apple", "youtube", "yandex-playlist", "deezer", "soundcloud", "element"] {
         let mut plan = ImportPlan { source, title: "Fixture".into(), ids: vec!["a".into()],
             lookup_only: false, yandex_likes: false, cover: String::new() };
         let identity = plan.pending_label();

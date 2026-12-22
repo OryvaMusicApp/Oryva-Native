@@ -10,6 +10,7 @@ pub fn supported(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
     };
     match id.split_once(':') {
+        Some(("el", _)) => crate::element::track_link(id).is_some(),
         Some(("sc", n)) => (1..=20).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit()),
         Some(("au", key)) => (1..=64).contains(&key.len()) && slug(key),
         None => {
@@ -143,8 +144,24 @@ impl AccountClient {
 }
 
 #[test]
+#[ignore = "read-only check against Oryva with a linked local session"]
+fn live_comment_routes() {
+    let mut account = AccountClient::new().ok().unwrap();
+    assert!(account.restore().ok().flatten().is_some());
+    let mut failed = false;
+    for (source, id) in [("Element", "el:42"), ("SoundCloud", "sc:1"), ("Audius", "au:abc"), ("YouTube", "ABCDEFGHI_1")] {
+        match account.comments(id, Action::Read(None)) {
+            Ok(_) => eprintln!("{source}: read OK"),
+            Err(Error::Http { status, .. }) => { eprintln!("{source}: HTTP {status}"); failed = true; }
+            Err(_) => { eprintln!("{source}: read unavailable"); failed = true; }
+        }
+    }
+    assert!(!failed);
+}
+
+#[test]
 fn comment_routes_match_supported_track_ids_only() {
-    for id in ["ABCDEFGHI_1", "sc:1", "au:abc-123"] {
+    for id in ["ABCDEFGHI_1", "sc:1", "au:abc-123", "el:42"] {
         assert!(supported(id));
     }
     for id in [
@@ -154,6 +171,7 @@ fn comment_routes_match_supported_track_ids_only() {
         "sc:",
         "sc:123456789012345678901",
         "au:x/y",
+        "el:0", "el:01", "el:1/2", "el_artist:7",
         "local:abc",
     ] {
         assert!(!supported(id));

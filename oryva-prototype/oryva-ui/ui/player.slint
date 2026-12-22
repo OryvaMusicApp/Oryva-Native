@@ -1,6 +1,22 @@
 import { ChromeButton, Theme } from "chrome.slint";
 import { Language } from "language.slint";
 
+export component OrbitDots inherits Rectangle {
+    in property <color> dot-color: Theme.light ? #111 : #fff;
+    in property <bool> animate-loading: true;
+    in property <bool> reduced-motion;
+    width: 96px; height: self.width;
+    property <angle> angle: reduced-motion || !animate-loading ? 180deg : mod(animation-tick() / 1ms, 1150) * 360deg / 1150;
+    for side in [1, -1]: Rectangle {
+        property <float> shade: root.reduced-motion ? (side == 1 ? 0 : 0.8) : (1 - side * cos(root.angle)) / 2;
+        width: root.width * (10 - (root.reduced-motion ? 0 : self.shade * 2.4)) / 24;
+        height: self.width; border-radius: self.width / 2;
+        x: (parent.width - self.width) / 2 + side * root.width / 4 * cos(root.angle);
+        y: (parent.height - self.height) / 2 + side * root.width / 4 * sin(root.angle);
+        background: root.dot-color.mix(#808080, 1 - self.shade);
+    }
+}
+
 // Keep the hit area fixed while the icon and mini-player plate grow.
 export component TransportButton inherits Rectangle {
     in property <bool> animate-loading: true;
@@ -56,10 +72,9 @@ export component TransportButton inherits Rectangle {
         QuadraticTo { control-x: 12 + 2*root.p; control-y: 19.8 + 2.2*root.p; x: 12 + 2*root.p; y: 19.8 - 1.8*root.p; }
         Close {}
     }
-    if loading: Image {
-        source: @image-url("icons/transport-loading.svg"); colorize: root.ink;
+    if loading: OrbitDots {
+        dot-color: root.ink; animate-loading: root.animate-loading;
         width: root.mini ? 16px : root.dock ? 18px : 31.5px; height: self.width;
-        transform-rotation: root.animate-loading ? mod(animation-tick() / 1ms, 1000) * 0.36deg : 0deg;
     }
 }
 

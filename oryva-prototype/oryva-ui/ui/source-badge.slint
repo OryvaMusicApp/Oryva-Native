@@ -1,20 +1,23 @@
 import { Language } from "language.slint";
+import { Theme } from "chrome.slint";
 
-export enum TrackOrigin { Unmarked, SoundCloud, Audius, Local }
+export enum TrackOrigin { Unmarked, SoundCloud, Audius, Local, Element }
 
 export component SourceBadge inherits Image {
     in property <TrackOrigin> origin;
     width: 13px; height: 13px;
     accessible-role: image;
     accessible-label: origin == TrackOrigin.SoundCloud ? "SoundCloud"
-        : origin == TrackOrigin.Audius ? "Audius" : Language.t("On this device");
+        : origin == TrackOrigin.Element ? "Element" : origin == TrackOrigin.Audius ? "Audius" : Language.t("On this device");
     source: origin == TrackOrigin.SoundCloud ? @image-url("icons/source-cloud.svg")
-        : origin == TrackOrigin.Audius ? @image-url("icons/headphones.svg") : @image-url("icons/history-folder.svg");
-    colorize: origin == TrackOrigin.SoundCloud ? #ff7a1a : origin == TrackOrigin.Audius ? #a35cff : #8e8e93;
+        : origin == TrackOrigin.Element ? @image-url("icons/element.svg")
+        : origin == TrackOrigin.Audius ? @image-url("icons/audius.svg") : @image-url("icons/history-folder.svg");
+    colorize: origin == TrackOrigin.Element ? (Theme.light ? #18181b : white) : origin == TrackOrigin.SoundCloud ? #ff7a1a : origin == TrackOrigin.Audius ? #a35cff : #8e8e93;
 }
 
 export component SourceLine inherits HorizontalLayout {
     in property <TrackOrigin> origin;
+    cross-axis-alignment: center;
     spacing: 5px;
     min-width: 0px;
     if root.origin != TrackOrigin.Unmarked: SourceBadge { origin: root.origin; }

@@ -98,7 +98,7 @@ impl Discussion {
             panel.set_error("".into());
             panel.set_more(false);
             panel.set_busy(false);
-            panel.set_available(self.key.is_some());
+            panel.set_available(false);
         }
         if !panel.get_active() {
             return;
@@ -161,6 +161,7 @@ impl Discussion {
                         panel.set_attached(false);
                     }
                     self.apply(update);
+                    panel.set_available(self.loaded);
                     panel.set_more(self.before.is_some());
                     panel.set_rows(
                         Rc::new(VecModel::from(
@@ -188,7 +189,10 @@ impl Discussion {
                         .into(),
                     );
                 }
-                Err(error) => panel.set_error(error.into()),
+                Err(error) => {
+                    if !self.loaded { panel.set_available(false); }
+                    panel.set_error(error.into());
+                }
             }
             return;
         }
@@ -205,6 +209,7 @@ impl Discussion {
             Action::Delete(id) if !self.items.iter().any(|c| c.id == id && c.mine) => return,
             Action::Photo(id) if !self.items.iter().any(|c| c.id == id && c.has_photo) => return,
             Action::Profile(id) if !self.items.iter().any(|c| c.id == id) => return,
+            Action::Post(_, _) if !self.loaded => return,
             Action::Post(text, _) => {
                 if (text.trim().is_empty() && self.photo.is_none())
                     || text.encode_utf16().count() > 500

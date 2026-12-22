@@ -52,6 +52,13 @@ struct Record {
 
 fn clip(text: &str) -> String { text.trim().chars().take(MAX_LINE_CHARS).collect() }
 
+pub(crate) fn timed_lines<'a>(rows: impl Iterator<Item=(u64, &'a str)>) -> Option<Lyrics> {
+    let mut lines: Vec<_> = rows.filter(|(ms, text)| *ms < 86_400_000 && !text.trim().is_empty())
+        .take(MAX_LINES).map(|(ms, text)| LyricLine { at_ms: Some(ms), text: clip(text), word_cues: Vec::new() }).collect();
+    lines.sort_by_key(|l| l.at_ms);
+    (!lines.is_empty()).then_some(Lyrics { lines, synced: true })
+}
+
 fn cue_ms(value: &str) -> Option<u64> {
     let (minutes, rest) = value.split_once(':')?;
     if !(1..=3).contains(&minutes.len()) || !minutes.bytes().all(|b| b.is_ascii_digit()) { return None; }

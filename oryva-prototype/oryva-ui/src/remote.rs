@@ -15,7 +15,7 @@ pub const HOME_FEED_COUNT: usize = 3;
 const MAX_SEARCH_JOBS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SearchFilter { All, Users, Library, Songs, Youtube, SoundCloud, Artists, Albums, Playlists, Audius }
+pub enum SearchFilter { All, Users, Library, Songs, Youtube, SoundCloud, Artists, Albums, Playlists, Audius, Element }
 impl SearchFilter {
     pub fn from_index(index: i32, query: &str) -> Self {
         if query.trim_start().starts_with('@') { return Self::Users; }
@@ -23,6 +23,7 @@ impl SearchFilter {
             1 => Self::Users, 2 => Self::Library, 3 => Self::Songs, 4 => Self::Youtube,
             5 => Self::SoundCloud, 6 => Self::Artists, 7 => Self::Albums, 8 => Self::Playlists,
             9 => Self::Audius,
+            10 => Self::Element,
             _ => Self::All,
         }
     }
@@ -84,7 +85,7 @@ fn poll_search_jobs(jobs: &mut Vec<SearchJob>, revision: u64) -> Option<Search> 
     latest
 }
 
-fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter, send: mpsc::Sender<Search>) {
+fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter, send: mpsc::Sender<Search>, revision: u64) {
     let result = match filter {
         SearchFilter::Users => match catalog.search_people(query, backend) {
             Ok(people) => Search { people, complete: true, ..Search::default() },
@@ -93,6 +94,32 @@ fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter
         SearchFilter::Youtube => Search::catalog(catalog.search_youtube(query)),
         SearchFilter::SoundCloud => Search::catalog(catalog.search_soundcloud(query).map(|tracks| (tracks, Vec::new()))),
         SearchFilter::Audius => Search::catalog(catalog.search_audius(query).map(|tracks| (tracks, Vec::new()))),
+        SearchFilter::Element => {
+            let tracks = catalog.element.search(query, revision);
+            let failed = tracks.is_err();
+            if let Ok(tracks) = tracks && !tracks.is_empty() {
+                let _ = send.send(Search { tracks, ..Default::default() });
+            }
+            let artists = catalog.element.search_artists(query, revision);
+            if failed && artists.is_err() {
+                Search::catalog(Err(if catalog.element.connected() { "Couldn’t complete this step. Try again." } else { "Not signed in" }.into()))
+            } else {
+                Search::catalog(Ok((Vec::new(), artists.unwrap_or_default())))
+            }
+        }
+        SearchFilter::Artists if catalog.element.connected() => std::thread::scope(|scope| {
+            let element = scope.spawn(|| {
+                let rows = catalog.element.search_artists(query, revision).unwrap_or_default();
+                if !rows.is_empty() { let _ = send.send(Search { collections: rows, ..Default::default() }); }
+            });
+            let primary = catalog.search_typed_collections(query, "artist");
+            let error = primary.as_ref().err().cloned();
+            if let Ok(collections) = primary {
+                let _ = send.send(Search { collections, ..Default::default() });
+            }
+            let _ = element.join();
+            Search { complete: true, error, ..Default::default() }
+        }),
         SearchFilter::Artists | SearchFilter::Albums | SearchFilter::Playlists => {
             let kind = match filter { SearchFilter::Artists => "artist", SearchFilter::Albums => "album", _ => "playlist" };
             Search::catalog(catalog.search_typed_collections(query, kind).map(|collections| (Vec::new(), collections)))
@@ -110,28 +137,35 @@ fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter
                     let collections = catalog.search_audius_collections(query);
                     let _ = send.send(Search { collections, ..Search::default() });
                 }));
-                let soundcloud = scope.spawn(|| catalog.search_soundcloud(query));
-                let audius = scope.spawn(|| catalog.search_audius(query));
+                let publish = |result: Result<Vec<Track>, String>, limit| {
+                    let Ok(mut tracks) = result else { return false };
+                    tracks.truncate(limit);
+                    if !tracks.is_empty() { let _ = send.send(Search { tracks, ..Default::default() }); }
+                    true
+                };
+                let catalog = &catalog;
+                let send = &send;
+                let soundcloud = scope.spawn(move || publish(catalog.search_soundcloud(query), if mixed { 10 } else { 15 }));
+                let audius = scope.spawn(move || publish(catalog.search_audius(query), 5));
+                let element = catalog.element.connected().then(||scope.spawn(move || {
+                    let ok = publish(catalog.element.search(query, revision), if mixed { 5 } else { 15 });
+                    if mixed && let Ok(collections) = catalog.element.search_artists(query, revision)
+                        && !collections.is_empty() {
+                        let _ = send.send(Search { collections, ..Search::default() });
+                    }
+                    ok
+                }));
                 let mut primary = Search::catalog(catalog.search_music(query, mixed));
                 primary.complete = false;
                 let primary_error = primary.error.take();
-                let had_music = !primary.tracks.is_empty() || !primary.collections.is_empty();
                 let _ = send.send(primary);
-
-                // Match the original provider order. A slow optional source
-                // cannot delay the primary Music results or unrelated users.
-                let sc = soundcloud.join().ok().and_then(Result::ok);
-                let au = audius.join().ok().and_then(Result::ok);
-                let succeeded = sc.is_some() || au.is_some();
-                let tracks: Vec<_> = sc.into_iter().flatten().take(if mixed { 10 } else { 15 })
-                    .chain(au.into_iter().flatten().take(5)).collect();
-                // An empty search is final only after the remaining All
-                // sections have had a chance to publish their results.
-                if !had_music && tracks.is_empty() {
-                    if let Some(people) = people { let _ = people.join(); }
-                    if let Some(collections) = collections { let _ = collections.join(); }
-                }
-                let _ = send.send(Search { tracks, complete: true,
+                let sc = soundcloud.join().unwrap_or(false);
+                let au = audius.join().unwrap_or(false);
+                let el = element.is_some_and(|worker| worker.join().unwrap_or(false));
+                if let Some(people) = people { let _ = people.join(); }
+                if let Some(collections) = collections { let _ = collections.join(); }
+                let succeeded = sc || au || el;
+                let _ = send.send(Search { complete: true,
                     error: if succeeded { None } else { primary_error }, ..Search::default() });
             });
             return;
@@ -191,6 +225,7 @@ impl Fetches {
 
     pub fn query(&mut self, text: &str, backend: &str, filter: SearchFilter, immediate: bool) {
         self.revision += 1;
+        self.catalog.element.cancel_search();
         let length = text.chars().count();
         let filter = if length == 1 && filter == SearchFilter::All { SearchFilter::Users } else { filter };
         let eligible = length >= if filter == SearchFilter::Users { 1 } else { 2 };
@@ -214,7 +249,8 @@ impl Fetches {
             let (query, backend, filter, _) = self.pending.take().expect("query is ready");
             let catalog = self.catalog.clone();
             let (sender, result) = mpsc::channel();
-            std::thread::spawn(move || run_search(catalog, &query, &backend, filter, sender));
+            let revision = catalog.element.revision();
+            std::thread::spawn(move || run_search(catalog, &query, &backend, filter, sender, revision));
             self.search.push(SearchJob { revision: self.revision, results: result, complete: false });
         }
         latest
@@ -231,12 +267,27 @@ mod search_tests {
         assert!(!SearchFilter::from_index(5, "Song").local());
         assert_eq!(SearchFilter::from_index(8, "List").index(), 8);
         assert_eq!(SearchFilter::from_index(9, "Song").index(), 9);
+        assert_eq!(SearchFilter::from_index(10, "Song").index(), 10);
     }
 }
 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires public catalog services"]
+    fn live_all_includes_youtube_music() {
+        let catalog = super::Catalog::new().unwrap();
+        let (send, results) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        super::run_search(catalog, "аристакрат", "", super::SearchFilter::All, send, 0);
+        let results: Vec<_> = results.into_iter().collect();
+        assert!(results.last().unwrap().complete);
+        let tracks: Vec<_> = results.iter().flat_map(|batch| batch.tracks.iter()).collect();
+        let youtube: Vec<_> = tracks.iter().filter(|t| oryva_platform::catalog::youtube_video_id(&t.id).is_some()).collect();
+        eprintln!("All: {} tracks, {} YouTube Music, {:?}", tracks.len(), youtube.len(), started.elapsed());
+        assert!(youtube.iter().any(|t| t.title.to_lowercase().contains("aristocrat") || t.title.to_lowercase().contains("аристократ")));
+    }
     use super::*;
     #[test]
     fn slow_obsolete_search_does_not_block_new_result() {

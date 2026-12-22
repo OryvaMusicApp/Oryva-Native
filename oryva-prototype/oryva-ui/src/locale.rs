@@ -39,6 +39,7 @@ pub(super) fn imported_title(locale: usize, provider: &str, title: &str) -> Opti
     let key = match provider {
         "spotify" => "Liked Songs from Spotify",
         "yandex" => "Music from Yandex",
+        "element" => "Liked Songs from Element",
         _ => return None,
     };
     let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();

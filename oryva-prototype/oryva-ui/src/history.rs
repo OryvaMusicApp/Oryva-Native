@@ -199,7 +199,16 @@ fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
         let groups: Vec<_> = day.groups.into_iter().map(|group| {
             let first = group.tracks[0];
             let single = group.source == Source::Track && group.tracks.len() == 1;
-            let title = if single { Some(state.track_row(first).title.to_string()) } else { group.source.title(state, first) };
+            let playlist = match &group.source {
+                Source::Playlist(id) => state.playlists.iter().enumerate().find(|(_, p)| &p.id == id)
+                    .map(|(i, p)| super::collections::owned_playlist(state, p, i)),
+                _ => None,
+            };
+            let title = if single { Some(state.track_row(first).title.to_string()) }
+                else if let Some(tile) = &playlist {
+                    crate::locale::imported_title(ui.global::<crate::Language>().get_selected() as usize,
+                        &tile.provider, &tile.title).map(str::to_owned).or_else(|| Some(tile.title.to_string()))
+                } else { group.source.title(state, first) };
             let source_kind = match &group.source { Source::Liked => 1, Source::Vibe => 2, Source::Track if !single => 3, _ => 0 };
             let context = group.source.context();
             let key = format!("{}:{context}", day.date).into();
@@ -211,6 +220,7 @@ fn publish(ui: &MainWindow, state: &State, plays: Vec<Play>) {
                 group.source.label().into()
             } else { String::new() };
             HistoryGroupRow {
+                playlist: playlist.unwrap_or_default(),
                 single,
                 radio: matches!(group.source, Source::Radio(_)),
                 generic: title.is_none(),

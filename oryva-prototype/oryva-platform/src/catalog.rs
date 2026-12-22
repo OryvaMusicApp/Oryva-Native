@@ -242,6 +242,7 @@ pub(crate) fn valid_profile_query(username: &str, exact: bool) -> bool {
 
 #[derive(Clone)]
 pub struct Catalog {
+    pub element: crate::element::Element,
     client: Client,
     youtube_direct: Client,
     youtube_visitor: Arc<Mutex<YoutubeVisitor>>,
@@ -287,6 +288,7 @@ struct RawChartEntry {
 }
 
 pub(crate) enum AudioStream {
+    Element(crate::element::Audio),
     Ranges(crate::remote_audio::RemoteAudio),
     Hls(crate::soundcloud::HlsAudio),
 }
@@ -388,7 +390,7 @@ impl Catalog {
         let youtube_direct = Self::youtube_client(MEDIA_IO_TIMEOUT)?;
         Ok(Self { client, youtube_direct, youtube_visitor: Arc::new(Mutex::new(YoutubeVisitor::default())),
             last_audio_profile: Arc::new(AtomicU8::new(0)),
-            oryva, soundcloud: crate::soundcloud::SoundCloud::new()? })
+            oryva, element: Default::default(), soundcloud: crate::soundcloud::SoundCloud::new()? })
     }
 
     fn catalog_client(io_timeout: Duration) -> Result<Client, String> {
@@ -651,10 +653,7 @@ impl Catalog {
         if self.oryva.as_str().trim_end_matches('/') != ORYVA_API {
             return self.search_oryva(query, kind);
         }
-        music_search::search(&self.client, &self.oryva, query, kind)
-            .or_else(|error| self.search_oryva(query, kind).and_then(|items| {
-                if items.is_empty() { Err(error) } else { Ok(items) }
-            }))
+        self.vibe_search(query, kind, Instant::now() + Duration::from_secs(6))
     }
 
     /// Resolve name-only artist credits without selecting an unrelated artist.
@@ -1074,6 +1073,7 @@ impl Catalog {
     }
 
     pub fn media_url(&self, value: &str) -> String {
+        if value.starts_with("element:") { return value.to_owned(); }
         if value.is_empty() { return String::new(); }
         self.oryva.join(value).ok()
             .filter(|url| matches!(url.scheme(), "https" | "http"))
@@ -1111,6 +1111,7 @@ impl Catalog {
     }
 
     pub fn cover(&self, url: &str) -> Result<Vec<u8>, String> {
+        if url.starts_with("element:") {return self.element.cover(url)}
         if let Some(full) = yandex_full_cover(url)
             && let Ok(bytes) = self.fetch_cover(&full)
         {
@@ -1283,6 +1284,7 @@ impl Catalog {
         let recovery_deadline = mode.recovering().then_some(now + Duration::from_secs(11));
         let primary_limit = mode.recovering().then_some(now + Duration::from_secs(5));
         let direct = self.retrieve_audio(&track.id, quality, cancelled, mode, primary_limit, progress);
+        if track.id.starts_with("el:") {return direct}
         let Err(primary_error) = direct else { return direct; };
         playback_debug(format_args!("stage=primary_failed track={:?} error={primary_error}", track.id));
         if cancelled.load(Ordering::Relaxed) || is_rate_limited(&primary_error) {
@@ -1777,6 +1779,9 @@ impl Catalog {
         }
         let source = audio_source_id(id).ok_or("No native playback source for this provider")?;
         report_load_progress(progress, 8);
+        if let AudioSourceId::Element(song) = source {
+            return self.element.audio(song,cancelled_flag,progressive).map(|audio|(audio,quality));
+        }
         if let AudioSourceId::Audius(raw) = source {
             if prefetch { return Err("Audius deferred to foreground".into()); }
             playback_debug(format_args!("stage=provider track={id} source=Audius"));
@@ -2240,12 +2245,17 @@ fn direct_audio_formats(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioSourceId<'a> {
+    Element(u64),
     Audius(&'a str),
     SoundCloud(&'a str),
     YouTube(&'a str),
 }
 
 fn audio_source_id(id: &str) -> Option<AudioSourceId<'_>> {
+    if let Some(raw)=id.strip_prefix("el:") {
+        let n=raw.parse::<u64>().ok()?;
+        return ((1..=9_007_199_254_740_991).contains(&n) && n.to_string()==raw).then_some(AudioSourceId::Element(n));
+    }
     if let Some(raw) = id.strip_prefix("au:") {
         return (raw.len() <= 128 && valid_id(raw)).then_some(AudioSourceId::Audius(raw));
     }
@@ -2525,6 +2535,12 @@ pub mod audio_test_fixtures {
 
     /// One anonymous station reply, then one WAV over the foreground relay.
     /// A separate copy of the test tone is for the next track's warm cache.
+    pub fn offline_tone() -> AudioFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&fixture()).unwrap();
+        AudioFile(file, None)
+    }
+
     pub fn vibe_and_tone() -> (Catalog, AudioFile, std::thread::JoinHandle<Vec<String>>) {
         let songs = (0..20).map(|i| serde_json::json!({
             "id": format!("fixture{i:04}"), "title": format!("Synth {i}"), "durationMs": 15_000,
@@ -2886,6 +2902,11 @@ mod audio_transport_tests {
         assert_eq!(audio_source_id("12345678901"), Some(AudioSourceId::SoundCloud("12345678901")));
         assert_eq!(audio_source_id("soundcloud:tracks:123"), Some(AudioSourceId::SoundCloud("123")));
         assert_eq!(audio_source_id("au:abc_123"), Some(AudioSourceId::Audius("abc_123")));
+        assert_eq!(audio_source_id("el:123"), Some(AudioSourceId::Element(123)));
+        for id in ["el:","el:0","el:-1","el:abc","el:01","el:1/2","el:99999999999999999999"] {
+            assert_eq!(audio_source_id(id),None);
+        }
+        assert_eq!(youtube_video_id("el:12345678"),None);
         for id in ["", "yt:short", "au:../x", "sc:bad", "local:abcdefghijk", "https://example.com/x"] {
             assert_eq!(audio_source_id(id), None);
         }
@@ -3135,3 +3156,4 @@ fn live_music_search_smoke() {
         println!("LIVE_MUSIC_SEARCH query={query:?} songs={} collections={}", tracks.len(), collections.len());
     }
 }
+pub use crate::chart_match::{artist_name_matches, release_key, same_artist_recording};
