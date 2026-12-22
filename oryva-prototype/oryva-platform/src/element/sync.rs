@@ -167,6 +167,69 @@ impl Element {
 }
 
 #[test]
+#[ignore = "syncs an existing linked Element grant to the signed-in Oryva account"]
+fn live_element_session_roundtrip() {
+    let mut account = AccountClient::new().ok().unwrap();
+    let user = account
+        .restore()
+        .ok()
+        .flatten()
+        .expect("Oryva sign-in required");
+    let owner = account.account_key(&user).unwrap();
+    let provider = Element::default();
+    provider.restore(&owner);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !provider.session_ready() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let fingerprint = provider
+        .state
+        .lock()
+        .unwrap()
+        .sync
+        .fingerprint
+        .expect("Element sign-in required");
+    let before = account
+        .element_session::<Reply>(0, None)
+        .expect("read integration");
+    if before.revision != 0 {
+        assert!(
+            before
+                .session
+                .as_ref()
+                .is_some_and(
+                    |grant| <[u8; 32]>::from(Sha256::digest(grant.key.as_bytes())) == fingerprint
+                ),
+            "Refusing to overwrite an existing remote login or revocation"
+        );
+    }
+    provider
+        .account_avatar(provider.epoch())
+        .expect("local authorization");
+    provider.sync_session(&mut account, &owner, provider.epoch());
+    let reply = account
+        .element_session::<Reply>(0, None)
+        .expect("read synced integration");
+    assert!(reply.revision > 0);
+    let grant = reply.session.expect("missing synced session");
+    assert!(<[u8; 32]>::from(Sha256::digest(grant.key.as_bytes())) == fingerprint);
+    let other = Element::default();
+    other.state.lock().unwrap().client = Some(Arc::new(
+        Client::new(Some(Zeroizing::new(grant.key.clone()))).unwrap(),
+    ));
+    let url = other
+        .account_avatar(other.epoch())
+        .expect("fresh connection authorization");
+    if url.starts_with("element:") {
+        assert!(!other.cover(&url).unwrap().is_empty());
+    }
+    let unchanged = account
+        .element_session::<Reply>(reply.revision, None)
+        .unwrap();
+    assert!(unchanged.session.is_none() && unchanged.revision == reply.revision);
+}
+
+#[test]
 fn session_migration_respects_revocation_and_concurrent_logins() {
     let mut local = SessionSync {
         fingerprint: Some([1; 32]),

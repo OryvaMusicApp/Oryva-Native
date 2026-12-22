@@ -336,7 +336,9 @@ mod tests {
         assert_eq!(index("ua"), index("uk"));
         assert_eq!(index("unknown"), None);
         assert_eq!(lookup(index("ru").unwrap(), "Language"), "Язык");
+        assert_eq!(lookup(index("ru").unwrap(), "Hi-Fi"), "Hi-Fi");
         let flip = index("ru-x-flip").unwrap();
+        assert_eq!(lookup(flip, "Hi-Fi"), "Hi-Fi");
         assert_eq!(flip, 17);
         assert_ne!(lookup(flip, "Your music, your way"), lookup(index("ru").unwrap(), "Your music, your way"));
         assert_eq!(lookup(99, "Language"), "Language");
