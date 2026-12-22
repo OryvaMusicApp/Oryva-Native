@@ -245,6 +245,7 @@ pub struct Catalog {
     client: Client,
     youtube_direct: Client,
     youtube_visitor: Arc<Mutex<YoutubeVisitor>>,
+    last_audio_profile: Arc<AtomicU8>,
     oryva: Url,
     pub(crate) soundcloud: crate::soundcloud::SoundCloud,
 }
@@ -386,6 +387,7 @@ impl Catalog {
         let client = Self::catalog_client(Duration::from_secs(15))?;
         let youtube_direct = Self::youtube_client(MEDIA_IO_TIMEOUT)?;
         Ok(Self { client, youtube_direct, youtube_visitor: Arc::new(Mutex::new(YoutubeVisitor::default())),
+            last_audio_profile: Arc::new(AtomicU8::new(0)),
             oryva, soundcloud: crate::soundcloud::SoundCloud::new()? })
     }
 
@@ -1412,14 +1414,23 @@ impl Catalog {
         cancelled: &AtomicBool, mode: AudioLoad<'_>, deadline: Instant, progress: Option<&AtomicU8>,
     ) -> Result<Option<(AudioFile, oryva_core::player_state::AudioQuality)>, String> {
         let mut tried = HashSet::new();
-        for video_search in [false, true] {
+        // Use the same music index as the main search. Custom catalog origins
+        // only implement /v1/search and must not receive Music requests.
+        for index in ["music", "catalog", "video"] {
+            if index == "music" && self.oryva.as_str().trim_end_matches('/') != ORYVA_API { continue; }
             if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
-            let timeout = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
+            let now = Instant::now();
+            let timeout = (deadline.saturating_duration_since(now) / 2).min(Duration::from_secs(3));
             if timeout.is_zero() || tried.len() >= 3 { break; }
-            let results = if video_search {
+            let results = if index == "video" {
                 self.youtube_videos_with_timeout(query, Some(timeout))
             } else {
-                self.search_oryva_with_timeout(query, "track", Some(timeout)).map(|items| {
+                let items = if index == "music" {
+                    music_search::search_until(&self.client, &self.oryva, query, "track", now + timeout)
+                } else {
+                    self.search_oryva_with_timeout(query, "track", Some(timeout))
+                };
+                items.map(|items| {
                     items.into_iter().filter_map(|item| match item {
                         catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
                         _ => None,
@@ -1431,11 +1442,15 @@ impl Catalog {
                 Err(error) if is_rate_limited(&error) => return Err(error),
                 Err(_) => continue,
             };
-            for other in youtube_releases(track, tracks, &tried) {
+            let releases = youtube_releases(track, tracks, &tried);
+            let count = releases.len().min(3 - tried.len());
+            for (position, other) in releases.into_iter().take(count).enumerate() {
                 if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
-                if Instant::now() >= deadline || tried.len() >= 3 { break; }
+                let now = Instant::now();
+                if now >= deadline { break; }
+                let until = now + (deadline - now) / (count - position) as u32;
                 tried.insert(other.id.clone());
-                match self.retrieve_audio(&other.id, quality, cancelled, mode, Some(deadline), progress) {
+                match self.retrieve_audio(&other.id, quality, cancelled, mode, Some(until), progress) {
                     Ok(audio) => return Ok(Some(audio)),
                     Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                     Err(_) => (),
@@ -1589,18 +1604,24 @@ impl Catalog {
         let prefetch = matches!(mode, AudioLoad::Prefetch);
         let deadline = Instant::now() + Duration::from_secs(if prefetch { 8 } else if mode.interactive() { 18 } else { 40 });
         let deadline = deadline.min(limit.unwrap_or(deadline));
-        let visitor = self.youtube_visitor(cancelled, deadline)?;
+        let now = Instant::now();
+        let visitor = self.youtube_visitor(cancelled, now + deadline.saturating_duration_since(now) / 3)?;
         report_load_progress(progress, 10);
         let mut last_error = "YouTube direct audio unavailable".to_owned();
         let mut login_required = false;
         let mut denied = None;
         let mut attempted = HashSet::new();
-        for profile in YOUTUBE_AUDIO_PROFILES {
+        let preferred = self.last_audio_profile.load(Ordering::Relaxed) as usize;
+        for offset in 0..YOUTUBE_AUDIO_PROFILES.len() {
+            let index = (preferred + offset) % YOUTUBE_AUDIO_PROFILES.len();
+            let profile = &YOUTUBE_AUDIO_PROFILES[index];
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Audio load cancelled".into());
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now) / (YOUTUBE_AUDIO_PROFILES.len() - offset) as u32;
             if remaining.is_zero() { break; }
+            let deadline = now + remaining;
             let mut context = serde_json::json!({
                 "clientName": profile.name, "clientVersion": profile.version,
                 "hl": "ru", "gl": "US"
@@ -1692,7 +1713,12 @@ impl Catalog {
                         length, || cancelled.load(Ordering::Relaxed), progress)
                 };
                 match result {
-                    Ok(audio) => return Ok((audio, actual_quality)),
+                    Ok(audio) => {
+                        if !prefetch && !cancelled.load(Ordering::Relaxed) {
+                            self.last_audio_profile.store(index as u8, Ordering::Relaxed);
+                        }
+                        return Ok((audio, actual_quality));
+                    }
                     Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                     Err(error) => {
                         playback_debug(format_args!("stage=direct_audio_failed track={id} error={error}"));
@@ -2624,6 +2650,29 @@ mod audio_transport_tests {
         assert!(requests[2].contains("/stream/abcdefghijk?itag=140"));
         assert!(requests[3].contains("/v1/search?q=fixture+artist+test+tone&type=track"));
         assert!(requests[4].contains("/stream/abcdefghij3?itag=140"));
+    }
+
+    #[test]
+    fn alternate_release_continues_after_a_failed_first_match() {
+        let items = ["abcdefghij4", "abcdefghij5"].map(|id|
+            serde_json::json!({"type":"track", "id":id, "title":"Test tone", "durationMs":15_000,
+                "artists":[{"id":"artist","name":"Fixture artist"}]}));
+        let search = serde_json::json!({"items": items});
+        let (origin, server) = serve(vec![
+            ("403 Forbidden", "text/plain", vec![]),
+            ("200 OK", "application/json", search.to_string().into_bytes()),
+            ("502 Bad Gateway", "text/plain", vec![]),
+            ("200 OK", "audio/wav", fixture()),
+        ]);
+        let track = recovery_track();
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let (audio, _) = catalog.playable_track_audio_with_quality(&track,
+            AudioQuality::Standard, &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read(audio.path()).unwrap(), fixture());
+        let requests = server.join().unwrap();
+        assert!(requests[2].contains("/stream/abcdefghij4?"));
+        assert!(requests[3].contains("/stream/abcdefghij5?"));
+        assert_eq!(track.id, "yt:abcdefghijk");
     }
 
     #[test]

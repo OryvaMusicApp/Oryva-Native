@@ -2828,3 +2828,15 @@ verified that the snapshot bytes and version survive the ID change.
   New OAuth imports use Web API directly and keep the refreshed session in
   memory after committing it. Synthetic tests cover callback and migration;
   real account access, browser handoff on Android and imports remain unverified.
+
+### Playback recovery after unavailable tracks — 2026-12-22
+
+- The desktop log showed UNPLAYABLE and failed media requests (403, relay
+  502). The source used by Electron for that exact recording is unknown.
+- When looking for a matching release, also query the Music catalog used
+  by normal search. Share the deadline between candidates and remember the
+  last successful public audio profile in memory. Keep queue identity and
+  reject unavailable tracks, previews and conflicting recording versions.
+- Synthetic tests cover duplicated artist prefixes, featured credits and a
+  403 followed by a failed first match and a playable second match. Real
+  provider availability, physical output and the reported track are unverified.

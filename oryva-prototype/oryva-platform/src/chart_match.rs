@@ -195,17 +195,42 @@ pub(crate) fn select(title: &str, artist: &str, candidates: impl IntoIterator<It
 pub(crate) fn playback_search_query(source: &Track) -> String {
     let artists = split_artists(&source.artists);
     let artist = artists.first().map_or(source.artists.trim(), String::as_str);
-    format!("{} {}", artist, base_title(&source.title)).trim().to_owned()
+    format!("{} {}", artist, base_title(playback_title(source))).trim().to_owned()
+}
+
+// Some video rows include the artist twice (channel and title). Strip only
+// a credit confirmed by the row itself, never a generic hyphenated title.
+fn playback_title(source: &Track) -> &str {
+    for delimiter in [" - ", " – ", " — "] {
+        if let Some((credit, title)) = source.title.split_once(delimiter)
+            && artist_name_matches(credit, &source.artists) && !title.trim().is_empty() {
+            return title;
+        }
+    }
+    &source.title
 }
 
 /// Rank only matching recordings of the requested track. A close duration is
 /// mandatory for playback stand-ins; the result never changes queue identity.
 pub(crate) fn playback_candidates(source: &Track, candidates: impl IntoIterator<Item = Track>) -> Vec<Track> {
     if !source.duration_ms.is_finite() || source.duration_ms <= 0.0 { return Vec::new(); }
+    let title = playback_title(source);
+    let artists = split_artists(&source.artists);
     let mut ranked: Vec<_> = candidates.into_iter().filter_map(|track| {
         let delta = (source.duration_ms - track.duration_ms).abs();
         if track.id == source.id || delta > 15_000.0 || delta > source.duration_ms * 0.1 { return None; }
-        score(&source.title, &source.artists, &track).map(|score| (score, delta, track))
+        let rank = score(title, &source.artists, &track).or_else(|| {
+            // A featured artist may only appear in the other service's title.
+            // Require explicit evidence for every missing credit and a tight
+            // duration match, and rank behind a full metadata match.
+            if artists.len() < 2 || delta > 2_000.0 { return None; }
+            let normalized = normalize(&track.title);
+            let guests = [" feat ", " ft ", " featuring "].iter()
+                .find_map(|sep| normalized.rsplit_once(sep).map(|(_, names)| names))?;
+            if !artists[1..].iter().all(|artist| phrase(guests, &normalize(artist))) { return None; }
+            score(title, &artists[0], &track).map(|_| 80)
+        })?;
+        Some((rank, delta, track))
     }).collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
     let mut seen = std::collections::HashSet::new();
@@ -224,6 +249,22 @@ mod tests {
         assert_eq!(review_score("Вперёд", "Группа", &track("1", "Вперед", "Другая")), None);
         assert_eq!(review_score("One Two Three", "A", &track("2", "One Two Three (Live)", "A")), None);
         assert_eq!(review_score("Вперёд", "Группа, Гость", &track("3", "Вперед", "Группа")), Some(65));
+    }
+
+    #[test]
+    fn playback_matches_duplicate_credit_and_guest_in_title() {
+        let video = track("yt:1", "Artist — Song (Official Audio)", "Artist");
+        assert_eq!(playback_search_query(&video), "artist song");
+        assert_eq!(playback_candidates(&video, [track("sc:1", "Song", "Artist")]).len(), 1);
+        let duet = track("yt:2", "Song", "Artist, Guest");
+        let candidates = playback_candidates(&duet, [
+            track("sc:1", "Song (feat. Guest)", "Artist"),
+            track("sc:2", "Song (feat. Another)", "Artist"),
+            track("sc:3", "Song (Live) (feat. Guest)", "Artist"),
+            track("sc:4", "Song (feat. Guest)", "Other"),
+        ]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "sc:1");
     }
 
     #[test]

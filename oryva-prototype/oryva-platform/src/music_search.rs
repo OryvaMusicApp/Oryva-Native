@@ -24,9 +24,15 @@ pub(super) fn search(
     query: &str,
     kind: &str,
 ) -> Result<Vec<SearchResult>, String> {
+    search_until(client, origin, query, kind, Instant::now() + Duration::from_secs(6))
+}
+
+pub(super) fn search_until(
+    client: &Client, origin: &Url, query: &str, kind: &str, deadline: Instant,
+) -> Result<Vec<SearchResult>, String> {
     let payload = search_payload(query, kind)?;
     let request = client.post(origin.join(PROXY_PATH).expect("valid Oryva origin")).json(&payload);
-    let response = music_response(request, "YouTube Music search", Instant::now() + Duration::from_secs(6))?;
+    let response = music_response(request, "YouTube Music search", deadline)?;
     Ok(search_items(&response, kind))
 }
 
@@ -637,6 +643,22 @@ mod tests {
                 {"musicShelfRenderer": {"contents": rows}}
             ]}}}}
         ]}}})
+    }
+
+    #[test]
+    fn music_search_results_supply_distinct_playable_releases() {
+        let body = response(vec![
+            row("fixture0001", "Song", "Artist", "MUSIC_VIDEO_TYPE_ATV"),
+            row("fixture0002", "Song (Remix)", "Artist", "MUSIC_VIDEO_TYPE_ATV"),
+            row("fixture0003", "Song (Official Audio)", "Artist", "MUSIC_VIDEO_TYPE_ATV"),
+        ]);
+        let tracks = search_items(&body, "track").into_iter().filter_map(|item| match item {
+            SearchResult::Track { track, .. } => Some(oryva_core::client_track::Track::from(track)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let releases = super::super::youtube_releases(&tracks[0], tracks.clone(), &Default::default());
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].id, "yt:fixture0003");
     }
 
     #[test]
