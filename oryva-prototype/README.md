@@ -112,7 +112,7 @@ All optional, via environment variables:
 | `ORYVA_UI_PROFILE` | print frame statistics and cache metrics |
 | `ORYVA_UI_EMPTY` | run an empty window (shell-only baseline) |
 | `ORYVA_UI_SCROLL_SECONDS` | seconds for one full grid pass in `scroll` / `cycles` |
-| `ORYVA_UI_COVER_BUDGET_MB` | decoded cover LRU budget in MiB (default 16) |
+| `ORYVA_UI_COVER_BUDGET_MB` | decoded cover LRU budget in MiB (default 32 on Android, 16 elsewhere) |
 | `ORYVA_UI_AUDIO_FILE` | audio file for playback scenarios |
 | `ORYVA_UI_PIPEWIRE_TARGET` | Linux sink node name; profiling uses an isolated virtual sink |
 | `ORYVA_UI_SCREENSHOT` | save a PNG of the window and exit |

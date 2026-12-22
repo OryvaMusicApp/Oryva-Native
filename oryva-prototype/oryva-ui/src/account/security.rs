@@ -222,7 +222,7 @@ pub(super) fn apply(auth: &Auth, reply: Reply) {
             let client_name = |s: &AccountSession| match s.client_version.as_deref() {
                 _ if s.current => "Oryva Native".to_owned(),
                 Some(v) if v.ends_with("-native") => "Oryva Native".to_owned(),
-                Some(v) if !v.is_empty() => format!("Oryva {v}"),
+                Some(v) if !v.is_empty() => format!("Oryva {}", v.strip_suffix("-capacitor").unwrap_or(v)),
                 _ => "Oryva".to_owned(),
             };
             // Disambiguate identical names
@@ -267,7 +267,7 @@ pub(super) fn apply(auth: &Auth, reply: Reply) {
                     } else {
                         format!("{platform} · {name}")
                     };
-                    if platform.is_empty() || labels[&(&s.platform, name)] > 1 {
+                    if !s.current && labels[&(&s.platform, name)] > 1 {
                         title.push_str(" · ");
                         title.push_str(&s.id[..8]);
                     }

@@ -3095,7 +3095,7 @@ mod menu_tests {
         }
         auth.set_delete_date("2026-12-26".into());
         auth.set_delete_time("15:12 (UTC+01:00)".into());
-        assert!(language.invoke_release_date(language.get_selected(), auth.get_delete_date()).contains("26 декабря 2026"));
+        assert_eq!(language.invoke_release_date(language.get_selected(), auth.get_delete_date()), "26 дек 2026");
         auth.set_step(crate::AuthStep::RestoreAccount);
         let requests = Rc::new(RefCell::new(Vec::new()));
         auth.on_restore_account({

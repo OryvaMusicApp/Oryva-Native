@@ -2340,7 +2340,9 @@ component LibraryPage inherits Rectangle {
                 if mobile-tracks.grid: Rectangle {
                     for entry[column] in root.grid-model[band.line].tracks: TrackCard {
                         property <length> top: mobile-tracks.top + band.line * mobile-tracks.step;
-                        crop-top: -self.top; crop-bottom: self.top + self.width - root.viewport-height;
+                        // Artwork continues above the page origin under the status bar.
+                        // Only the bottom is a clipping edge of the mobile viewport.
+                        crop-bottom: self.top + self.width - root.viewport-height;
                         x: App.grid-inset + column * (root.card-width + 16px) + (root.card-width - self.width) / 2;
                         y: 0px; width: min(root.card-width, 168px);
                         track: entry; liked-actions: true; current: entry.index == App.now-index;
@@ -2913,6 +2915,7 @@ component DiscussionPanel inherits VerticalLayout {
 }
 
 component QueuePanel inherits Rectangle {
+    in property <length> title-inset: 0px;
     out property <length> displacement;
     in property <[QueueRow]> queue-model;
     in property <bool> fullscreen: false;
@@ -2942,8 +2945,14 @@ component QueuePanel inherits Rectangle {
     border-top-right-radius: self.border-top-left-radius;
     // The desktop drawer overlays the library; fullscreen reserves its own column.
     private property <bool> over-library: !Shell.mobile && !root.fullscreen;
-    background: self.over-library ? Theme.surface.with-alpha(Theme.light ? 0.8 : 0.68) : Theme.surface;
-    backdrop-blur: self.over-library ? 24px : 0px;
+    background: self.over-library ? transparent : Theme.surface;
+    if root.over-library: Rectangle {
+        // Extend only the glass under Home's window controls.
+        y: -root.title-inset;
+        height: root.height + root.title-inset;
+        background: Theme.surface.with-alpha(Theme.light ? 0.8 : 0.68);
+        backdrop-blur: 24px;
+    }
     if Shell.mobile && root.fullscreen: Rectangle {
         y: root.height; height: Shell.bottom-inset; background: Theme.surface;
     }
@@ -3462,9 +3471,6 @@ component FullscreenPlayer inherits Rectangle {
         + (1 - stack) * min(self.height * 0.28, self.width * 0.26, 340px);
     property <length> controls-width: Shell.mobile ? max(self.cover-size, min(260px, self.width)) : stack * self.cover-size + (1 - stack) * min(self.width * 0.46, 544px);
     property <length> gap: clamp(self.width * 0.04, 24px, 56px);
-    // The controls live inside the safe area. Only the backdrop extends
-    // under Android's transparent system bars, including during a drag.
-    clip: !Shell.mobile;
     // Electron starts Kawarp after the slide-in, leaving the blurred cover
     // underneath until the first frame arrives. Keep it running on slide-out.
     property <bool> effects-ready;
@@ -3504,7 +3510,10 @@ component FullscreenPlayer inherits Rectangle {
             background: Shell.mobile ? @linear-gradient(180deg, #0005, #0002, #0006)
                 : @linear-gradient(90deg, #0a0e1429 0%, #0a0e146b 48%, #0a0e14cc 100%);
         }
-    }
+        // Share the backdrop's rounded clip during a drag, but keep the
+        // carousel and controls positioned relative to the safe area.
+        Rectangle {
+            x: 0px; y: root.top-inset; width: root.width; height: root.height;
     if !Shell.mobile: PlayerFrame { toolbar-width: toolbar.width; }
     if Shell.mobile: SheetDrag {
         y: 0px; height: max(0px, row.y);
@@ -3797,6 +3806,8 @@ component FullscreenPlayer inherits Rectangle {
             }
             if App.lyrics-synced: LyricsTiming { fullscreen: true; }
             if App.lyrics-timing-error != "": Text { text: App.lyrics-timing-error; wrap: word-wrap; color: white; font-size: 11px; }
+        }
+    }
         }
     }
 }
@@ -5402,7 +5413,7 @@ component VisibleHome inherits Rectangle {
         }
         }
     }
-    if !Shell.mobile: HomeScrollbar {
+    if !Shell.mobile && !Shell.queue-open: HomeScrollbar {
         x: parent.width - self.width;
         height: parent.height;
         viewport: content.height;
@@ -8892,6 +8903,7 @@ export component MainWindow inherits Window {
             }
             }
             if root.queue-visibility > 0: QueuePanel {
+                title-inset: surface.wave-inset;
                 y: surface.wave-inset; width: 440px; height: parent.height - self.y;
                 x: parent.width - self.width * root.queue-visibility;
                 queue-model: root.queue-model;

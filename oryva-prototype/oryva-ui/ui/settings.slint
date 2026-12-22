@@ -2303,10 +2303,9 @@ export component AccountSettings inherits VerticalLayout {
                 if index > 1: Rectangle { height: 1px; background: Theme.hover; }
                 if !row.current: DeviceEntry {
                     height: 56px; platform: row.platform; title: row.title;
-                    detail: (row.online ? Language.t("Online now")
-                        : row.seen-date != "" ? Language.t("Last active") + " " + Language.release-date(Language.selected, row.seen-date) + " " + row.seen-time : "")
-                        + (row.time == "" ? "" : (row.online || row.seen-date != "" ? " · " : "")
-                            + Language.t("Signed in") + " " + Language.release-date(Language.selected, row.time));
+                    detail: row.online ? Language.t("Online now")
+                        : row.seen-date != "" ? Language.t("Last active") + " " + Language.release-date(Language.selected, row.seen-date) + " " + row.seen-time
+                        : row.time != "" ? Language.t("Signed in") + " " + Language.release-date(Language.selected, row.time) : "";
                     ChromeButton {
                         width: 36px; height: 36px;
                         property <bool> confirming: root.revoke == row.id;

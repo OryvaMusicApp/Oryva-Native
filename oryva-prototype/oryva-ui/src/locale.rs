@@ -93,14 +93,17 @@ fn media_label(table: &str, language: usize, count: i32, tracks: bool) -> Shared
         .into()
 }
 
-// Intl.DateTimeFormat(dateStyle: "long").formatToParts in interface.tsv order.
+// Locale, date pattern and twelve abbreviated months in interface.tsv order.
 // Keep the catalog calendar day even when the device is west of UTC.
 fn release_date(language: usize, raw: &str) -> SharedString {
     use chrono::Datelike;
     let Ok(day) = raw.parse::<chrono::NaiveDate>() else { return raw.into() };
     let formats = include_str!("../assets/release-dates.tsv");
     let row = formats.lines().nth(language).unwrap_or_else(|| formats.lines().next().unwrap());
-    row.split('\t').nth(day.month() as usize).unwrap_or(raw)
+    let mut fields = row.split('\t').skip(1);
+    let Some(pattern) = fields.next() else { return raw.into() };
+    let Some(month) = fields.nth(day.month0() as usize) else { return raw.into() };
+    pattern.replace("{m}", month)
         .replace("{d}", &day.day().to_string())
         .replace("{y}", &day.year().to_string()).into()
 }
@@ -296,15 +299,24 @@ mod tests {
     }
 
     #[test]
-    fn full_release_dates_follow_the_selected_language() {
+    fn short_dates_follow_the_selected_language() {
         for (i, code) in COPY.lines().next().unwrap().split('\t').enumerate() {
             let row = include_str!("../assets/release-dates.tsv").lines().nth(i).unwrap();
             assert_eq!(row.split('\t').next(), Some(code));
-            assert_eq!(row.split('\t').count(), 13);
+            let months: Vec<_> = row.split('\t').skip(2).collect();
+            assert_eq!(months.len(), 12);
+            for (index, month) in months.iter().enumerate() {
+                assert_eq!(month.chars().count(), 3, "{code}: {month}");
+                assert!(!months[..index].contains(month), "{code}: {month}");
+                let raw = format!("2026-{:02}-05", index + 1);
+                assert!(release_date(i, &raw).contains(*month));
+            }
             assert!(release_date(i, "2024-02-29").contains("2024"));
         }
-        assert_eq!(release_date(0, "2026-12-05"), "December 5, 2026");
-        assert_eq!(release_date(2, "2026-12-05"), "5 декабря 2026\u{202f}г.");
+        assert_eq!(release_date(0, "2026-12-05"), "Dec 5, 2026");
+        assert_eq!(member_since(0, "2026-12-05"), "On Oryva since Dec 2026");
+        assert_eq!(release_date(2, "2026-12-05"), "5 дек 2026");
+        assert_eq!(member_since(2, "2026-12-05"), "в Oryva с дек 2026");
         assert_eq!(release_date(2, "2025-02-29"), "2025-02-29");
     }
 

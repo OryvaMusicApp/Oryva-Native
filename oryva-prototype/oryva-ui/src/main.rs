@@ -90,7 +90,9 @@ fn cover_budget() -> usize {
     std::env::var("ORYVA_UI_COVER_BUDGET_MB")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(16)
+        // Three 1024² player covers alone take 12 MiB. Keep room for the
+        // visible grid behind the sheet and the previous queue position.
+        .unwrap_or(if cfg!(target_os = "android") { 32 } else { 16 })
         .saturating_mul(1024 * 1024)
 }
 
@@ -2004,6 +2006,20 @@ fn playback_message(error: &str) -> &'static str {
     }
 }
 
+fn prefetch_queue_neighbors(state: &mut State, cursor: i32) {
+    if cursor < 0 { return; }
+    for position in [cursor + 1, cursor - 1] {
+        let Some(row) = usize::try_from(position).ok().and_then(|i| state.queue_model.row_data(i)) else { continue };
+        let Some(slot) = usize::try_from(row.index).ok().and_then(|i| state.track_cover_slots.row_data(i)) else { continue };
+        if slot <= 0 { continue; }
+        // A rounded preview can be reused by CoverArt while the full size loads.
+        let key = CoverKey { cover: slot as usize - 1, size: 384, corner_radius: 19, blurred: false };
+        if state.covers.cached_preview(key).is_none() {
+            let _ = state.cover_image(key);
+        }
+    }
+}
+
 fn publish_player(ui: &MainWindow, state: &mut State) {
     if state.mirror.is_some() && matches!(state.desktop.player.status, Status::Playing | Status::Loading) {
         state.mirror = None;
@@ -2076,7 +2092,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     if let Some(remote) = remote {
         app.set_shuffle(false);
         app.set_repeat(0);
-        if state.shown_queue_session.take().is_some() || remote.dirty.replace(false) {
+        let queue_changed = state.shown_queue_session.take().is_some() || remote.dirty.replace(false);
+        if queue_changed {
             app.set_queue_context_position(-1);
             publish_queue_rows(&state.queue_model, remote.queue.iter().enumerate().map(|(i, track)| QueueRow {
                 origin: track_origin(&track.id),
@@ -2095,12 +2112,14 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_player_load_progress(0);
         app.set_youtube_retry_session("".into());
         remote.publish(&app);
+        if queue_changed && ui.get_mobile() { prefetch_queue_neighbors(state, 0); }
         if artwork_changed { update_player_colors(ui, state, None); }
         return;
     }
     state.remote_notice_until = None;
-    if Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled()
-        || state.queue_model.row_count() != queue.entries().len() || app.get_queue_position() != queue.cursor() {
+    let queue_changed = Some(queue.session()) != state.shown_queue_session || app.get_shuffle() != queue.is_shuffled()
+        || state.queue_model.row_count() != queue.entries().len() || app.get_queue_position() != queue.cursor();
+    if queue_changed {
         state.shown_queue_session = Some(queue.session());
         app.set_queue_context_position(-1);
         let rows: Vec<_> = queue.entries().iter().enumerate().map(|(position, track)| QueueRow {
@@ -2166,6 +2185,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     }.into());
     app.set_visual_quality(i32::from(player.preferences.fullscreen_visual_quality.min(3)));
     app.set_fullscreen_player(player.fullscreen && current.is_some());
+    if queue_changed && ui.get_mobile() { prefetch_queue_neighbors(state, app.get_queue_position()); }
     if artwork_changed {
         update_player_colors(ui, state, None);
     }

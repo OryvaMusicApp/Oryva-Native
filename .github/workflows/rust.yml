@@ -529,9 +529,8 @@ jobs:
           run_smoke playlist-search-smoke 'PLAYLIST_SEARCH_SMOKE_OK matches=3 queue=4 keyboard=true'
       - name: Exercise Settings controls and persistence (offline smoke)
         working-directory: oryva-prototype
-        # Debug Settings took 109s on Apple Silicon; Intel runners are slower.
-        # Keep the original deadline for release runs and other platforms.
-        timeout-minutes: ${{ runner.os == 'macOS' && github.event_name != 'workflow_dispatch' && 6 || 2 }}
+        # Intel macOS took 203s on push and exceeded 120s in release CI.
+        timeout-minutes: ${{ runner.os == 'macOS' && 6 || 2 }}
         shell: bash
         env:
           ORYVA_UI_OFFLINE: '1'

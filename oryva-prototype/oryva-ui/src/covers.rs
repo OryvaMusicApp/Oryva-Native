@@ -301,13 +301,20 @@ impl CoverCache {
         }
         // Keep the existing thumbnail visible while another resolution loads.
         // A pending binding can be evaluated repeatedly during scrolling.
+        self.cached_preview(key).unwrap_or_default()
+    }
+
+    pub fn cached_preview(&mut self, key: CoverKey) -> Option<Image> {
+        self.sync_owner();
         // Search only this slot, even when the cache holds thousands of covers.
         let first = CoverKey { size: 0, corner_radius: 0, blurred: false, ..key };
-        self.entries.range(first..).take_while(|(other, _)| other.cover == key.cover)
+        let (preview, image) = self.entries.range(first..).take_while(|(other, _)| other.cover == key.cover)
             .filter(|(other, _)| other.blurred == key.blurred
                 && (other.corner_radius == 0) == (key.corner_radius == 0))
             .min_by_key(|(other, _)| other.size.abs_diff(key.size))
-            .map(|(_, entry)| entry.image.clone()).unwrap_or_default()
+            .map(|(other, entry)| (*other, entry.image.clone()))?;
+        self.touch(preview);
+        Some(image)
     }
 
     fn sync_owner(&mut self) {
@@ -632,6 +639,27 @@ mod tests {
         }
         let one_bar = DynamicImage::ImageRgba8(RgbaImage::from_fn(480, 360, |_, y| if y < 45 { black } else { art }));
         assert_eq!(cover_side(&one_bar), 360);
+    }
+
+    #[test]
+    fn pending_player_cover_keeps_its_grid_preview_recent() {
+        let bytes = 64 * 64 * 4;
+        let mut cache = CoverCache::new(2 * bytes, false, None, || {});
+        let grid = CoverKey { cover: 1, size: 64, corner_radius: 6, blurred: false };
+        let other = CoverKey { cover: 2, ..grid };
+        for key in [grid, other] {
+            let image = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(64, 64));
+            cache.entries.insert(key, Entry { image, bytes, check_at: None });
+            cache.used += bytes;
+            cache.touch(key);
+        }
+        let player = CoverKey { size: 96, corner_radius: 5, ..grid };
+        cache.pending.insert(player);
+        let preview = cache.get_or_request(player, || panic!("duplicate request"));
+        assert_eq!(preview.size().width, 64);
+        assert_eq!(cache.lru.front(), Some(&other));
+        assert!(cache.cached_preview(CoverKey { cover: 3, ..player }).is_none());
+        assert!(cache.cached_preview(CoverKey { blurred: true, ..player }).is_none());
     }
 
     #[test]
