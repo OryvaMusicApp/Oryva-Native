@@ -2,10 +2,9 @@ name: oryva-native-preview
 arch: amd64
 platform: linux
 version: 2.0.0
-prerelease: dev
 release: ${GITHUB_RUN_NUMBER}
 maintainer: OryvaMusicApp
-description: Oryva Native desktop preview
+description: Oryva Native desktop music player
 contents:
   - src: opt/oryva-native-preview
     dst: /opt/oryva-native-preview

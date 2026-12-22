@@ -1,5 +1,9 @@
 # Oryva Native — план миграции на Rust / Slint
 
+### Release-пакеты GitHub Actions — 22 декабря 2026
+
+Ручной запуск по умолчанию собирает пакеты release. Для совместимости сохранены идентификаторы установок Native и сертификат Android. В APK номер запуска задаёт versionCode, D8 работает в режиме release. Локально на готовых ARM-библиотеках проверены упаковка, один подписант, сертификат, ZIP, выравнивание и версия. Установку поверх предыдущей сборки и плавность на устройстве ещё нужно проверить. Публикация и каналы обновлений не меняются.
+
 ### Проверка настроек в CI — 22 декабря 2026
 
 - На macOS для `settings-smoke` выделено 6 минут и при ручном запуске release: на Intel проверка превысила 2 минуты в запуске 51010549840. Для Linux и Windows остаются 2 минуты. Результат исправления проверить в новом release CI.
@@ -311,11 +315,11 @@ Android API 24 (оба ARM ABI), Windows N-API и все desktop smoke-сцен�
 показатели рендера с release можно только между ручными release-запусками.
 WASM очереди собирается один раз на Linux. На всех четырёх desktop-раннерах
 `workflow_dispatch` проверяет release-бинарник `oryva-native`. Для всех
-пакетов выбрать `desktop_previews` и `android_preview`, оставив
+пакетов выбрать `desktop_release` и `android_release`, оставив
 `authenticated_smoke` выключенным. Проверка аккаунта по-прежнему отдельная,
 только на main. Автоматической публикации нет.
 
-В Android preview нет Gradle: `javac`, D8, AAPT2, zipalign и apksigner
+В Android Native нет Gradle: `javac`, D8, AAPT2, zipalign и apksigner
 используются напрямую. Проверка API 24 подготавливает NDK и cargo-ndk;
 два задания API 26 собирают по одной release-библиотеке с исходным Skia.
 Упаковка получает `.so` текущего запуска и проверяет символы и подпись.
@@ -441,8 +445,8 @@ Explorer и меню Android требует проверки на соответ
 коммитами. Полное совпадение не подтверждено; перед переносом оставшихся
 различий нужны отдельные проверки поведения на текущей модели аккаунтов.
 
-`Native Rust` → `workflow_dispatch`, параметры `desktop_previews` и
-`android_preview`: артефакты на 7 дней с SHA256SUMS. Цели:
+`Native Rust` → `workflow_dispatch`, параметры `desktop_release` и
+`android_release`: артефакты на 7 дней с SHA256SUMS. Цели:
 Windows x64 setup EXE, portable ZIP и обычный ZIP, macOS ARM64 и Intel DMG/ZIP,
 Linux x64 AppImage/DEB/RPM/tar.gz/ZIP (нужны системные WebKitGTK 4.1,
 OpenSSL и ALSA), Android ARM64 + ARMv7 в одном APK с API 26 и постоянной

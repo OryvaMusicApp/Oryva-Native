@@ -14,16 +14,16 @@ on:
       - 'native/**'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
-    # Every dispatch tests release binaries. Select both previews for all formats.
+    # Manual runs package tested release binaries without publishing updates.
     inputs:
-      desktop_previews:
-        description: Build desktop preview packages for seven days
+      desktop_release:
+        description: Build Oryva Native release installers and archives
         type: boolean
-        default: false
-      android_preview:
-        description: Build an isolated ARM Android preview APK
+        default: true
+      android_release:
+        description: Build one signed Oryva release APK for ARM64 and ARMv7
         type: boolean
-        default: false
+        default: true
       authenticated_smoke:
         description: Run read-only account acceptance with configured test credentials
         type: boolean
@@ -121,7 +121,7 @@ jobs:
         working-directory: oryva-prototype
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -p 24 check --locked -p oryva-platform -j 2
   android-lib:
-    if: inputs.android_preview && !inputs.authenticated_smoke
+    if: inputs.android_release && !inputs.authenticated_smoke && github.ref == 'refs/heads/main'
     # The check primes the shared tools on main before the two ABI jobs fan out.
     needs: android-platform
     runs-on: ubuntu-24.04
@@ -161,6 +161,7 @@ jobs:
         working-directory: oryva-prototype
         env:
           ORYVA_PREVIEW_RELEASE: '1'
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: bash scripts/android-preview.sh --build-only "${{ matrix.abi }}"
       - name: Upload Android library
         uses: actions/upload-artifact@v4
@@ -196,7 +197,7 @@ jobs:
         with:
           pattern: lib-*
           path: oryva-prototype/target/android-libs
-      - name: Sign Android preview with the pinned preview certificate
+      - name: Sign and verify Android release with the pinned Oryva Native certificate
         working-directory: oryva-prototype
         env:
           PREVIEW_KEYSTORE_B64: ${{ secrets.ORYVA_PREVIEW_KEYSTORE_B64 }}
@@ -210,17 +211,17 @@ jobs:
           printf '%s' "${PREVIEW_KEYSTORE_B64:?Missing preview keystore}" | base64 --decode > "$ORYVA_PREVIEW_SIGNING_DIR/preview.p12"
           printf '%s\n' "${PREVIEW_PASSWORD:?Missing preview password}" > "$ORYVA_PREVIEW_SIGNING_DIR/password"
           unset PREVIEW_KEYSTORE_B64 PREVIEW_PASSWORD
-          bash scripts/android-preview.sh --package-only
-          cd target/android-preview
+          ORYVA_PREVIEW_RELEASE=1 bash scripts/android-preview.sh --package-only
+          cd target/android-release
           sha256sum -- *.apk > SHA256SUMS
-      - name: Upload Android preview
+      - name: Upload Android release
         uses: actions/upload-artifact@v4
         with:
           compression-level: 0
-          name: Oryva-Native-dev-Android-${{ github.sha }}
+          name: Oryva-Native-release-Android-arm64-armv7-${{ github.sha }}
           path: |
-            oryva-prototype/target/android-preview/*.apk
-            oryva-prototype/target/android-preview/SHA256SUMS
+            oryva-prototype/target/android-release/*.apk
+            oryva-prototype/target/android-release/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
   rust:
@@ -742,7 +743,7 @@ jobs:
       - if: always() && runner.os == 'Linux' && steps.home_account.outcome == 'failure'
         name: Require live account smoke when credentials are configured
         run: exit 1
-      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os == 'Linux'
+      - if: inputs.desktop_release && !inputs.authenticated_smoke && runner.os == 'Linux'
         name: Install Linux packaging tools
         env:
           GH_TOKEN: ${{ github.token }}
@@ -758,15 +759,15 @@ jobs:
           HASHES
           tar xzf nfpm.tar.gz nfpm
           chmod +x appimagetool
-      - if: inputs.desktop_previews && !inputs.authenticated_smoke && runner.os == 'Windows'
+      - if: inputs.desktop_release && !inputs.authenticated_smoke && runner.os == 'Windows'
         name: Install NSIS
         shell: pwsh
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) {
             choco install nsis -y --no-progress
           }
-      - if: inputs.desktop_previews && !inputs.authenticated_smoke
-        name: Package Oryva development client (no release or update feed)
+      - if: inputs.desktop_release && !inputs.authenticated_smoke
+        name: Package tested Oryva Native release binaries
         working-directory: oryva-prototype
         shell: bash
         run: |
@@ -777,13 +778,13 @@ jobs:
             python scripts/desktop-preview.py
           fi
           # Keep the entire staging directory out of the Cargo cache.
-          mv target/preview "$RUNNER_TEMP/desktop-preview"
-      - if: inputs.desktop_previews && !inputs.authenticated_smoke
+          mv target/desktop-release "$RUNNER_TEMP/desktop-release"
+      - if: inputs.desktop_release && !inputs.authenticated_smoke
         name: Upload desktop packages
         uses: actions/upload-artifact@v4
         with:
-          name: Oryva-Native-dev-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          path: ${{ runner.temp }}/desktop-preview/*
+          name: Oryva-Native-release-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/desktop-release/*
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

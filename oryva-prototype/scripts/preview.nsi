@@ -1,6 +1,6 @@
 Unicode true
-Name "Oryva Native Preview"
-BrandingText "Oryva Native 2.0.0-dev"
+Name "Oryva Native"
+BrandingText "Oryva Native 2.0.0.${BUILD_NUMBER}"
 OutFile "${OUTPUT}"
 ShowInstDetails nevershow
 
@@ -55,16 +55,17 @@ Section
   SetOutPath "$INSTDIR"
   File /r "Oryva Native\*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\Oryva Native Preview.lnk" "$INSTDIR\oryva-native.exe"
-  WriteRegStr SHCTX "${KEY}" "DisplayName" "Oryva Native Preview"
-  WriteRegStr SHCTX "${KEY}" "DisplayVersion" "2.0.0-dev"
+  Delete "$SMPROGRAMS\Oryva Native Preview.lnk"
+  CreateShortcut "$SMPROGRAMS\Oryva Native.lnk" "$INSTDIR\oryva-native.exe"
+  WriteRegStr SHCTX "${KEY}" "DisplayName" "Oryva Native"
+  WriteRegStr SHCTX "${KEY}" "DisplayVersion" "2.0.0.${BUILD_NUMBER}"
   WriteRegStr SHCTX "${KEY}" "DisplayIcon" "$INSTDIR\oryva-native.exe"
   WriteRegStr SHCTX "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr SHCTX "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe" /$MultiUser.InstallMode'
 SectionEnd
 
 Section "Uninstall"
-  Delete "$SMPROGRAMS\Oryva Native Preview.lnk"
+  Delete "$SMPROGRAMS\Oryva Native.lnk"
   Delete "$INSTDIR\oryva-native.exe"
   !include "remove-assets.nsh"
   Delete "$INSTDIR\Uninstall.exe"

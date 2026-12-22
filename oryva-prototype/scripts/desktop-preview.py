@@ -22,7 +22,7 @@ def linux_packages(stage, output, stem):
     desktop.parent.mkdir(parents=True)
     desktop.write_text("""[Desktop Entry]
 Type=Application
-Name=Oryva Native Preview
+Name=Oryva Native
 Exec=/opt/oryva-native-preview/oryva-native
 Icon=oryva-native-preview
 StartupWMClass=oryva-native
@@ -51,7 +51,7 @@ Categories=AudioVideo;Audio;Player;
 
 def main():
     if sys.platform not in ("win32", "darwin", "linux"):
-        raise SystemExit("Unsupported desktop preview platform")
+        raise SystemExit("Unsupported desktop platform")
     mac = sys.platform == "darwin"
     win = sys.platform == "win32"
     root = Path(__file__).resolve().parents[1]
@@ -59,10 +59,10 @@ def main():
     version = subprocess.check_output([binary, "--version"], text=True)
     if "Native 2.0.0-dev;" not in version or os.environ["GITHUB_SHA"][:12] not in version or "-dirty" in version:
         raise SystemExit("Refusing to package a mismatched client")
-    output = root / "target/preview"
+    output = root / "target/desktop-release"
     output.mkdir(exist_ok=False)
     os_name = {"darwin": "macOS", "win32": "Windows", "linux": "Linux"}[sys.platform]
-    stem = f"Oryva-Native-dev-{os_name}-{os.environ['RUNNER_ARCH']}"
+    stem = f"Oryva-Native-release-{os_name}-{os.environ['RUNNER_ARCH']}-{os.environ['GITHUB_RUN_NUMBER']}"
     archive = output / f"{stem}.zip"
     base = "Oryva Native.app/Contents/MacOS/" if mac else "Oryva Native/"
     assets = subprocess.check_output(
@@ -95,7 +95,7 @@ def main():
         if mac:
             (stage / "Applications").symlink_to("/Applications")
             dmg = output / f"{stem}.dmg"
-            subprocess.run(["hdiutil", "create", "-volname", "Oryva Native Preview",
+            subprocess.run(["hdiutil", "create", "-volname", "Oryva Native",
                             "-srcfolder", stage, "-format", "UDZO", dmg], check=True)
             subprocess.run(["hdiutil", "verify", dmg], check=True)
         elif win:
@@ -108,6 +108,7 @@ def main():
                 f' "$INSTDIR\\{path.relative_to(stage / base)}"\n' for path in files
             ) + 'RMDir "$INSTDIR\\assets"\n', encoding="utf-8-sig")
             subprocess.run([nsis, "/NOCD", f"/DOUTPUT={output / stem}-setup.exe",
+                            f"/DBUILD_NUMBER={os.environ['GITHUB_RUN_NUMBER']}",
                             root / "scripts/preview.nsi"], cwd=stage, check=True)
             portable = output / f"{stem}-portable.zip"
             prefix = portable.stem + "/"
@@ -115,7 +116,7 @@ def main():
                 for name in package.namelist():
                     bundle.write(stage / name, prefix + name.removeprefix(base))
                 bundle.mkdir(prefix + "data/")
-                bundle.writestr(prefix + "portable.txt", "Oryva Native Preview\r\n")
+                bundle.writestr(prefix + "portable.txt", "Oryva Native\r\n")
                 bundle.writestr(prefix + "README.md",
                     "Распакуйте папку целиком. Профиль и кэш находятся в data. "
                     "Не передавайте эту папку другим людям. Учётные данные защищены Windows; "
