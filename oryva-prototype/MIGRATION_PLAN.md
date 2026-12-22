@@ -2860,3 +2860,14 @@ verified that the snapshot bytes and version survive the ID change.
   from the last row and selects an earlier track with shuffle enabled.
 - An isolated public playback probe submitted eight seconds of decoded
   audio to ALSA null. The saved source and real device remain unverified.
+
+### Intermittent media refusals — 2026-12-22
+
+- Public catalog playback returned HTTP 403 for audio after successful
+  player metadata; a second independent lookup played eight seconds on ALSA
+  null. A primary foreground lookup can refresh metadata once within the
+  existing deadline, skipping already attempted URLs. Do not retry on a
+  player restriction, cancellation or throttling.
+- Include Music catalog matches for unavailable SoundCloud originals and
+  avoid overlapping failure messages on the desktop player. The saved
+  source, authenticated playback and real Android output remain unverified.

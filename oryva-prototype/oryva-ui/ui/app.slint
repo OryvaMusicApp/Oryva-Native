@@ -9316,13 +9316,14 @@ export component MainWindow inherits Window {
         failed-track := Timer { running: false; interval: 2400ms; triggered => { self.stop(); } }
         property <length> audio-notice-y: App.fullscreen-player ? 76px
             : max(8px, min(root.player-top, self.height - root.nav-space) - 52px);
-        if failed-track.running: Rectangle {
+        if failed-track.running && !App.player-loading-audio && !App.playing
+            && (root.mobile || App.fullscreen-player || App.player-error == ""): Rectangle {
             z: 12; y: shortcuts.audio-notice-y; width: min(parent.width - 24px, failure-label.preferred-width + 50px); height: 38px;
             border-radius: 12px; background: Theme.elevated; border-color: Theme.border; border-width: 1px;
             Image { x: 12px; width: 16px; height: 16px; source: @image-url("icons/info-circle.svg"); colorize: #ff6666; }
             failure-label := Text { x: 36px; text: Language.t("Track not loaded"); color: Theme.foreground; font-size: 13px; font-weight: 600; }
         }
-        if App.player-loading-audio && !Auth.locked && !root.loading && !failed-track.running: Rectangle {
+        if App.player-loading-audio && !Auth.locked && !root.loading: Rectangle {
             z: 12; x: (parent.width - self.width) / 2; y: shortcuts.audio-notice-y;
             width: min(parent.width - 24px, loading-label.preferred-width + load-percent-label.preferred-width + 58px); height: 38px;
             border-radius: 12px; background: Theme.elevated;

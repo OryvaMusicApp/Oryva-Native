@@ -1338,6 +1338,18 @@ impl Catalog {
                     Vec::new()
                 },
             }.into_iter().filter(|t| matches!(audio_source_id(&t.id), Some(AudioSourceId::SoundCloud(_)))).collect(),
+            Some(AudioSourceId::SoundCloud(_)) if mode.interactive() => {
+                // Use Music search for failed SoundCloud originals too. Leave
+                // time for a separate SoundCloud upload below.
+                if let Some(end) = alternate_deadline {
+                    let now = Instant::now();
+                    let until = now + end.saturating_duration_since(now) / 2;
+                    if let Some(audio) = self.matching_youtube_audio(track, &query, quality, cancelled, mode, until, progress)? {
+                        return Ok(audio);
+                    }
+                }
+                Vec::new()
+            }
             Some(AudioSourceId::SoundCloud(_)) => {
                 let timeout = alternate_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3)));
                 let mut tracks = match self.search_oryva_with_timeout(&query, "track", timeout) {
@@ -1612,14 +1624,19 @@ impl Catalog {
         let mut denied = None;
         let mut attempted = HashSet::new();
         let preferred = self.last_audio_profile.load(Ordering::Relaxed) as usize;
-        for offset in 0..YOUTUBE_AUDIO_PROFILES.len() {
+        let profiles = YOUTUBE_AUDIO_PROFILES.len();
+        let mut metadata_ok = true;
+        for offset in 0..=profiles {
+            // Only refresh a refused media link after successful player
+            // metadata. Keep attempted URLs across the single extra lookup.
             let index = (preferred + offset) % YOUTUBE_AUDIO_PROFILES.len();
             let profile = &YOUTUBE_AUDIO_PROFILES[index];
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Audio load cancelled".into());
             }
             let now = Instant::now();
-            let remaining = deadline.saturating_duration_since(now) / (YOUTUBE_AUDIO_PROFILES.len() - offset) as u32;
+            let remaining = profile_budget(mode, limit, offset, deadline.saturating_duration_since(now),
+                metadata_ok, denied.is_some());
             if remaining.is_zero() { break; }
             let deadline = now + remaining;
             let mut context = serde_json::json!({
@@ -1673,9 +1690,10 @@ impl Catalog {
             let body = match response {
                 Ok(body) => body,
                 Err(error) if is_rate_limited(&error) => return Err(error),
-                Err(error) => { last_error = error; continue; }
+                Err(error) => { metadata_ok = false; last_error = error; continue; }
             };
             let summary = youtube_player_summary(&body);
+            metadata_ok &= summary.status == "OK";
             login_required |= summary.status == "LOGIN_REQUIRED";
             playback_debug(format_args!("stage=direct_formats track={id} profile={} status={} audio_itags={:?} aac_direct={} aac_cipher={} opus_direct={}",
                 profile.name, summary.status, summary.itags, summary.aac_direct, summary.aac_cipher, summary.opus_direct));
@@ -2249,6 +2267,16 @@ pub fn youtube_unplayable(error: &str) -> bool {
     error.strip_prefix("YouTube direct player: ").and_then(|s| s.split_whitespace().next()) == Some("UNPLAYABLE")
 }
 
+fn profile_budget(mode: AudioLoad<'_>, limit: Option<Instant>, offset: usize, remaining: Duration,
+    metadata_ok: bool, denied: bool) -> Duration {
+    let profiles = YOUTUBE_AUDIO_PROFILES.len();
+    if offset < profiles { return remaining / (profiles - offset) as u32; }
+    if offset == profiles && matches!(mode, AudioLoad::Playback) && limit.is_none() && metadata_ok && denied {
+        return remaining.min(Duration::from_secs(3));
+    }
+    Duration::ZERO
+}
+
 fn youtube_releases(source: &Track, tracks: Vec<Track>, tried: &std::collections::HashSet<String>) -> Vec<Track> {
     let original = youtube_video_id(&source.id);
     chart_match::playback_candidates(source, tracks.into_iter().filter_map(|mut track| {
@@ -2650,6 +2678,32 @@ mod audio_transport_tests {
         assert!(requests[2].contains("/stream/abcdefghijk?itag=140"));
         assert!(requests[3].contains("/v1/search?q=fixture+artist+test+tone&type=track"));
         assert!(requests[4].contains("/stream/abcdefghij3?itag=140"));
+    }
+
+    #[test]
+    fn refused_link_refresh_only_runs_once_for_primary_playback_with_ok_metadata() {
+        let n = YOUTUBE_AUDIO_PROFILES.len();
+        let budget = |mode, limit, offset, ok, denied| profile_budget(mode, limit, offset, Duration::from_secs(9), ok, denied);
+        assert_eq!(budget(AudioLoad::Playback, None, n, true, true), Duration::from_secs(3));
+        assert_eq!(profile_budget(AudioLoad::Playback, None, n, Duration::from_millis(70), true, true), Duration::from_millis(70));
+        assert!(budget(AudioLoad::Playback, None, n + 1, true, true).is_zero());
+        assert!(budget(AudioLoad::Playback, None, n, false, true).is_zero());
+        assert!(budget(AudioLoad::Playback, None, n, true, false).is_zero());
+        assert!(budget(AudioLoad::Playback, Some(Instant::now()), n, true, true).is_zero());
+        assert!(budget(AudioLoad::Prefetch, None, n, true, true).is_zero());
+        assert!(budget(AudioLoad::Download, None, n, true, true).is_zero());
+    }
+
+    #[test]
+    fn soundcloud_original_can_use_an_exact_music_release() {
+        let mut track = recovery_track();
+        track.id = "sc:123".into();
+        let mut remix = recovery_track();
+        remix.title.push_str(" (Remix)");
+        remix.id = "yt:abcdefghij2".into();
+        let releases = youtube_releases(&track, vec![remix, recovery_track()], &Default::default());
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].id, "yt:abcdefghijk");
     }
 
     #[test]
