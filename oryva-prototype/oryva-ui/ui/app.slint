@@ -5887,6 +5887,7 @@ component CollectionTile inherits Rectangle {
 
 component SearchFilterButton inherits Rectangle {
     callback scroll-strip(length);
+    in property <bool> highlighted;
     in property <string> label;
     in property <image> icon;
     in property <bool> selected;
@@ -5896,8 +5897,7 @@ component SearchFilterButton inherits Rectangle {
     border-radius: 10px;
     border-width: keys.has-focus ? 1px : 0px;
     border-color: Theme.foreground;
-    background: root.selected ? Theme.foreground
-        : !Shell.mobile && hit.has-hover ? Theme.hover : Theme.panel;
+    background: transparent;
     accessible-role: button;
     accessible-label: root.label;
     accessible-checkable: true;
@@ -5911,7 +5911,7 @@ component SearchFilterButton inherits Rectangle {
     caption := Text {
         x: 35px; text: root.label; font-family: "Inter"; font-size: 13.5px;
         font-weight: 400; line-height-factor: 1.2; vertical-alignment: center;
-        color: root.selected ? Theme.canvas : Theme.secondary;
+        color: root.highlighted ? Theme.canvas : Theme.secondary;
     }
     keys := FocusScope {
         key-pressed(event) => {
@@ -9123,6 +9123,16 @@ export component MainWindow inherits Window {
                 border-radius: root.mobile ? 10px : 0px; clip: true;
                 filter-viewport := Flickable {
                 content-width: filter-strip.preferred-width; content-height: self.height;
+                filter-selection := Rectangle {
+                    property <bool> moved-by-user;
+                    x: 0px; y: filter-strip.y; width: 0px; height: filter-strip.height;
+                    border-radius: 10px;
+                    background: Theme.foreground;
+                    animate x, width {
+                        duration: filter-selection.moved-by-user ? 220ms : 0ms;
+                        easing: cubic-bezier(0.2, 0.85, 0.35, 1);
+                    }
+                }
                 filter-strip := HorizontalLayout {
                     x: 0px; y: root.mobile ? 0px : 8px; width: self.preferred-width; height: 32px;
                     padding-left: root.mobile ? 0px : 14px; padding-right: self.padding-left; spacing: 6px;
@@ -9142,11 +9152,26 @@ export component MainWindow inherits Window {
                     for filter in [0,5,9,10,4,3,1,2,6,7,8]: SearchFilterButton {
                         label: Language.t(filter-strip.filters[filter].label); icon: filter-strip.filters[filter].icon;
                         selected: App.search-active-filter == filter;
+                        highlighted: self.x + self.width / 2 >= filter-selection.x
+                            && self.x + self.width / 2 < filter-selection.x + filter-selection.width;
+                        function align-selection() {
+                            if self.selected {
+                                filter-selection.x = self.x;
+                                filter-selection.width = self.width;
+                            }
+                        }
+                        init => { self.align-selection(); }
+                        changed selected => { self.align-selection(); }
+                        changed x => { self.align-selection(); }
+                        changed width => { self.align-selection(); }
                         scroll-strip(delta) => {
                             filter-viewport.content-x = clamp(filter-viewport.content-x + delta,
                                 min(0px, filter-viewport.width - filter-viewport.content-width), 0px);
                         }
-                        clicked => { App.select-search-filter(filter); }
+                        clicked => {
+                            filter-selection.moved-by-user = true;
+                            App.select-search-filter(filter);
+                        }
                     }
                 }
                 }
