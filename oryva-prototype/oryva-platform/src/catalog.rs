@@ -2,6 +2,9 @@
 
 #[path = "music_search.rs"]
 mod music_search;
+#[path = "artist_catalog.rs"]
+mod artist_catalog;
+pub use artist_catalog::ArtistCatalog;
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
