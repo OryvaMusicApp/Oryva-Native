@@ -2329,8 +2329,8 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
 #[cfg(windows)]
 fn assert_window_corners(window: &Window) {
     use slint::winit_030::WinitWindowAccessor;
-    if window.with_winit_window(crate::window_region::corners_clipped) != Some(true) {
-        eprintln!("WINDOW_STATE_SMOKE_FAIL invalid native window corners");
+    if window.with_winit_window(crate::window_region::frameless_and_clipped) != Some(true) {
+        eprintln!("WINDOW_STATE_SMOKE_FAIL missing frame handler or invalid native corners");
         std::process::exit(1);
     }
 }

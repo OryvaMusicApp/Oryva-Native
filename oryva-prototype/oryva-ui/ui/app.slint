@@ -627,6 +627,7 @@ export global App {
     in-out property <string> share-element-id;
     in-out property <string> share-element-title;
     in-out property <string> share-element-artists;
+    in-out property <string> share-element-cover;
     callback prepare-chart-menu(int);
     callback toggle-chart-recommendation(int, bool);
     in property <bool> chart-track-hidden;
@@ -7241,13 +7242,13 @@ component ArtistPage inherits Rectangle {
         HorizontalLayout {
             alignment: center; spacing: 8px; cross-axis-alignment: center;
             CoverArt { width: 24px; height: 24px; radius: 12px; cover-slot: App.detail.cover-slot; }
-            Text { text: App.detail.title; color: Theme.foreground; font-size: 13px; font-weight: 600; overflow: elide; max-width: root.width - 300px; }
+            Text { text: App.detail.title; color: Theme.foreground; font-size: 13px; font-weight: 600; overflow: elide; max-width: max(0px, root.width - (Shell.mobile ? 144px : 300px)); }
         }
     }
     if Shell.mobile: PlaylistToolbarButton {
-        x: root.inset; y: 12px; height: 32px; width: self.caption-width + 44px;
-        label: Language.t("Back"); caption: self.label; show-caption: true; frost: true;
-        rest: Theme.surface.transparentize(0.48); icon-left: 10px; caption-left: 32px; icon: @image-url("icons/arrow-left.svg");
+        x: root.inset; y: 8px; height: 40px; width: 40px;
+        label: Language.t("Back"); frost: true;
+        rest: Theme.surface.transparentize(0.48); icon-size: 20px; icon-left: 10px; icon: @image-url("icons/arrow-left.svg");
         clicked => { App.detail-back(); }
     }
 }
@@ -7949,6 +7950,7 @@ export component MainWindow inherits Window {
         if !Auth.busy {
             App.home-share-open = false;
             App.share-element-id = "";
+            App.share-element-cover = "";
             App.share-element-url = "";
         }
     }

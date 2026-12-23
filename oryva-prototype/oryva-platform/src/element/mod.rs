@@ -654,6 +654,20 @@ impl Element {
         Ok(reply.as_str().unwrap_or_default().to_owned())
     }
 
+    /// Resolve artwork from the canonical track, never a file reference supplied by a playlist.
+    pub fn share_cover(&self, track_id: &str, epoch: u64) -> Option<Vec<u8>> {
+        let song = track_id.strip_prefix("el:")?.parse::<u64>().ok()?;
+        let stale = || self.epoch() != epoch;
+        if stale() { return None; }
+        let reply = self.client().ok()?.request(
+            json!({"type":"social","action":"music/get_track","payload":{"song_id":song}}), stale,
+        ).ok()?;
+        let item = track(&reply["song"])?;
+        if item.id != track_id || stale() { return None; }
+        let bytes = self.cover(&item.cover_url).ok()?;
+        (!stale()).then_some(bytes)
+    }
+
     pub fn cover(&self, url: &str) -> Result<Vec<u8>, String> {
         let raw = url.strip_prefix("element:").ok_or(INVALID)?;
         let client = self.client()?;

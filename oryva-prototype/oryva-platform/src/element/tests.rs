@@ -373,3 +373,14 @@ fn public_links_accept_only_canonical_element_ids() {
         assert!(track_link(id).is_none());
     }
 }
+#[test]
+#[ignore = "read-only check of a public track using the linked Element account"]
+fn live_shared_track_artwork() {
+    let provider = Element::default();
+    provider.state.lock().unwrap().client = Some(linked_client());
+    let id = std::env::var("ORYVA_ELEMENT_TEST_TRACK").unwrap();
+    let epoch = provider.epoch();
+    assert!(provider.share_cover(&id, epoch).is_some_and(|bytes| !bytes.is_empty()));
+    provider.reset();
+    assert!(provider.share_cover(&id, epoch).is_none());
+}

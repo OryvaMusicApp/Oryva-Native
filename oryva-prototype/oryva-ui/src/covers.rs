@@ -687,6 +687,18 @@ fn decode_element_cover(reader: Cursor<&[u8]>, target: u32, disk: Option<&Artwor
     square_cover(image, target)
 }
 
+pub(super) fn share_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let pixels = decode_element_cover(Cursor::new(bytes), 480, None, "", true).ok()?;
+    let rgb = image::DynamicImage::ImageRgba8(pixels).into_rgb8();
+    for quality in [80, 60, 40] {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode_image(&rgb).ok()?;
+        if jpeg.len() <= 120_000 { return Some(jpeg); }
+    }
+    None
+}
+
 fn square_cover(image: image::DynamicImage, target: u32) -> Result<image::RgbaImage, String> {
     use image::{GenericImageView, imageops};
     let (width, height) = image.dimensions();
@@ -728,6 +740,16 @@ fn round_corners(image: &mut image::RgbaImage, radius: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_element_art_is_bounded_square_jpeg() {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(700, 769).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let jpeg = share_jpeg(bytes.get_ref()).unwrap();
+        assert!(jpeg.starts_with(&[255, 216, 255]) && jpeg.len() <= 120_000);
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().to_rgb8().dimensions(), (480, 480));
+        assert!(share_jpeg(b"broken").is_none());
+    }
 
     #[test]
     #[ignore = "requires a linked local Element account; reports only artwork diagnostics"]

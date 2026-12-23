@@ -396,6 +396,7 @@ impl State {
         ui.global::<App>().set_home_share_open(false);
         ui.global::<App>().set_share_element_url("".into());
         ui.global::<App>().set_share_element_id("".into());
+        ui.global::<App>().set_share_element_cover("".into());
         ui.global::<App>().set_share_element_title("".into());
         ui.global::<App>().set_share_element_artists("".into());
         ui.global::<App>().set_home_download_open(false);

@@ -1081,6 +1081,10 @@ impl AccountClient {
 
     /// Public links for catalog tracks, artists and albums.
     pub fn share_catalog_entity(&mut self, kind: &str, id: &str, title: &str, subtitle: &str, cover_url: &str) -> Result<String, Error> {
+        self.share_catalog_with_cover(kind, id, title, subtitle, cover_url, None)
+    }
+
+    pub fn share_catalog_with_cover(&mut self, kind: &str, id: &str, title: &str, subtitle: &str, cover_url: &str, jpeg: Option<&[u8]>) -> Result<String, Error> {
         if !matches!(kind, "track" | "album" | "artist") || id.is_empty()
             || ["local:", "daily-mix", "mix-", "yt-account:"].iter().any(|prefix| id.starts_with(*prefix)) {
             return Err(Error::InvalidResponse);
@@ -1088,10 +1092,17 @@ impl AccountClient {
         #[derive(Deserialize)]
         struct Share { url: String }
         let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
-        let share: Share = self.request(Method::POST, endpoint(LEGACY_API, &["v1", "shares"]),
+        let mut snapshot = Self::catalog_snapshot(title, subtitle, cover_url);
+        let mut endpoint = endpoint(LEGACY_API, &["v1", "shares"]);
+        if let Some(bytes) = jpeg.filter(|b| b.len() <= 120_000)
+            && kind == "track" && crate::element::track_link(id).is_some() {
+            snapshot["coverJpeg"] = json!(general_purpose::STANDARD.encode(bytes));
+            endpoint.set_query(Some("cover=jpeg"));
+        }
+        let share: Share = self.request(Method::POST, endpoint,
             Some(json!({
                 "type": kind, "entityId": id,
-                "snapshot": Self::catalog_snapshot(title, subtitle, cover_url),
+                "snapshot": snapshot,
                 "authBackend": backend,
             })))?;
         if !share.url.starts_with("https://") { return Err(Error::InvalidResponse); }

@@ -94,6 +94,7 @@ pub(crate) enum Command {
     PlaylistCover(String, String, Option<Vec<u8>>),
     SharePlaylist(String, String),
     ShareCatalog(String, String, String, String, String),
+    ShareElementTrack(String, oryva_platform::element::Element, u64, String, String, String, String),
     SavePlaylist(Playlist, bool),
     SaveCollection(SearchResult, bool),
     AddPlaylistTrack(String, String, Box<Track>),
@@ -974,6 +975,13 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     }
                     Command::ShareCatalog(kind, id, title, _, _) if kind == "playlist" => client.share_playlist(&id, &title)
                         .map(Event::CatalogShared),
+                    Command::ShareElementTrack(owner, element, epoch, id, title, subtitle, cover) => {
+                        if owner.is_empty() || owner != account_owner || !client.has_session() { continue; }
+                        let jpeg = element.share_cover(&id, epoch).and_then(|bytes| crate::covers::share_jpeg(&bytes));
+                        if element.epoch() != epoch { Err(Error::InvalidResponse) }
+                        else { client.share_catalog_with_cover("track", &id, &title, &subtitle, &cover, jpeg.as_deref())
+                            .map(Event::CatalogShared) }
+                    }
                     Command::ShareCatalog(kind, id, title, subtitle, cover) => client.share_catalog_entity(&kind, &id, &title, &subtitle, &cover)
                         .map(Event::CatalogShared),
                     Command::SharePlaylist(id, title) => client.share_playlist(&id, &title)
@@ -2068,6 +2076,7 @@ pub fn install(
     });
     ui.global::<App>().on_share_oryva_element({
         let weak = ui.as_weak();
+        let state = state.clone();
         let commands = commands.clone();
         move |id, title, artists| {
             let Some(ui) = weak.upgrade() else { return };
@@ -2082,8 +2091,16 @@ pub fn install(
                     oryva_platform::element::track_link(&format!("el:{raw}")).is_some()) { "artist" }
                 else { return };
             ui.global::<App>().set_home_share_open(true);
-            begin(&auth, &commands, Command::ShareCatalog(kind.into(), id.to_string(),
-                title.to_string(), artists.to_string(), String::new()), "Creating public link…");
+            let state = state.borrow();
+            let cover = app.get_share_element_cover().to_string();
+            let command = if kind == "track" && let Some(catalog) = &state.catalog
+                && let Some(owner) = state.desktop.account_owner() {
+                Command::ShareElementTrack(owner.to_owned(), catalog.element.clone(), catalog.element.epoch(),
+                    id.to_string(), title.to_string(), artists.to_string(), cover)
+            } else {
+                Command::ShareCatalog(kind.into(), id.to_string(), title.to_string(), artists.to_string(), cover)
+            };
+            begin(&auth, &commands, command, "Creating public link…");
         }
     });
     ui.global::<App>().on_share_chart_track({
@@ -2103,6 +2120,7 @@ pub fn install(
                 app.set_share_element_id(track.id.as_str().into());
                 app.set_share_element_title(track.title.as_str().into());
                 app.set_share_element_artists(track.artists.as_str().into());
+                app.set_share_element_cover(track.cover_url.as_str().into());
                 app.set_share_element_url(link.into());
                 return;
             }
@@ -2125,6 +2143,7 @@ pub fn install(
                 let element_id = if target.element_artist_id.is_empty() { &target.id } else { &target.element_artist_id };
                 let link = state.borrow().catalog.as_ref().and_then(|c| c.element.artist_link(element_id));
                 app.set_share_element_title(target.title);
+                app.set_share_element_cover(target.cover_url);
                 app.set_share_element_artists("".into());
                 app.set_share_element_url(link.unwrap_or_default().into());
                 app.set_share_element_id(target.id);
@@ -2740,6 +2759,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             if app.get_home_share_open() && !url.is_empty() {
                 app.set_home_share_open(false);
                 app.set_share_element_id("".into());
+                app.set_share_element_cover("".into());
                 app.set_share_element_url("".into());
                 ui.invoke_copy_share_link(url.into());
             }
