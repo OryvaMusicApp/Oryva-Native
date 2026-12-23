@@ -3461,13 +3461,17 @@ mod menu_tests {
         window.set_size(PhysicalSize::new(390, 800));
         ui.show().unwrap();
         app.set_fullscreen_player(true);
-        for (w, h) in [(390, 800), (320, 620)] {
+        for (w, h) in [(390, 800), (320, 620), (410, 728), (430, 932), (360, 500)] {
             window.set_size(PhysicalSize::new(w, h));
             clock.settled_frame(&ui);
             clock.settled_frame(&ui);
             let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
             let y = bounds[1] + bounds[3] + 24. + 97. + 28.;
             let center = w as f32 / 2.;
+            let size = (w as f32 * 0.8).min(h as f32 - 264.);
+            assert!((bounds[2] - size).abs() < 1. && bounds[2] == bounds[3], "{bounds:?}");
+            assert!((bounds[0] + size / 2. - center).abs() < 1.);
+            assert!(bounds[1] >= 50. && y + 28. <= h as f32, "{bounds:?}");
             let queue = Rc::new(RefCell::new(PlaybackQueue::default()));
             app.set_shuffle(false);
             app.set_repeat(0);
@@ -3496,8 +3500,11 @@ mod menu_tests {
                 assert_eq!((app.get_shuffle(), app.get_repeat()), (i % 2 == 1, i % 3), "{w}x{h} at y={y}");
                 let frame = clock.settled_frame(&ui);
                 for (x, active) in [(center - 114., i % 2 == 1), (center + 114., i % 3 != 0)] {
-                    let p = frame.as_slice()[(y as usize - 17) * w as usize + x as usize];
-                    assert_eq!(p.r > 240 && p.g > 240 && p.b > 240, active, "{w}x{h} x={x} y={y} {p:?}");
+                    let pixels = frame.as_slice();
+                    let at = |dx: i32, dy: i32| pixels[((y as i32 + dy) * w as i32 + x as i32 + dx) as usize].r;
+                    assert!(at(0, -17) < 128, "unexpected white disc");
+                    let bright = (-13..=13).any(|dy| (-13..=13).any(|dx| at(dx, dy) > 180));
+                    assert_eq!(bright, active, "{w}x{h} x={x} y={y}");
                 }
             }
         }

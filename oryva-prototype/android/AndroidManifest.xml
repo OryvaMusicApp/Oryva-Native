@@ -9,8 +9,7 @@
         android:label="Oryva" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name="android.app.NativeActivity" android:exported="true"
-            android:screenOrientation="portrait" android:resizeableActivity="false"
-            android:minAspectRatio="1.7777778" android:maxAspectRatio="1.7777778"
+            android:screenOrientation="portrait" android:resizeableActivity="true"
             android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
             <meta-data android:name="android.app.lib_name" android:value="oryva_ui"/>
@@ -21,8 +20,7 @@
             </intent-filter>
         </activity>
         <activity android:name="app.oryva.SpotifyLogin" android:exported="false"
-            android:screenOrientation="portrait" android:resizeableActivity="false"
-            android:minAspectRatio="1.7777778" android:maxAspectRatio="1.7777778"
+            android:screenOrientation="portrait" android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar"/>
         <activity android:name="app.oryva.ShortcutActivity" android:exported="true"

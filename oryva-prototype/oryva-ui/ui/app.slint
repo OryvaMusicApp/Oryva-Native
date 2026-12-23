@@ -3527,9 +3527,6 @@ component FullscreenControl inherits Rectangle {
     in property <bool> active;
     callback clicked;
     width: 44px; height: 56px;
-    if Shell.mobile && root.toggle && root.active: Rectangle {
-        width: 42px; height: 42px; x: 1px; y: 7px; border-radius: 21px; background: white;
-    }
     ChromeButton {
         width: parent.width; height: root.toggle ? parent.height : 44px;
         y: (parent.height - self.height) / 2;
@@ -3537,7 +3534,7 @@ component FullscreenControl inherits Rectangle {
         icon-size: (root.toggle ? 26px : 34px) * (self.pressed ? 0.94 : 1);
         animate icon-size { duration: 150ms; easing: ease-out; }
         selected: true; nav: true; hover-background: transparent;
-        tint: Shell.mobile && root.toggle && root.active ? #111 : root.toggle && !root.active ? #ffffffb3 : white;
+        tint: root.toggle && !root.active ? #ffffffb3 : white;
         opacity: root.toggle ? (root.active ? 1 : 0.55) : self.hovered ? 1 : 0.7;
         animate opacity { duration: 150ms; easing: ease-out; }
         clicked => { root.clicked(); }
@@ -3628,7 +3625,8 @@ component FullscreenPlayer inherits Rectangle {
     // independent lazy animations let the credits lag behind the artwork.
     property <float> stack: Shell.mobile || vertical ? 1 : 0;
     animate stack { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-    property <length> cover-size: Shell.mobile ? max(0px, min(self.width * 0.8, self.height * 0.40, 336px, self.height - 264px)) : stack * min(self.width / 2 - 66px, self.height * 0.54, 460px)
+    // Reserve the toolbar and stacked controls before sizing the square artwork.
+    property <length> cover-size: Shell.mobile ? max(0px, min(self.width * 0.8, 460px, self.height - 264px)) : stack * min(self.width / 2 - 66px, self.height * 0.54, 460px)
         + (1 - stack) * min(self.height * 0.28, self.width * 0.26, 340px);
     property <length> controls-width: Shell.mobile ? max(self.cover-size, min(260px, self.width)) : stack * self.cover-size + (1 - stack) * min(self.width * 0.46, 544px);
     property <length> gap: clamp(self.width * 0.04, 24px, 56px);
