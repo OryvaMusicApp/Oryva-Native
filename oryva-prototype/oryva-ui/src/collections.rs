@@ -930,7 +930,7 @@ fn load(ui: &MainWindow, state: &mut State, mut target: CollectionRow) {
         let banner = banner_slot(state, &target.cover_url);
         app.set_artist_banner(banner);
         if let Some((at, id, page)) = &state.collections.last_artist
-            && target.artist_origin_id.is_empty()
+            && target.artist_origin_id.is_empty() && target.apple_artist_link.is_empty()
             && at.elapsed().as_secs() < 180 && id == target.id.as_str() && page.title == target.title.as_str()
             && !id.is_empty() && !id.starts_with("el_artist:") {
             let page = page.clone();
@@ -994,6 +994,7 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
     let (sender, receiver) = mpsc::sync_channel(1);
     let target_kind = target.kind;
     let target_id = target.id.to_string();
+    let apple = ArtistCatalog::apple_link(&target.apple_artist_link);
     let origin = (target_kind == ARTIST && !target.artist_origin_id.is_empty())
         .then(|| state.index_of(&target.artist_origin_id).and_then(|i| state.track(i)).cloned()).flatten();
     let element_epoch = catalog.element.epoch();
@@ -1008,7 +1009,7 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
         (access, Arc::downgrade(guard))
     });
     // Keep provider sessions and revocable share links out of persistent snapshots.
-    let cache = state.desktop.account_owner().filter(|_| youtube.is_none() && origin.is_none()
+    let cache = state.desktop.account_owner().filter(|_| youtube.is_none() && origin.is_none() && apple.is_none()
         && matches!(target_kind, ALBUM | PLAYLIST | ARTIST)
         && !target_id.is_empty() && !target_id.starts_with("share:") && !target_id.starts_with("el_artist:"))
         .and_then(|owner| crate::desktop::profile_dir().ok().map(|dir|
@@ -1023,7 +1024,16 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
             return;
         }
         let references = (target_kind == ARTIST && !title.trim().is_empty()).then(|| {
-            (title.clone(), catalog.request_artist_catalogs(&title))
+            let references = if let Some(link) = apple.as_ref() {
+                let (send, receive) = mpsc::sync_channel(1);
+                let catalog = catalog.clone();
+                let link = link.clone();
+                std::thread::spawn(move || {
+                    let _ = send.send(catalog.apple_artist_reference(&link).into_iter().collect());
+                });
+                receive
+            } else { catalog.request_artist_catalogs(&title) };
+            (title.clone(), references)
         });
         let mut result = if let Some((access, request)) = youtube {
             access.tracks_until(&target_id, || request.upgrade().is_none()).map_err(str::to_owned)
@@ -1092,13 +1102,22 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
             result.map(|details| from_details(&catalog, details))
         };
         if let (Some((name, references)), Ok(page)) = (references, &mut result) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if apple.is_some() { 12 } else { 3 });
             let mut candidates = Vec::new();
             while let Ok(rows) = references.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
                 candidates.extend(rows);
             }
-            if let Some(reference) = ArtistCatalog::select_for_track(&name, &page.tracks, candidates, origin.as_ref()) {
-                if reference.mixed && name.trim().to_lowercase() == page.title.trim().to_lowercase() {
+            let reference = if apple.is_some() { candidates.pop() }
+                else { ArtistCatalog::select_for_track(&name, &page.tracks, candidates, origin.as_ref()) };
+            if apple.is_some() && reference.is_none() {
+                let _ = sender.send(Err("Artist unavailable".into()));
+                return;
+            }
+            if let Some(reference) = reference {
+                if apple.is_some() {
+                    page.tracks.extend(catalog.apple_singles(&reference, &page.artist.releases[1], 4));
+                }
+                if reference.mixed && (apple.is_some() || name.trim().to_lowercase() == page.title.trim().to_lowercase()) {
                     page.title = name;
                     if let Some(song) = origin.filter(|song| reference.rank(song).is_some())
                         && !page.tracks.iter().any(|t| t.id == song.id) {
@@ -1712,7 +1731,7 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
                 });
                 collection.tracks = unique_artist_tracks(std::iter::empty(), collection.tracks);
             }
-            if target.kind == ARTIST && target.artist_origin_id.is_empty()
+            if target.kind == ARTIST && target.artist_origin_id.is_empty() && target.apple_artist_link.is_empty()
                 && collection.artist.warning.is_empty() && !target.id.starts_with("el_artist:") {
                 let id = collection.playlist_id.clone().unwrap_or_else(|| target.id.to_string());
                 if !state.collections.last_artist.as_ref().is_some_and(|(at, key, _)| key == &id && at.elapsed().as_secs() < 180) {
@@ -2175,6 +2194,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     if app.get_page() == 9 {
                         if let Some(parent) = state.collections.current.clone() {
                             if target.kind == ARTIST && parent.kind == ARTIST && parent.id == target.id
+                                && parent.apple_artist_link == target.apple_artist_link && parent.artist_origin_id == target.artist_origin_id
                                 && (!target.id.is_empty() || target.title == parent.title) {
                                 if !app.get_artist_loading() && (!app.get_detail_ready() || !app.get_detail_status().is_empty()) {
                                     state.collections.last_artist = None;

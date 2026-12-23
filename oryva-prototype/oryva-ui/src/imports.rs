@@ -890,6 +890,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                                 let (title, total, songs) = playlist.yandex_with_art(cancelled, &mut art)?;
                                 return match_yandex(title, total, songs, false, art);
                             }
+                            if source == "apple" && let Some(album) = playlist.apple_album(catalog, cancelled, &mut art) {
+                                show(&album.title, album.songs.iter().take(3).cloned().collect(), &art);
+                                let tracks = oryva_platform::integrations::yandex_import::match_apple_album(
+                                    catalog, &album, progress, cover)?;
+                                if tracks.is_empty() { return Err("No matching tracks found"); }
+                                let mut review = Review::matched(album.title, album.songs.len(), source, false, tracks);
+                                review.progress.cover = art.cover;
+                                return Ok(review);
+                            }
+                            if cancelled() { return Err(""); }
                             let public = playlist.read_with_art(cancelled, &mut art);
                             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                             let public = if source == "spotify" && !cancelled()
@@ -1169,6 +1179,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let mut prompted = None;
     let mut owner = None::<String>;
     let mut checked_youtube = None::<Instant>;
+    let mut retry_library = None::<Instant>;
     let mut native_youtube = false;
     let mut youtube_avatar_slot = 0;
     let mut youtube_avatar_loaded = false;
@@ -1214,6 +1225,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             native_youtube = false;
             owner = current_owner;
             checked_youtube = None;
+            retry_library = None;
             youtube_avatar_slot = 0;
             youtube_avatar_loaded = false;
             clear_youtube(&ui, &mut state.borrow_mut());
@@ -1261,7 +1273,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     *shared.borrow_mut() = revision.map(|r| (id, r));
                     let mut state = state.borrow_mut();
                     library.borrow_mut().take();
-                    clear_youtube(&ui, &mut state);
+                    if !state.desktop.youtube.as_ref().is_some_and(|old| old.same_youtube_session(&access)) {
+                        clear_youtube(&ui, &mut state);
+                    }
                     settings.set_youtube_connected(true);
                     settings.set_youtube_name(profile.name.into());
                     settings.set_youtube_subtitle(profile.subtitle.into());
@@ -1286,20 +1300,41 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             let mut state = state.borrow_mut();
             if !state.desktop.youtube.as_ref().is_some_and(|a| Arc::ptr_eq(a, access)) {
                 job.take();
-            } else if let Ok(result) = rx.try_recv() {
+            } else if let Some(result) = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Account unavailable")),
+                Err(mpsc::TryRecvError::Empty) => None,
+            } {
+                let complete = result.as_ref().is_ok_and(|rows| access.youtube_library_complete(rows));
                 job.take();
                 match result {
                     Ok(playlists) => {
+                        // A partial response from Data API or Music must not
+                        // replace the other service's playlists in this session.
+                        retry_library = (!complete).then(Instant::now);
+                        let previous = std::mem::take(&mut state.youtube_playlists);
                         state.youtube_playlists = playlists.into_iter().map(|(id, title)| {
                             crate::collections::row(crate::collections::PLAYLIST, &id, &title, "YouTube", "")
                         }).collect();
+                        if !complete {
+                            let present = state.youtube_playlists.iter().map(|p| p.id.to_string()).collect::<std::collections::HashSet<_>>();
+                            state.youtube_playlists.extend(previous.into_iter().filter(|p| !present.contains(p.id.as_str())));
+                        }
                         crate::collections::library_rows(&ui, &state);
                     }
-                    Err(error) => settings.set_provider_message(error.into()),
+                    Err(error) => {
+                        retry_library = Some(Instant::now());
+                        settings.set_provider_message(error.into());
+                    }
                 }
             }
         }
         drop(job);
+        if retry_library.is_some_and(|at| at.elapsed() >= Duration::from_secs(30))
+            && settings.get_youtube_connected() && !settings.get_provider_busy() {
+            retry_library = None;
+            settings.invoke_youtube_library_refresh();
+        }
         if settings.get_provider_ready() {
             let mut state = state.borrow_mut();
             yandex.borrow_mut().tick(&ui, &mut state, SettingsPage::Yandex);

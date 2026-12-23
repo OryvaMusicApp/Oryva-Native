@@ -351,18 +351,38 @@ pub fn match_playlist_with_preview(
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
+    match_with_recordings(catalog, songs, &[], progress, preview)
+}
+
+pub fn match_apple_album(
+    catalog: &Catalog, album: &super::playlist::AppleAlbum,
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
+    match_with_recordings(catalog, &album.songs, &album.recordings, progress, preview)
+}
+
+fn match_with_recordings(
+    catalog: &Catalog, songs: &[(String, String)], recordings: &[Option<Track>],
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
     // Only collapse identical catalog requests. Keep the first source position.
     let mut keys = std::collections::HashSet::new();
     let unique: Vec<_> = songs
         .iter()
         .enumerate()
-        .filter(|(_, pair)| keys.insert(*pair))
+        .filter(|(_, pair)| !recordings.is_empty() || keys.insert(*pair))
         .collect();
     drop(keys);
     ordered(
         unique.len(),
         |i, cancelled| {
             let (position, (title, artist)) = unique[i];
+            if let Some(Some(track)) = recordings.get(position) {
+                if position < 3 { preview(position, track); }
+                return Ok(Some(Matched { track: track.clone(), proposal: None }));
+            }
             choose(position, title, artist, |inspect| {
                 for attempt in 0..=4 {
                     if cancelled() {

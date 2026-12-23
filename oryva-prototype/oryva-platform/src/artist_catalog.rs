@@ -15,6 +15,30 @@ pub struct ArtistCatalog {
 }
 
 impl ArtistCatalog {
+    pub fn apple_link(input: &str) -> Option<String> {
+        let input = input.trim();
+        let url = reqwest::Url::parse(input)
+            .or_else(|_| reqwest::Url::parse(&format!("https://{input}")))
+            .ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !matches!(url.host_str()?, "music.apple.com" | "geo.music.apple.com")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
+            return None;
+        }
+        let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
+        let (country, id) = match parts.as_slice() {
+            [country, "artist", _, id] | [country, "artist", id] => (*country, *id),
+            ["artist", id] => ("us", *id),
+            _ => return None,
+        };
+        let id = id.parse::<u64>().ok()?;
+        (id > 0 && country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic()))
+            .then(|| format!("https://music.apple.com/{country}/artist/{id}"))
+    }
+
     fn add(&mut self, title: &str, duration: f64) {
         let key = release_key(title);
         if key.is_empty() || duration <= 0. {
@@ -154,6 +178,193 @@ impl ArtistCatalog {
 }
 
 impl Catalog {
+    pub fn apple_artist_reference(&self, link: &str) -> Option<ArtistCatalog> {
+        let canonical = ArtistCatalog::apple_link(link)?;
+        let (country, id) = canonical
+            .strip_prefix("https://music.apple.com/")?
+            .split_once("/artist/")?;
+        let data = self.artist_json(
+            "https://itunes.apple.com/lookup",
+            &[
+                ("id", id),
+                ("entity", "song"),
+                ("country", country),
+                ("limit", "100"),
+            ],
+        )?;
+        let id = id.parse::<u64>().ok()?;
+        let rows = data["results"].as_array()?;
+        let artist = rows
+            .iter()
+            .find(|r| r["artistId"] == id && r["wrapperType"] == "artist")?;
+        let mut reference = ArtistCatalog {
+            name: artist["artistName"].as_str()?.to_owned(),
+            apple: true,
+            mixed: true,
+            ..Default::default()
+        };
+        for row in rows
+            .iter()
+            .filter(|r| r["artistId"] == id && r["kind"] == "song")
+        {
+            if let (Some(title), Some(ms)) =
+                (row["trackName"].as_str(), row["trackTimeMillis"].as_f64())
+            {
+                reference.add(title, ms);
+            }
+        }
+        if reference.songs.is_empty() {
+            return None;
+        }
+        // Storefronts may omit recent singles. Only extend this exact Apple
+        // artist with a discography corroborated by two distinct recordings.
+        for other in self.yandex_artists(&reference.name) {
+            let shared = other
+                .songs
+                .iter()
+                .filter_map(|(title, ms)| {
+                    let key = release_key(title);
+                    reference
+                        .index
+                        .get(&key)?
+                        .iter()
+                        .any(|&i| (reference.songs[i].1 - ms).abs() <= 4000.)
+                        .then_some(key)
+                })
+                .collect::<HashSet<_>>();
+            if shared.len() >= 2 {
+                for (title, ms) in other.songs {
+                    reference.add(&title, ms);
+                }
+            }
+        }
+        Some(reference)
+    }
+
+    pub fn resolve_apple_artist(&self, link: &str) -> Option<(oryva_core::catalog::Artist, Track)> {
+        let reference = self.apple_artist_reference(link)?;
+        let mut checked = HashSet::new();
+        for (title, _) in reference.songs.iter().take(3) {
+            let Ok((mut tracks, collections)) =
+                self.search_music(&format!("{} {title}", reference.name), true)
+            else {
+                continue;
+            };
+            // Search cards often omit the duration. A matching single's
+            // numbered track list has the timing needed for verification.
+            if !tracks.iter().any(|t| reference.rank(t).is_some()) {
+                for album in collections
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        oryva_core::catalog::SearchResult::Album(a)
+                            if release_key(&a.title) == release_key(title)
+                                && a.artists.iter().any(|a| {
+                                    super::artist_name_matches(&a.name, &reference.name)
+                                }) =>
+                        {
+                            Some(a)
+                        }
+                        _ => None,
+                    })
+                    .take(2)
+                {
+                    if let Some(oryva_core::catalog::Details::Album(details)) =
+                        self.music_album(&album.id)
+                    {
+                        tracks.extend(
+                            details
+                                .tracks
+                                .into_iter()
+                                .map(|t| self.oryva_track(t.track)),
+                        );
+                    }
+                }
+            }
+            for mut track in tracks {
+                let id = track
+                    .artist_list
+                    .iter()
+                    .flatten()
+                    .find(|a| super::artist_name_matches(&a.name, &reference.name))
+                    .and_then(|a| a.id.clone())
+                    .or_else(|| {
+                        super::artist_name_matches(
+                            track.artists.split(',').next()?,
+                            &reference.name,
+                        )
+                        .then(|| track.artist_id.clone())
+                        .flatten()
+                    });
+                if let Some(id) = id.filter(|id| !id.is_empty() && id != "unknown") {
+                    if reference.rank(&track).is_none() {
+                        if !id.starts_with("UC")
+                            || checked.len() >= 3
+                            || !checked.insert(id.clone())
+                        {
+                            continue;
+                        }
+                        let Ok(oryva_core::catalog::Details::Artist(page)) = self.music_artist(&id)
+                        else {
+                            continue;
+                        };
+                        let confirmed = page
+                            .tracks
+                            .into_iter()
+                            .map(|t| self.oryva_track(t.track))
+                            .find(|t| reference.rank(t).is_some())
+                            .or_else(|| {
+                                self.apple_singles(&reference, &page.singles, 2)
+                                    .into_iter()
+                                    .next()
+                            });
+                        let Some(song) = confirmed else { continue };
+                        track = song;
+                    }
+                    return Some((
+                        oryva_core::catalog::Artist {
+                            name: reference.name,
+                            id,
+                            cover: None,
+                        },
+                        track,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn apple_singles(
+        &self,
+        reference: &ArtistCatalog,
+        singles: &[oryva_core::catalog::ArtistRelease],
+        limit: usize,
+    ) -> Vec<Track> {
+        let mut tracks = Vec::new();
+        for single in singles
+            .iter()
+            .filter(|s| reference.index.contains_key(&release_key(&s.title)))
+            .take(limit.min(5))
+        {
+            if let Some(oryva_core::catalog::Details::Album(details)) = self.music_album(&single.id)
+            {
+                tracks.extend(
+                    details
+                        .tracks
+                        .into_iter()
+                        .map(|t| self.oryva_track(t.track))
+                        .filter(|t| {
+                            reference.rank(t).is_some()
+                                && t.artists
+                                    .split(',')
+                                    .any(|a| super::artist_name_matches(a, &reference.name))
+                        }),
+                );
+            }
+        }
+        tracks
+    }
+
     fn artist_json(&self, url: &str, query: &[(&str, &str)]) -> Option<Value> {
         let req = self
             .client
@@ -312,6 +523,30 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_artist_link_keeps_store_and_id_only() {
+        assert_eq!(
+            ArtistCatalog::apple_link("https://music.apple.com/us/artist/shaman/1526683935?l=ru")
+                .as_deref(),
+            Some("https://music.apple.com/us/artist/1526683935")
+        );
+        assert!(
+            ArtistCatalog::apple_link("https://music.apple.com.example/us/artist/a/42").is_none()
+        );
+        assert!(ArtistCatalog::apple_link("https://music.apple.com/us/album/a/42").is_none());
+    }
+
+    #[test]
+    #[ignore = "read-only public Apple Music artist lookup"]
+    fn live_apple_shaman() {
+        let (artist, song) = Catalog::new()
+            .unwrap()
+            .resolve_apple_artist("https://music.apple.com/us/artist/shaman/1526683935?l=ru")
+            .unwrap();
+        assert_eq!(artist.name, "SHAMAN");
+        eprintln!("{}: {} ({})", artist.name, song.title, artist.id);
+    }
 
     #[test]
     #[ignore = "read-only public Apple Music and Yandex Music catalog check"]

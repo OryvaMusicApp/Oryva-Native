@@ -3449,6 +3449,43 @@ mod menu_tests {
     }
 
     #[test]
+    fn fullscreen_shuffle_and_repeat_receive_taps() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        let shuffle = Rc::new(Cell::new(0));
+        let repeat = Rc::new(Cell::new(0));
+        app.on_toggle_shuffle({ let n = shuffle.clone(); move || n.set(n.get() + 1) });
+        app.on_cycle_repeat({ let n = repeat.clone(); move || n.set(n.get() + 1) });
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        for (w, h) in [(390, 800), (320, 620)] {
+            window.set_size(PhysicalSize::new(w, h));
+            clock.settled_frame(&ui);
+            clock.settled_frame(&ui);
+            let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+            let y = bounds[1] + bounds[3] + 24. + 97. + 28.;
+            let center = w as f32 / 2.;
+            shuffle.set(0);
+            repeat.set(0);
+            for i in 1..=3 {
+                click(window, center - 114., y);
+                click(window, center + 114., y);
+                assert_eq!((shuffle.get(), repeat.get()), (i, i), "{w}x{h} at y={y}");
+                app.set_shuffle(i % 2 == 1);
+                app.set_repeat(i % 3);
+                clock.settled_frame(&ui);
+            }
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn mobile_plain_lyrics_keep_scroll_when_reopened() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();

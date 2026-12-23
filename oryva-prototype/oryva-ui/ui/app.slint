@@ -29,6 +29,7 @@ export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, Setti
 
 export struct CollectionRow {
     artist-origin-id: string,
+    apple-artist-link: string,
     element-artist-id: string,
     explicit: bool,
     provider: string,
@@ -3508,15 +3509,19 @@ component FullscreenControl inherits Rectangle {
     callback clicked;
     width: 44px; height: 56px;
     ChromeButton {
-        width: 44px; height: 44px; y: 6px;
+        width: parent.width; height: root.toggle ? parent.height : 44px;
+        y: (parent.height - self.height) / 2;
         label: Language.t(root.label); icon: root.icon;
         icon-size: (root.toggle ? 26px : 34px) * (self.pressed ? 0.94 : 1);
         animate icon-size { duration: 150ms; easing: ease-out; }
         selected: true; nav: true; hover-background: transparent;
-        tint: root.toggle && !root.active ? #ffffff66 : white;
-        opacity: root.active || self.hovered ? 1 : 0.7;
+        tint: root.toggle && !root.active ? #ffffffb3 : white;
+        opacity: root.toggle ? (root.active ? 1 : 0.55) : self.hovered ? 1 : 0.7;
         animate opacity { duration: 150ms; easing: ease-out; }
         clicked => { root.clicked(); }
+    }
+    if root.toggle && root.active: Rectangle {
+        width: 5px; height: 5px; border-radius: 2.5px; y: parent.height - 8px; background: white;
     }
 }
 

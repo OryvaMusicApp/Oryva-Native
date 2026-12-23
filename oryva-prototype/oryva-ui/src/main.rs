@@ -3841,7 +3841,15 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
     if let Some(result) = state.fetches.as_mut().and_then(remote::Fetches::poll_search) {
         let mut rows = app.get_search_collections().iter().collect::<Vec<_>>();
         rows.extend(collections::profile_rows(state, result.people));
-        rows.extend(collections::search_rows(state, result.collections));
+        let mut found = collections::search_rows(state, result.collections);
+        if let Some((link, track)) = result.apple_artist && let Some(artist) = found.first_mut() {
+            artist.apple_artist_link = link.into();
+            artist.artist_origin_id = track.id.as_str().into();
+            artist.cover_url = track.cover_url.as_str().into();
+            artist.cover_slot = state.register_cover(&track.cover_url);
+            state.register_tracks(vec![track]);
+        }
+        rows.extend(found);
         let mut ids = HashSet::new();
         rows.retain(|row| ids.insert((if row.kind == collections::OWNED { collections::PLAYLIST } else { row.kind }, row.id.to_string())));
         collections::merge_artist_rows(&mut rows, app.get_search_prefix().collections as usize);

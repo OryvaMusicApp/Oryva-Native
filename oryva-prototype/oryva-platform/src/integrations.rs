@@ -176,6 +176,12 @@ impl Access {
         self.tv_revision
     }
 
+    pub fn same_youtube_session(&self, other: &Self) -> bool {
+        self.active() && other.active() && self.native == other.native
+            && self.youtube_tv == other.youtube_tv && self.page_id == other.page_id
+            && self.access_token == other.access_token
+    }
+
     fn youtube_accounts(&self) -> Result<Value, &'static str> {
         self.youtube("account/accounts_list", json!({
             "accountReadMask":{"returnOwner":true,"returnBrandAccounts":true,"returnPersonaAccounts":false},
@@ -378,6 +384,11 @@ impl Access {
         self.music_playlists()
     }
 
+    pub fn youtube_library_complete(&self, rows: &[(String, String)]) -> bool {
+        let has = |key| rows.iter().any(|(id, _)| id == key);
+        has("LM") && (!self.native || self.youtube_tv || has("LL"))
+    }
+
     fn music_playlists(&self) -> Result<Vec<(String, String)>, &'static str> {
         let mut result = vec![("LM".to_owned(), "Liked Songs · YouTube Music".to_owned())];
         let mut ids = HashSet::from(["LM".to_owned()]);
@@ -549,6 +560,24 @@ fn tiles(value: &Value, visit: &mut impl FnMut(&Value)) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+    #[test]
+    fn youtube_refresh_respects_account_and_partial_library() {
+        let access = || serde_json::from_value::<Access>(json!({"accessToken":"fixture", "pageId":"123"})).unwrap();
+        let mut a = access();
+        let mut b = access();
+        assert!(a.same_youtube_session(&b));
+        b.page_id = Some("456".into());
+        assert!(!a.same_youtube_session(&b));
+        b = access();
+        b.access_token = "other".into();
+        assert!(!a.same_youtube_session(&b));
+        let music = [("LM".into(), "Music".into())];
+        assert!(a.youtube_library_complete(&music));
+        a.native = true;
+        assert!(!a.youtube_library_complete(&music));
+        a.youtube_tv = true;
+        assert!(a.youtube_library_complete(&music));
+    }
     #[test]
     fn youtube_auth_headers_and_brand_context() {
         let mut access: Access = serde_json::from_value(json!({

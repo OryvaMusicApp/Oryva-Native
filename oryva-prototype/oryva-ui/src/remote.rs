@@ -32,6 +32,7 @@ impl SearchFilter {
 }
 #[derive(Default)]
 pub struct Search {
+    pub apple_artist: Option<(String, Track)>,
     pub tracks: Vec<Track>,
     pub collections: Vec<SearchResult>,
     pub people: Vec<PublicProfile>,
@@ -86,6 +87,16 @@ fn poll_search_jobs(jobs: &mut Vec<SearchJob>, revision: u64) -> Option<Search> 
 }
 
 fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter, send: mpsc::Sender<Search>, revision: u64) {
+    if matches!(filter, SearchFilter::All | SearchFilter::Artists)
+        && let Some(link) = oryva_platform::catalog::ArtistCatalog::apple_link(query) {
+        let mut result = Search { complete: true, ..Default::default() };
+        if let Some((artist, track)) = catalog.resolve_apple_artist(&link) {
+            result.collections.push(SearchResult::Artist(artist));
+            result.apple_artist = Some((link, track));
+        }
+        let _ = send.send(result);
+        return;
+    }
     let result = match filter {
         SearchFilter::Users => match catalog.search_people(query, backend) {
             Ok(people) => Search { people, complete: true, ..Search::default() },

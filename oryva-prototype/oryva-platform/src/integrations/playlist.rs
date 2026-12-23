@@ -16,6 +16,50 @@ const FAILED: &str = "Failed to import playlist";
 const LIMIT: u64 = 12 * 1024 * 1024;
 type Songs = Vec<(String, String)>;
 
+pub struct AppleAlbum {
+    pub title: String,
+    pub songs: Songs,
+    pub recordings: Vec<Option<Track>>,
+    durations: Vec<f64>,
+    artist: String,
+}
+
+impl AppleAlbum {
+    fn from_lookup(data: &Value, id: u64, art: &mut Artwork) -> Option<Self> {
+        let album = rows(&data["results"]).find(|r| r["collectionId"] == id && r["wrapperType"] == "collection")?;
+        let mut tracks: Vec<_> = rows(&data["results"])
+            .filter(|r| r["collectionId"] == id && r["kind"] == "song").collect();
+        if tracks.is_empty() || tracks.len() as u64 != album["trackCount"].as_u64()? { return None; }
+        tracks.sort_by_key(|r| (r["discNumber"].as_u64(), r["trackNumber"].as_u64()));
+        let mut songs = Vec::new();
+        let mut durations = Vec::new();
+        for row in tracks {
+            songs.push(song(&row["trackName"], &row["artistName"])?);
+            durations.push(row["trackTimeMillis"].as_f64()?);
+        }
+        let title = album["collectionName"].as_str()?.to_owned();
+        let artist = album["artistName"].as_str()?.to_owned();
+        art.cover = image(&album["artworkUrl100"]).unwrap_or_default();
+        for pair in songs.iter().take(3) { art.previews.insert(pair.clone(), art.cover.clone()); }
+        Some(Self { title, artist, recordings: vec![None; songs.len()], songs, durations })
+    }
+
+    fn match_release(&mut self, candidates: Vec<Track>) {
+        let mut used: HashSet<_> = self.recordings.iter().flatten().map(|t| t.id.clone()).collect();
+        for (i, (title, credits)) in self.songs.iter().enumerate() {
+            if self.recordings[i].is_some() { continue; }
+            // Apple puts guests in the artist field. Other services often put
+            // them in the title. Preserve numbered parts, live and remix tags.
+            let lead = credits.split([',', '&']).next().unwrap_or("").trim();
+            if let Some(track) = candidates.iter().find(|t| !used.contains(&t.id)
+                && crate::chart_match::album_match(title, lead, self.durations[i], t)) {
+                used.insert(track.id.clone());
+                self.recordings[i] = Some(track.clone());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Artwork {
     pub cover: String,
@@ -343,6 +387,33 @@ impl Playlist {
                         || p.endpoint.starts_with("https://soundcloud.com/"))
             })
             .ok_or(FAILED)
+    }
+
+    pub fn apple_album(&self, catalog: &crate::catalog::Catalog, cancelled: impl Fn() -> bool,
+        art: &mut Artwork) -> Option<AppleAlbum> {
+        use oryva_core::catalog::{DetailKind, Details, SearchResult};
+        let path = self.endpoint.strip_prefix("https://music.apple.com/")?;
+        let (country, id) = path.split_once("/album/")?;
+        let id = id.parse::<u64>().ok()?;
+        if cancelled() { return None; }
+        let url = format!("https://itunes.apple.com/lookup?id={id}&entity=song&country={country}&limit=200");
+        let body = Self::fetch(Self::client().ok()?.get(url)).ok()?;
+        let mut album = AppleAlbum::from_lookup(&serde_json::from_str(&body).ok()?, id, art)?;
+        let query = format!("{} {}", album.artist, album.title);
+        if cancelled() { return None; }
+        let hits = catalog.search_typed_collections(&query, "album").unwrap_or_default();
+        let key = crate::chart_match::normalize(&album.title);
+        for hit in hits.into_iter().filter_map(|hit| match hit {
+            SearchResult::Album(hit) if crate::chart_match::normalize(&hit.title) == key => Some(hit),
+            _ => None,
+        }).take(3) {
+            if cancelled() { return None; }
+            let Ok(Details::Album(details)) = catalog.details(DetailKind::Album, &hit.id) else { continue };
+            if crate::chart_match::normalize(&details.album.title) != key { continue; }
+            album.match_release(details.tracks.into_iter().map(|t| catalog.oryva_track(t.track)).collect());
+            if album.recordings.iter().all(Option::is_some) { break; }
+        }
+        Some(album)
     }
 
     pub fn spotify_page(&self) -> Option<String> {
@@ -1118,6 +1189,38 @@ impl Playlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "read-only public Apple Music and YouTube Music album check"]
+    fn live_apple_score() {
+        let link = parse("https://music.apple.com/us/album/grand-theft-auto-vi-original-score/6844984231?l=ru").unwrap();
+        let catalog = crate::catalog::Catalog::new().unwrap();
+        let album = link.apple_album(&catalog, || false, &mut Artwork::default()).unwrap();
+        assert_eq!(album.songs.len(), 51);
+        let missing: Vec<_> = album.recordings.iter().enumerate()
+            .filter_map(|(i, t)| t.is_none().then_some(i + 1)).collect();
+        assert!(missing.is_empty(), "unmatched positions: {missing:?}");
+        let rows = crate::integrations::yandex_import::match_apple_album(&catalog, &album, |_, _| true, |_, _| {}).unwrap();
+        assert_eq!(rows.iter().map(|r| &r.track.id).collect::<HashSet<_>>().len(), 51);
+        assert!(rows.iter().zip(&album.recordings).all(|(row, t)| row.track.id == t.as_ref().unwrap().id && row.proposal.is_none()));
+    }
+
+    #[test]
+    fn apple_album_preserves_parts_and_rejects_wrong_recordings() {
+        let data = json!({"results":[
+            {"collectionId":1,"wrapperType":"collection","collectionName":"Score","artistName":"A","trackCount":2},
+            {"collectionId":1,"kind":"song","trackNumber":2,"trackName":"Finale (II)","artistName":"A","trackTimeMillis":120000},
+            {"collectionId":1,"kind":"song","trackNumber":1,"trackName":"Finale (I)","artistName":"A","trackTimeMillis":120000}
+        ]});
+        let mut album = AppleAlbum::from_lookup(&data, 1, &mut Artwork::default()).unwrap();
+        let track = |id: &str, title: &str, artists: &str, duration_ms| Track {
+            id: id.into(), title: title.into(), artists: artists.into(), duration_ms, ..Default::default()
+        };
+        album.match_release(vec![track("other", "Finale (I)", "B", 120000.),
+            track("long", "Finale (I)", "A", 140000.), track("second", "Finale (II)", "A", 121000.)]);
+        assert!(album.recordings[0].is_none());
+        assert_eq!(album.recordings[1].as_ref().unwrap().id, "second");
+    }
 
     #[test]
     fn apple_fallback_only_for_missing_store_and_rejects_foreign_continuations() {

@@ -4,9 +4,22 @@
 use oryva_core::client_track::Track;
 
 pub(crate) fn is_playable(track: &Track) -> bool {
+    eligible(track, false)
+}
+
+fn eligible(track: &Track, numbered_album_track: bool) -> bool {
     !track.id.is_empty() && track.duration_ms.is_finite() && track.duration_ms > 0.0
         && track.catalog_unavailable != Some(true)
-        && !matches!(track.music_video_type.as_deref(), Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC"))
+        && track.music_video_type.as_deref() != Some("MUSIC_VIDEO_TYPE_UGC")
+        && (numbered_album_track || track.music_video_type.as_deref() != Some("MUSIC_VIDEO_TYPE_OMV"))
+}
+
+// YouTube Music lists some official videos as numbered album tracks.
+// Only use those within a matched release, never in general search.
+pub(crate) fn album_match(title: &str, lead: &str, ms: f64, track: &Track) -> bool {
+    eligible(track, true) && (track.duration_ms - ms).abs() <= 4000.
+        && versions(title) == versions(&track.title) && base_title(title) == base_title(&track.title)
+        && !lead.is_empty() && artist_quality(lead, track) > 0
 }
 
 pub(crate) fn normalize(value: &str) -> String {
