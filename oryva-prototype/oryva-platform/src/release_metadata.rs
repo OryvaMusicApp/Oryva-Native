@@ -527,6 +527,14 @@ impl Catalog {
     }
 
     fn browse_music(&self, id: &str, params: Option<&str>) -> Result<Value, String> {
+        if self.oryva.as_str().trim_end_matches('/') == ORYVA_API
+            && !id.starts_with("MPAD") {
+            match self.public_browse(id) {
+                Ok(body) => return Ok(body),
+                Err(e) if crate::catalog::is_rate_limited(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
         let mut request = json!({
             "browseId": id, "context": {"client": {"clientName":"WEB_REMIX",
                 "clientVersion":"1.20260911.08.00", "hl": if id.starts_with("UC") { "ru" } else { "en" }, "gl":"US"}}

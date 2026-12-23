@@ -1,6 +1,12 @@
 fn main() {
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The window subclass helpers need named exports from Common Controls
+        // v6. Keep the linker's default manifest and add the dependency to it.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
+        }
         println!("cargo:rerun-if-changed=ui/icons/oryva.ico");
         winresource::WindowsResource::new()
             .set_icon("ui/icons/oryva.ico")

@@ -595,11 +595,48 @@ impl Catalog {
     }
 
     pub fn search_music(&self, query: &str, mixed: bool) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
+        let public = self.oryva.as_str().trim_end_matches('/') == ORYVA_API;
+        if public {
+            // The public page includes songs, top hits and collections in one response.
+            match self.public_music_search(query, "all") {
+                Ok(items) if !items.is_empty() => {
+                    let (songs, collections) = items.into_iter().partition(|item| matches!(item, catalog::SearchResult::Track { .. }));
+                    let (mut songs, collections) = music_search::ordered_music(query, songs, collections);
+                    // A mixed page can offer a matching single as an album but
+                    // give its top song slot to a namesake recording.
+                    let wanted = chart_match::release_key(query);
+                    let label = |title: &str, artist: &str| {
+                        [format!("{artist} {title}"), format!("{title} {artist}")]
+                            .iter().any(|s| chart_match::release_key(s) == wanted)
+                    };
+                    if !songs.iter().any(|t| t.artists.iter().any(|a| label(&t.title, &a.name)))
+                        && let Some(id) = collections.iter().find_map(|item| match item {
+                            catalog::SearchResult::Album(a) if a.artists.iter().any(|credit| label(&a.title, &credit.name)) => Some(&a.id),
+                            _ => None,
+                        })
+                        && let Some(catalog::Details::Album(album)) = self.music_album(id)
+                        && let Some(song) = album.tracks.into_iter().map(|item| item.track)
+                            .find(|t| t.catalog_unavailable != Some(true) && t.artists.iter().any(|a| label(&t.title, &a.name))) {
+                        songs.retain(|t| t.id != song.id);
+                        songs.insert(0, song);
+                        songs.truncate(30);
+                    }
+                    if !songs.is_empty() || (mixed && !collections.is_empty()) {
+                        return Ok((songs.into_iter().map(|t| self.oryva_track(t)).collect(),
+                            if mixed { collections } else { Vec::new() }));
+                    }
+                }
+                Err(e) if is_rate_limited(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        let lookup = |kind: &str| if public {
+            self.vibe_search(query, kind, Instant::now() + Duration::from_secs(6))
+        } else { self.search_catalog(query, kind) };
         let (songs, general, artists) = std::thread::scope(|scope| {
-            let songs = scope.spawn(|| self.search_catalog(query, "track"));
-            let artists = (mixed && self.oryva.as_str().trim_end_matches('/') == ORYVA_API)
-                .then(|| scope.spawn(|| self.search_catalog(query, "artist")));
-            let general = if mixed { self.search_catalog(query, "all") } else { Ok(Vec::new()) };
+            let songs = scope.spawn(|| lookup("track"));
+            let artists = (mixed && public).then(|| scope.spawn(|| lookup("artist")));
+            let general = if mixed { lookup("all") } else { Ok(Vec::new()) };
             let artists = artists.and_then(|task| task.join().ok()?.ok()).unwrap_or_default();
             (songs.join().unwrap_or_else(|_| Err("Music search stopped".into())), general, artists)
         });
@@ -655,6 +692,11 @@ impl Catalog {
         // Custom catalog origins retain their configured /v1/search contract.
         if self.oryva.as_str().trim_end_matches('/') != ORYVA_API {
             return self.search_oryva(query, kind);
+        }
+        match self.public_music_search(query, kind) {
+            Ok(items) if !items.is_empty() => return Ok(items),
+            Err(e) if is_rate_limited(&e) => return Err(e),
+            _ => {}
         }
         self.vibe_search(query, kind, Instant::now() + Duration::from_secs(6))
     }
@@ -734,7 +776,11 @@ impl Catalog {
 
     /// The original browser fallback for regular YouTube video search.
     fn youtube_videos(&self, query: &str) -> Result<Vec<Track>, String> {
-        self.youtube_videos_with_timeout(query, None)
+        match self.public_videos(query) {
+            Ok(items) if !items.is_empty() => Ok(items),
+            Err(e) if is_rate_limited(&e) => Err(e),
+            _ => self.youtube_videos_with_timeout(query, Some(Duration::from_secs(3))),
+        }
     }
 
     fn youtube_videos_with_timeout(&self, query: &str, timeout: Option<Duration>) -> Result<Vec<Track>, String> {

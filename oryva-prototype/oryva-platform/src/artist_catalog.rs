@@ -74,6 +74,26 @@ impl ArtistCatalog {
                 }
             }
         }
+        // A provider can be temporarily unavailable. When another catalog
+        // identifies the requested spelling, also check whether the channel
+        // contains a separate set of credits absent from that catalog.
+        if !best.mixed && best.name == name.trim() {
+            let folded = best.name.to_lowercase();
+            let mut other = HashMap::<&str, HashSet<String>>::new();
+            for t in tracks {
+                let Some(credit) = t.artist_list.iter().flatten().next() else {
+                    continue;
+                };
+                let label = credit.name.trim();
+                if label != best.name && label.to_lowercase() == folded && best.rank(t).is_none() {
+                    other
+                        .entry(label)
+                        .or_default()
+                        .insert(release_key(&t.title));
+                }
+            }
+            best.mixed = other.values().any(|titles| titles.len() >= 2);
+        }
         Some(best)
     }
 

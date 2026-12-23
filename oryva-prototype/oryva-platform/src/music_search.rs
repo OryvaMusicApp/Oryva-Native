@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 mod releases;
 #[path = "music_vibe.rs"]
 mod vibe;
+#[path = "public_music.rs"]
+mod public_music;
 
 const PROXY_PATH: &str = "/v1/public/youtube/innertube/search";
 const WEB_REMIX_VERSION: &str = "1.20260911.08.00";
@@ -361,7 +363,7 @@ fn music_item(row: &Value, is_card: bool, album_track: bool) -> Option<SearchRes
 
 pub(super) fn is_video(kind: Option<&str>, cover: Option<&Cover>) -> bool {
     match kind {
-        Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC") => true,
+        Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC" | "MUSIC_VIDEO_TYPE_PODCAST_EPISODE") => true,
         Some("MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC") => false,
         _ => cover
             .and_then(|cover| Url::parse(&cover.url).ok())
