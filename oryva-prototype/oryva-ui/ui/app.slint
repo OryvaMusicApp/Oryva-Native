@@ -28,6 +28,7 @@ export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, Setti
 // ---------------------------------------------------------------------------
 
 export struct CollectionRow {
+    artist-origin-id: string,
     element-artist-id: string,
     explicit: bool,
     provider: string,
@@ -233,7 +234,6 @@ export global App {
     }
     in-out property <bool> fullscreen-queue-open: false;
     in-out property <bool> open-comments: false;
-    changed fullscreen-queue-open => { if !self.fullscreen-queue-open { self.open-comments = false; } }
     in-out property <bool> playing: false;
     in property <bool> vibe-playing: false;
     in property <bool> vibe-loading: false;
@@ -297,6 +297,7 @@ export global App {
     in property <bool> reverb-enabled: false;
     in property <float> reverb-level: 0.35;
     in-out property <bool> lyrics-open: false;
+    in-out property <bool> mobile-lyrics: false;
     in-out property <bool> lyrics-tab: false;
     in property <bool> lyrics-pending;
     in property <[LyricRow]> lyrics-lines;
@@ -2418,7 +2419,8 @@ component QueueTrack inherits Rectangle {
     callback finish-drag(bool);
     height: 64px;
     border-radius: 10px;
-    background: track.current ? #ffffff14 : play-hit.has-hover ? #ffffff0a : transparent;
+    background: Shell.mobile ? (track.current || drag-offset != 0px ? Theme.border : Theme.elevated)
+        : track.current ? #ffffff14 : play-hit.has-hover ? #ffffff0a : transparent;
     animate background { duration: 150ms; easing: ease-out; }
     accessible-role: button;
     accessible-label: track.title;
@@ -2430,18 +2432,18 @@ component QueueTrack inherits Rectangle {
     }
     VerticalLayout {
         x: 72px;
-        width: max(0px, parent.width - 72px - 90px);
+        width: max(0px, parent.width - 72px - (Shell.mobile ? (root.track.current ? 12px : 48px) : 90px));
         alignment: center;
         spacing: 2px;
         Text {
-            text: root.track.title; color: Theme.foreground;
-            font-size: 16px; height: 19px; overflow: elide;
+            text: root.track.title; color: Shell.mobile && root.track.current ? #ff564d : Theme.foreground;
+            font-size: Shell.mobile ? 14px : 16px; height: 19px; overflow: elide;
         }
         SourceLine {
             origin: root.track.origin;
             Text {
                 text: root.track.artists; color: Theme.secondary;
-                font-size: 15px; font-weight: 350; height: 18px; overflow: elide;
+                font-size: Shell.mobile ? 12px : 15px; font-weight: 350; height: 18px; overflow: elide;
             }
         }
     }
@@ -2458,7 +2460,8 @@ component QueueTrack inherits Rectangle {
         }
     }
     Rectangle {
-        x: parent.width - 84px;
+        visible: !Shell.mobile || (!root.track.current && root.position != App.queue-position);
+        x: parent.width - (Shell.mobile ? 38px : 84px);
         width: 28px; height: 36px;
         border-radius: 6px;
         background: grab.has-hover ? #ffffff0f : transparent;
@@ -2482,6 +2485,7 @@ component QueueTrack inherits Rectangle {
         }
     }
     queue-options := ChromeButton {
+        visible: !Shell.mobile;
         hover-background: transparent;
         tint: self.hovered || App.queue-context-position == root.position ? Theme.foreground : Theme.secondary;
         x: parent.width - 40px;
@@ -2816,8 +2820,16 @@ component DiscussionPanel inherits VerticalLayout {
     if Comments.error != "": Text {
         text: Language.t(Comments.error); color: Theme.secondary; wrap: word-wrap;
     }
-    if Comments.available && !Comments.busy && Comments.rows.length == 0 && Comments.error == "": Text {
-        text: Language.t("No comments yet"); color: Theme.secondary; horizontal-alignment: center;
+    if Comments.available && !Comments.busy && Comments.rows.length == 0 && Comments.error == "": VerticalLayout {
+        padding-top: Shell.mobile ? 28px : 0px; spacing: 8px;
+        if Shell.mobile: Rectangle {
+            height: 24px;
+            Image { source: @image-url("icons/player-comments.svg"); width: 24px; height: 24px; colorize: Theme.secondary; }
+        }
+        Text {
+            text: Language.t("No comments yet"); color: Shell.mobile ? Theme.foreground : Theme.secondary;
+            font-weight: Shell.mobile ? 600 : 400; horizontal-alignment: center;
+        }
     }
     list := ListView {
         vertical-scrollbar-policy: Shell.scrollbars;
@@ -2924,6 +2936,8 @@ component DiscussionPanel inherits VerticalLayout {
 }
 
 component QueuePanel inherits Rectangle {
+    property <bool> sheet: Shell.mobile && root.fullscreen;
+    out property <bool> direct-comments: self.sheet && self.tab == 2;
     in property <length> title-inset: 0px;
     out property <length> displacement;
     in property <[QueueRow]> queue-model;
@@ -2937,11 +2951,27 @@ component QueuePanel inherits Rectangle {
     property <int> drop-position: -1;
     property <length> grab-distance;
     property <int> current-position: App.queue-position;
+    property <bool> sections: Shell.mobile && root.fullscreen && root.current-position >= 0
+        && root.current-position < root.queue-model.length;
+    pure function row-top(pos: int) -> length {
+        return pos * 68px + (!root.sections || pos < root.current-position ? 0px
+            : pos == root.current-position ? 24px : 52px);
+    }
+    pure function row-at(y: length) -> int {
+        let current = root.current-position * 68px;
+        return floor((y - (!root.sections || y < current ? 0px
+            : y < current + 92px ? 24px : 52px)) / 68px);
+    }
     function move-row(position: int, distance: length) {
         if position < 0 || position >= root.queue-model.length { return; }
+        if Shell.mobile && (position == root.current-position || root.queue-model[position].current) { return; }
+        // Keep history and upcoming tracks on their own side of the playing row.
+        let pinned = Shell.mobile && root.current-position >= 0 && root.current-position < root.queue-model.length;
+        let first = pinned && position > root.current-position ? root.current-position + 1 : 0;
+        let last = pinned && position < root.current-position ? root.current-position - 1 : root.queue-model.length - 1;
         root.dragging = position;
-        root.grab-distance = distance;
-        root.drop-position = clamp(position + round(distance / 68px), 0, root.queue-model.length - 1);
+        root.grab-distance = Shell.mobile ? clamp(distance, (first - position) * 68px, (last - position) * 68px) : distance;
+        root.drop-position = clamp(root.row-at(root.row-top(position) + 34px + root.grab-distance), first, last);
     }
     function release-row(commit: bool) {
         let position = root.dragging;
@@ -2954,7 +2984,7 @@ component QueuePanel inherits Rectangle {
     border-top-right-radius: self.border-top-left-radius;
     // The desktop drawer overlays the library; fullscreen reserves its own column.
     private property <bool> over-library: !Shell.mobile && !root.fullscreen;
-    background: self.over-library ? transparent : Theme.surface;
+    background: self.over-library ? transparent : self.direct-comments ? Theme.surface.with-alpha(0.72) : Theme.surface;
     if root.over-library: Rectangle {
         // Extend only the glass under Home's window controls.
         y: -root.title-inset;
@@ -2963,9 +2993,9 @@ component QueuePanel inherits Rectangle {
         backdrop-blur: 24px;
     }
     if Shell.mobile && root.fullscreen: Rectangle {
-        y: root.height; height: Shell.bottom-inset; background: Theme.surface;
+        y: root.height; height: Shell.bottom-inset; background: root.background;
     }
-    drop-shadow-color: #0000004d;
+    drop-shadow-color: root.sheet ? transparent : #0000004d;
     drop-shadow-offset-x: -16px;
     drop-shadow-blur: 36px;
     // Keep wheel input in the drawer, including its gutters and the reorder grip.
@@ -2986,10 +3016,10 @@ component QueuePanel inherits Rectangle {
     changed current-position => {
         self.dragging = -1;
         self.grab-distance = 0px;
-        center-current.restart();
+        if center-current.running { center-current.restart(); } else { center-current.start(); }
     }
     changed tab => {
-        if self.tab == 0 { center-current.restart(); }
+        if self.tab == 0 { center-current.start(); }
         App.queue-context-position = -1;
         App.lyrics-tab = self.tab == 1;
         Comments.active = self.tab == 2;
@@ -3010,10 +3040,16 @@ component QueuePanel inherits Rectangle {
 
     if Shell.mobile: SheetDrag {
         y: 0px; height: 46px;
-        slide(value) => { root.displacement = value; }
+        fling-dismiss: root.fullscreen; threshold: root.fullscreen ? 90px : 48px;
+        slide(value) => { if !root.sheet || App.fullscreen-queue-open { root.displacement = value; } }
         commit => { if root.fullscreen { App.fullscreen-queue-open = false; } else { Shell.queue-open = false; } }
     }
-    if !root.over-library: ChromeButton {
+    if root.sheet && !root.direct-comments: Text {
+        x: 18px; y: 48px; height: 30px;
+        text: Language.t("Queue"); color: Theme.foreground; font-size: 17px; font-weight: 600;
+        vertical-alignment: center;
+    }
+    if !root.over-library && !root.sheet: ChromeButton {
         x: 16px; y: 12px; width: self.caption-width + 42px; height: 32px; radius: 6px;
         label: Language.t("Back"); caption: Language.t("Back"); show-caption: true;
         icon: @image-url("icons/arrow-left.svg"); icon-size: 16px; icon-left: self.hovered ? 8px : 10px; caption-left: 31px;
@@ -3022,6 +3058,7 @@ component QueuePanel inherits Rectangle {
         clicked => { if root.fullscreen { App.fullscreen-queue-open = false; } else { Shell.queue-open = false; } }
     }
     tabs := Rectangle {
+        visible: !root.sheet;
         x: 16px; y: root.over-library ? 12px : 56px;
         width: parent.width - 32px; height: 35px;
         border-radius: 12px; background: Theme.elevated;
@@ -3055,22 +3092,34 @@ component QueuePanel inherits Rectangle {
             tab-hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.tab = index; } }
         }
     }
-    private property <length> content-top: tabs.y + tabs.height + 12px;
+    private property <length> content-top: root.direct-comments ? 28px : root.sheet ? 84px : tabs.y + tabs.height + 12px;
     // Keep the scroll range exact even when opening at the last of thousands
     // of rows. Recycle a viewport of rows without estimating the list height.
     queue-list := ScrollView {
         vertical-scrollbar-policy: Shell.scrollbars;
-        x: 10px; y: root.content-top;
-        width: parent.width - 20px; height: parent.height - self.y;
+        x: root.sheet ? 18px : 10px; y: root.content-top;
+        width: parent.width - 2 * self.x; height: parent.height - self.y;
         visible: root.tab == 0;
         horizontal-scrollbar-policy: always-off;
         mouse-drag-pan-enabled: true;
         content-width: self.visible-width;
-        content-height: max(self.visible-height, root.queue-model.length * 68px);
-        property <int> first: max(0, floor(-self.content-y / 68px) - 1);
+        content-height: max(self.visible-height, root.row-top(root.queue-model.length - 1) + 68px);
+        property <int> first: max(0, root.row-at(-self.content-y) - 1);
+        if root.sections: Text {
+            x: 2px; y: root.current-position * 68px; height: 24px; vertical-alignment: center;
+            text: Language.t("Now playing"); font-size: 12px; font-weight: 500; color: Theme.secondary;
+        }
+        if root.sections && root.current-position + 1 < root.queue-model.length: Rectangle {
+            y: root.row-top(root.current-position) + 68px; height: 28px;
+            Text { x: 2px; text: Language.t("Up next"); font-size: 12px; font-weight: 500; color: Theme.secondary; }
+            Text {
+                x: parent.width - self.width - 8px; text: root.queue-model.length - root.current-position - 1;
+                font-size: 12px; color: Theme.tertiary;
+            }
+        }
         for slot in min(max(0, root.queue-model.length - queue-list.first), ceil(queue-list.visible-height / 68px) + 3): queue-row := Rectangle {
             property <int> position: queue-list.first + slot;
-            y: self.position * 68px;
+            y: root.row-top(self.position);
             width: queue-list.visible-width; height: 68px;
             z: root.dragging == position ? 1 : 0;
             track-view := QueueTrack {
@@ -3080,7 +3129,7 @@ component QueuePanel inherits Rectangle {
                         : position > root.dragging && position <= root.drop-position ? -68px
                         : position < root.dragging && position >= root.drop-position ? 68px : 0px);
                 width: parent.width;
-                opacity: root.dragging == position ? 0.8 : 1;
+                opacity: !Shell.mobile && root.dragging == position ? 0.8 : 1;
                 track: root.queue-model[queue-row.position]; position: queue-row.position;
                 drag-offset: root.dragging == position ? root.grab-distance : 0px;
                 drag(distance) => { root.move-row(position, distance); }
@@ -3092,12 +3141,14 @@ component QueuePanel inherits Rectangle {
     }
     // Keep drags on the grip outside the ScrollView's touch-scroll recognizer.
     if root.tab == 0: TouchArea {
-        x: queue-list.x + queue-list.width - 96px; width: 44px;
+        x: queue-list.x + queue-list.width - (Shell.mobile ? 46px : 96px); width: 44px;
         y: queue-list.y; height: queue-list.height;
         mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
         pointer-event(e) => {
             if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                root.move-row(floor((self.mouse-y - queue-list.content-y) / 68px), 0px);
+                let y = self.mouse-y - queue-list.content-y;
+                let pos = root.row-at(y);
+                if y >= root.row-top(pos) && y < root.row-top(pos) + 68px { root.move-row(pos, 0px); }
             }
             if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.release-row(e.kind == PointerEventKind.up); }
         }
@@ -3203,10 +3254,29 @@ component FullscreenLyrics inherits Rectangle {
         App.paint-progress * App.duration-seconds * 1000, App.lyrics-offset);
     property <length> target;
     property <bool> manual;
+    private property <string> provider: App.lyrics-provider;
+    changed provider => {
+        if Shell.mobile {
+            resume.stop();
+            self.manual = false;
+            lines.content-y = App.lyrics-synced ? -self.follow : 0px;
+        }
+    }
     property <length> follow: clamp(target, 0px, max(0px, lines.content-height - self.height));
-    animate follow { duration: App.reduced-motion ? 0ms : 450ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    animate follow { duration: App.reduced-motion || (Shell.mobile && (initial-layout.running || !App.mobile-lyrics)) ? 0ms : 450ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     changed follow => { if !manual { lines.content-y = -self.follow; } }
     changed active => { if active < 0 { self.target = 0px; } }
+    // A paused track can already have an active verse when this view is
+    // mounted. Position it once after layout, even without a clock change.
+    initial-layout := Timer {
+        running: Shell.mobile; interval: 64ms;
+        triggered => {
+            self.stop();
+            if !root.manual && root.active >= 0 {
+                lines.content-y = -clamp(root.target, 0px, max(0px, lines.content-height - root.height));
+            }
+        }
+    }
     resume := Timer {
         interval: 6000ms; running: false;
         triggered => { root.manual = false; lines.content-y = -root.follow; self.stop(); }
@@ -3217,14 +3287,18 @@ component FullscreenLyrics inherits Rectangle {
         property <length> top-fade: self.content-y < -1px ? min(120px, self.height * 0.18) : 0px;
         property <length> bottom-fade: self.content-height + self.content-y > self.height + 1px ? min(160px, self.height * 0.26) : 0px;
         animate top-fade, bottom-fade { duration: 300ms; easing: ease-out; }
-        flicked => { root.manual = true; resume.restart(); }
+        flicked => {
+            root.manual = true;
+            if App.lyrics-synced || !Shell.mobile { resume.restart(); }
+        }
         words := VerticalLayout {
-            x: 24px; y: 32px; width: root.width - 48px;
+            x: 24px; y: Shell.mobile ? 8px : 32px; width: root.width - 48px;
             height: self.preferred-height;
             for line[i] in App.lyrics-lines: verse := Rectangle {
                 property <bool> current: i == root.active;
                 property <length> center: self.y + self.height / 2 + words.y;
                 property <length> destination: current ? self.center - root.height / 2 : -1px;
+                init => { if Shell.mobile && current { root.target = destination; } }
                 changed destination => { if current { root.target = destination; } }
                 height: (wrapped-flow ? base.preferred-height : lyric.preferred-height) + 40px;
                 border-radius: 12px;
@@ -3278,12 +3352,12 @@ component FullscreenLyrics inherits Rectangle {
                 lyric := Text {
                     visible: !wrapped-flow;
                     x: 0px; width: parent.width; vertical-alignment: TextVerticalAlignment.center;
-                    text: line.text; font-size: clamp(root.width * 0.05, 22px, 32px);
+                    text: line.text; font-size: Shell.mobile ? clamp(root.width * 0.070, 22px, 29px) : clamp(root.width * 0.05, 22px, 32px);
                     font-family: "Inter"; font-weight: verse.flow ? 575 : 600;
                     letter-spacing: verse.flow ? -0.014 * self.font-size : 0px;
                     line-height-factor: verse.flow ? 1.27 : 1.4; wrap: word-wrap;
                     color: verse.current && !App.player-loading && (!verse.flow || verse.completed)
-                        ? white : App.lyrics-synced ? #ffffff4d : #ffffffc7;
+                        ? white : App.lyrics-synced ? (Shell.mobile ? #ffffff70 : #ffffff4d) : #ffffffc7;
                     animate color { duration: 450ms; easing: ease-out; }
                 }
                 // StyledText only supports regular/bold. For a single line, reveal
@@ -3341,7 +3415,7 @@ component PlayerTitle inherits Rectangle {
         animate x { duration: root.scrolling ? max(800ms, root.excess / 1px * 14ms) : 300ms; easing: linear; }
         text: App.now-title; overflow: elide; vertical-alignment: center;
         color: root.mini ? Theme.foreground : white;
-        font-size: root.mini ? 16px : Shell.mobile ? 20px : 22px; font-weight: root.mini ? 400 : 650;
+        font-size: root.mini ? 16px : 22px; font-weight: root.mini ? 400 : 650;
         letter-spacing: root.mini ? 0px : -0.66px;
     }
     hit := ChromeButton {
@@ -3396,11 +3470,11 @@ component PlayerCredits inherits Rectangle {
             for credit[i] in App.now-credits: HorizontalLayout {
                 Text {
                     text: i == 0 ? "" : ", "; color: root.ink;
-                    font-size: root.mini ? 13px : Shell.mobile ? 12px : 15px; font-weight: root.mini ? 300 : 400;
+                    font-size: root.mini ? 13px : 15px; font-weight: root.mini ? 300 : 400;
                     vertical-alignment: center;
                 }
                 Text {
-                    text: credit.title; font-size: root.mini ? 13px : Shell.mobile ? 12px : 15px; font-weight: root.mini ? 300 : 400;
+                    text: credit.title; font-size: root.mini ? 13px : 15px; font-weight: root.mini ? 300 : 400;
                     vertical-alignment: center;
                     color: hit.has-hover || keys.has-focus ? (root.mini ? Theme.foreground : white) : root.ink;
                     animate color { duration: 150ms; }
@@ -3451,8 +3525,47 @@ component FullscreenPlayer inherits Rectangle {
     in property <[QueueRow]> queue-model;
     in property <length> top-inset;
     in property <length> bottom-inset;
-    private property <length> drag-x;
-    private property <length> cover-step: self.cover-size * 0.92 + 16px;
+    private property <length> finger-x;
+    private property <int> slide-side;
+    private property <length> drag-x: self.slide-side == 0 ? self.finger-x : -self.slide-side * self.cover-step;
+    animate drag-x { duration: root.slide-side == 0 || App.reduced-motion ? 0ms : 180ms; easing: ease-out; }
+    private property <length> cover-step: self.cover-size + 16px;
+    private property <int> playing-index: App.now-index;
+    private property <int> cursor: App.queue-position;
+    private property <bool> reading: Shell.mobile && App.mobile-lyrics;
+    // Keep the Flickable's position when returning to the same lyrics.
+    private property <bool> lyrics-mounted: false;
+    private property <float> lyrics-reveal: self.reading ? 1 : 0;
+    animate lyrics-reveal { duration: App.reduced-motion ? 0ms : 220ms; easing: ease-in-out; }
+    private property <float> provider-reveal: App.lyrics-picker && self.show-provider ? 1 : 0;
+    animate provider-reveal {
+        duration: !Shell.mobile || App.reduced-motion ? 0ms : App.lyrics-picker ? 240ms : 200ms;
+        easing: cubic-bezier(0.2, 0.75, 0.25, 1);
+    }
+    changed playing-index => { self.lyrics-mounted = self.reading; self.reset-art(); }
+    changed cursor => { self.reset-art(); }
+    changed reading => {
+        if self.reading { self.lyrics-mounted = true; }
+        self.reset-art(); App.lyrics-picker = false;
+    }
+    function reset-art() {
+        skip.stop(); confirm.stop(); tap-window.stop(); burst.stop();
+        self.slide-side = 0; self.finger-x = 0px;
+    }
+    skip := Timer {
+        running: false; interval: 180ms;
+        triggered => {
+            self.stop(); confirm.start();
+            App.swipe-track(root.slide-side == 1);
+        }
+    }
+    confirm := Timer {
+        running: false; interval: 2820ms;
+        triggered => { self.stop(); root.slide-side = 0; }
+    }
+    tap-window := Timer { running: false; interval: 320ms; triggered => { self.stop(); } }
+    burst := Timer { running: false; interval: 900ms; triggered => { self.stop(); } }
+    private property <duration> burst-start;
     private property <float> cover-scale: 1 - 0.16 * min(1, abs(self.drag-x / self.cover-step));
     out property <[float]> cover-bounds: [(row.x + art.x) / 1px, row.y / 1px, art.width / 1px, art.height / 1px];
     property <int> cover-slot: root.visible && App.now-index >= 0 ? App.track-cover-slots[App.now-index] : 0;
@@ -3461,18 +3574,23 @@ component FullscreenPlayer inherits Rectangle {
     property <bool> has-flow: App.lyrics-flow-index >= 0;
     property <int> option-count: App.lyrics-providers.length + (has-flow ? 1 : 0);
     property <int> option-number: flow ? 1 : App.lyrics-provider-index + (has-flow ? 2 : 1);
-    property <bool> show-provider: has-lyrics && (option-count > 1 || custom);
+    property <bool> show-provider: (has-lyrics && (option-count > 1 || custom))
+        || (root.reading && (root.has-lyrics || App.lyrics-can-edit));
+    changed show-provider => { if !self.show-provider { App.lyrics-picker = false; } }
     property <bool> flow: App.lyrics-synced && App.lyrics-flow;
     property <string> provider: custom ? Language.t("Your lyrics") : App.lyrics-provider;
     property <bool> pending: App.lyrics-pending;
     property <bool> vertical;
-    changed has-lyrics => { if !pending { self.vertical = has-lyrics; } }
+    changed has-lyrics => {
+        if !self.has-lyrics { self.lyrics-mounted = false; }
+        if !pending { self.vertical = has-lyrics; }
+    }
     changed pending => { if !pending { self.vertical = has-lyrics; } }
     // Queue width already animates. Only animate the lyrics transition here:
     // independent lazy animations let the credits lag behind the artwork.
     property <float> stack: Shell.mobile || vertical ? 1 : 0;
     animate stack { duration: 550ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-    property <length> cover-size: Shell.mobile ? max(0px, min(self.width * 0.8, self.height * 0.43, 420px, self.height - 264px)) : stack * min(self.width / 2 - 66px, self.height * 0.54, 460px)
+    property <length> cover-size: Shell.mobile ? max(0px, min(self.width * 0.8, self.height * 0.40, 336px, self.height - 264px)) : stack * min(self.width / 2 - 66px, self.height * 0.54, 460px)
         + (1 - stack) * min(self.height * 0.28, self.width * 0.26, 340px);
     property <length> controls-width: Shell.mobile ? max(self.cover-size, min(260px, self.width)) : stack * self.cover-size + (1 - stack) * min(self.width * 0.46, 544px);
     property <length> gap: clamp(self.width * 0.04, 24px, 56px);
@@ -3480,7 +3598,7 @@ component FullscreenPlayer inherits Rectangle {
     // underneath until the first frame arrives. Keep it running on slide-out.
     property <bool> effects-ready;
     property <bool> settled: self.visible && self.y == 0px;
-    changed visible => { if !self.visible { self.effects-ready = false; } }
+    changed visible => { if !self.visible { self.effects-ready = false; self.reset-art(); } }
     changed settled => { if self.settled { self.effects-ready = true; } }
     property <bool> animated: root.visible && root.effects-ready && root.cover-slot > 0 && App.visual-quality != 3 && !Auth.locked;
     changed animated => { if !self.animated { App.backdrop-tick(false); } }
@@ -3512,7 +3630,7 @@ component FullscreenPlayer inherits Rectangle {
             }
         }
         Rectangle {
-            background: Shell.mobile ? @linear-gradient(180deg, #0005, #0002, #0006)
+            background: Shell.mobile ? @linear-gradient(180deg, #0008, #0006, #0009)
                 : @linear-gradient(90deg, #0a0e1429 0%, #0a0e146b 48%, #0a0e14cc 100%);
         }
         // Share the backdrop's rounded clip during a drag, but keep the
@@ -3526,18 +3644,32 @@ component FullscreenPlayer inherits Rectangle {
             x: 0px; y: root.top-inset; width: root.width; height: root.height;
     if !Shell.mobile: PlayerFrame { toolbar-width: toolbar.width; }
     if Shell.mobile: SheetDrag {
-        y: 0px; height: max(0px, row.y);
+        y: 0px; height: root.reading ? 88px : parent.height;
         handle: false; threshold: 70px; direct-slide: true;
         slide(value) => { App.player-lift = -value; }
         commit => { if Shell.mobile { App.close-fullscreen(); } }
+    }
+    if (root.lyrics-mounted || root.reading) && root.has-lyrics: FullscreenLyrics {
+        visible: root.lyrics-reveal > 0;
+        opacity: root.lyrics-reveal;
+        x: 16px; width: parent.width - 32px;
+        y: root.show-provider ? 88px : 50px; height: max(0px, parent.height - self.y);
+    }
+    if root.lyrics-reveal > 0 && !root.has-lyrics: Text {
+        opacity: root.lyrics-reveal;
+        text: root.pending ? Language.t("Loading…") : App.lyrics-status;
+        color: #fffc; font-size: 16px; wrap: word-wrap; width: parent.width - 48px;
+        horizontal-alignment: center; vertical-alignment: center;
     }
     if !Shell.mobile && root.has-lyrics: FullscreenLyrics {
         x: parent.width / 2 - 8px; width: parent.width - self.x - 30px;
         y: 54px; height: parent.height - 84px;
     }
     row := Rectangle {
+        visible: root.lyrics-reveal < 1;
+        opacity: 1 - root.lyrics-reveal;
         x: Shell.mobile ? (parent.width - self.width) / 2 : max(16px, (parent.width - self.width) / 2 - root.stack * parent.width * 0.293);
-        y: (parent.height - self.height) / 2 + (Shell.mobile ? min(56px, (parent.height - self.height) / 2) : 12px);
+        y: (parent.height - self.height) / 2 + (Shell.mobile ? min(40px, (parent.height - self.height) / 2) : 12px);
         width: root.cover-size + (1 - root.stack) * (root.controls-width + root.gap);
         height: root.cover-size + root.stack * 205px;
         // Slint multiplies the shadow by the source rectangle's alpha.
@@ -3551,7 +3683,7 @@ component FullscreenPlayer inherits Rectangle {
             property <int> pos: App.queue-position + side;
             property <int> idx: self.pos >= 0 && self.pos < root.queue-model.length ? root.queue-model[self.pos].index : -1;
             property <length> shift: root.drag-x + side * root.cover-step;
-            x: self.shift + (root.cover-size - self.width) / 2;
+            x: self.shift + (side < 0 ? root.cover-size - self.width : 0px);
             y: (root.cover-size - self.width) / 2;
             width: root.cover-size * (1 - 0.16 * min(1, abs(self.shift / root.cover-step)));
             height: self.width;
@@ -3568,8 +3700,16 @@ component FullscreenPlayer inherits Rectangle {
                 source: @image-url("icons/music.svg"); width: 64px; height: 64px; colorize: #fff6;
             }
         }
+        if burst.running: Image {
+            property <float> t: App.reduced-motion ? 0.5 : clamp((animation-tick() - root.burst-start) / 900ms, 0, 1);
+            source: @image-url("icons/liked.svg"); colorize: #ff3b5c;
+            width: 110px * (self.t < 0.35 ? 0.4 + self.t * 2.14 : max(1, 1.15 - (self.t - 0.35) * 0.6));
+            height: self.width; y: (root.cover-size - self.height) / 2;
+            opacity: min(1, self.t / 0.35, (1 - self.t) / 0.4);
+        }
         // Keep the hit target fixed as the artwork moves. Match coverSwipe.ts.
         if Shell.mobile: TouchArea {
+            enabled: root.slide-side == 0;
             x: 0px; y: 0px; width: root.cover-size; height: self.width;
             private property <int> axis;
             private property <length> start-y;
@@ -3580,7 +3720,7 @@ component FullscreenPlayer inherits Rectangle {
                     if self.axis == 0 && max(abs(dx), abs(dy)) > 8px {
                         self.axis = abs(dx) > abs(dy) * 1.25 ? 1 : -1;
                     }
-                    if self.axis == 1 { root.drag-x = dx; }
+                    if self.axis == 1 { root.finger-x = dx; }
                     else if self.axis == -1 { App.player-lift = -max(0px, dy); }
                 }
             }
@@ -3588,14 +3728,30 @@ component FullscreenPlayer inherits Rectangle {
                 if e.kind == PointerEventKind.down { self.axis = 0; self.start-y = self.absolute-position.y + self.mouse-y; }
                 if e.kind == PointerEventKind.up {
                     let dx = self.mouse-x - self.pressed-x;
-                    let dy = self.mouse-y - self.pressed-y;
-                    if self.axis == 1 && abs(dx) >= 56px && abs(dx) > abs(dy) * 1.25 {
-                        App.swipe-track(dx < 0px);
+                    let dy = self.absolute-position.y + self.mouse-y - self.start-y;
+                    if self.axis != -1 && abs(dx) >= 56px && abs(dx) > abs(dy) * 1.25 {
+                        tap-window.stop();
+                        let side = dx < 0px ? 1 : -1;
+                        let pos = App.queue-position + side;
+                        if !App.reduced-motion && App.queue-position >= 0 && pos >= 0 && pos < root.queue-model.length {
+                            root.slide-side = side; skip.start();
+                        } else { App.swipe-track(dx < 0px); }
+                    } else if max(abs(dx), abs(dy)) <= 12px {
+                        if tap-window.running {
+                            tap-window.stop(); root.burst-start = animation-tick();
+                            if burst.running { burst.restart(); } else { burst.start(); }
+                            if App.likes-ready && !App.now-liked && !Auth.busy && App.now-index >= 0 {
+                                App.toggle-like(App.now-index);
+                            }
+                        } else { tap-window.start(); }
+                    } else {
+                        tap-window.stop();
                     }
                     if self.axis == -1 && App.player-lift <= -70px { App.close-fullscreen(); }
                 }
                 if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                    root.drag-x = 0px; App.player-lift = 0px;
+                    if e.kind == PointerEventKind.cancel { tap-window.stop(); }
+                    root.finger-x = 0px; App.player-lift = 0px;
                 }
             }
         }
@@ -3721,13 +3877,20 @@ component FullscreenPlayer inherits Rectangle {
             {label: "Speed & Pitch", icon: @image-url("icons/speed.svg")}
         ]: ChromeButton {
             visible: i != 2 || Comments.supported;
+            frost: true;
             width: parent.size; height: parent.size; radius: 10px; icon-size: 18px;
-            rest: i == 5 ? #fff : #0006; tint: i == 5 ? black : white;
-            idle-icon-opacity: i == 5 ? 1 : 0.82; hover-background: self.rest;
+            property <bool> highlighted: (i == 0 && App.fullscreen-queue-open && !App.open-comments)
+                || (i == 1 && root.reading) || (i == 4 && App.eq-active)
+                || (i == 5 && (abs(App.playback-rate - 1) > 0.001 || abs(App.pitch-semitones) > 0.001));
+            rest: self.highlighted ? #fff : #0007; tint: self.highlighted ? black : white;
+            idle-icon-opacity: self.highlighted ? 1 : 0.85; hover-background: self.rest;
             label: Language.t(action.label); icon: action.icon;
             clicked => {
-                if i == 0 { App.fullscreen-queue-open = true; }
-                if i == 1 { App.lyrics-open = true; App.request-lyrics(); }
+                if i == 0 { App.open-comments = false; App.fullscreen-queue-open = true; }
+                if i == 1 {
+                    App.mobile-lyrics = !App.mobile-lyrics;
+                    if App.mobile-lyrics { App.request-lyrics(); }
+                }
                 if i == 2 { App.open-comments = true; App.fullscreen-queue-open = true; }
                 if i == 3 { App.devices-open = true; }
                 if i == 4 { App.effects-open = true; }
@@ -3735,14 +3898,19 @@ component FullscreenPlayer inherits Rectangle {
             }
         }
     }
-    if App.quality-open || App.lyrics-picker: TouchArea {
+    if App.quality-open || root.provider-reveal > 0: TouchArea {
         clicked => { App.quality-open = false; App.lyrics-picker = false; }
     }
     toolbar := Rectangle {
-        visible: !Shell.mobile;
-        y: 0px; height: 36px; width: root.show-provider ? 42px + provider-button.width : 40px;
+        visible: !Shell.mobile || (root.lyrics-reveal > 0 && root.show-provider);
+        opacity: Shell.mobile ? root.lyrics-reveal : 1;
+        x: Shell.mobile ? 12px : (parent.width - self.width) / 2;
+        y: Shell.mobile ? 50px : 0px; height: 36px;
+        width: Shell.mobile ? provider-button.width : root.show-provider ? 42px + provider-button.width : 40px;
+        background: Shell.mobile ? #0007 : transparent; border-radius: 9px;
         animate width { duration: 220ms; easing: cubic-bezier(0.2, 0.75, 0.3, 1); }
         quality := ChromeButton {
+            visible: !Shell.mobile;
             x: 6px; y: 3px; width: 28px; height: 28px;
             icon: @image-url("icons/visual-quality.svg"); icon-size: 16px; tint: self.hovered || App.quality-open ? white : #fffc;
             label: Language.t("Visual quality"); hover-background: #ffffff15;
@@ -3751,13 +3919,14 @@ component FullscreenPlayer inherits Rectangle {
         }
         provider-button := ChromeButton {
             visible: root.show-provider;
-            x: 36px; y: 4px; height: 26px; width: caption.width + (root.option-count > 1 ? 78px : 54px);
+            x: Shell.mobile ? 0px : 36px; y: Shell.mobile ? 0px : 4px;
+            height: Shell.mobile ? 36px : 26px; width: caption.width + (root.option-count > 1 ? 78px : 54px);
             icon: root.flow ? @image-url("icons/sparkles.svg") : @image-url("icons/list.svg");
             icon-size: 14px; icon-left: 8px; tint: white;
             label: caption.text; hover-background: #ffffff1a;
             clicked => { App.quality-open = false; App.lyrics-picker = !App.lyrics-picker; }
             caption := Text {
-                x: 28px; text: root.flow ? "Oryva Flow" : root.provider; width: min(120px, self.preferred-width);
+                x: 28px; text: root.flow ? "Oryva Flow" : root.provider != "" ? root.provider : Language.t("Lyrics"); width: min(120px, self.preferred-width);
                 font-weight: 500; font-size: 12px; letter-spacing: -0.3px; color: white; overflow: elide;
             }
             if root.option-count > 1: Text {
@@ -3776,6 +3945,7 @@ component FullscreenPlayer inherits Rectangle {
         x: Shell.mobile ? 12px : 0px; y: Shell.mobile ? 10px : 0px;
         width: Shell.mobile ? 32px : 40px; height: Shell.mobile ? 32px : 36px; radius: 8px; tint: white;
         rest: Shell.mobile ? #0006 : transparent;
+        frost: Shell.mobile;
         selected: true; nav: true; hover-background: transparent;
         icon: @image-url("icons/down.svg"); icon-size: 18px; label: Language.t("Close fullscreen");
         clicked => { App.close-fullscreen(); }
@@ -3785,10 +3955,16 @@ component FullscreenPlayer inherits Rectangle {
         selected: App.visual-quality;
         choose(i) => { App.choose-quality(i); App.quality-open = false; }
     }
-    if App.lyrics-picker && root.show-provider: Rectangle {
-        x: toolbar.x + provider-button.x + (provider-button.width - self.width) / 2; y: 40px;
+    if root.provider-reveal > 0 && root.show-provider: Rectangle {
+        x: Shell.mobile ? toolbar.x : toolbar.x + provider-button.x + (provider-button.width - self.width) / 2;
+        y: toolbar.y + 40px - (1 - root.provider-reveal) * 36px;
+        transform-origin: { x: 28px, y: 0px };
+        transform-scale-x: 0.32 + root.provider-reveal * 0.68;
+        transform-scale-y: self.transform-scale-x;
+        opacity: root.provider-reveal;
         width: 216px; height: choices.preferred-height + 14px;
-        background: #12171edb; backdrop-blur: 12px; border-radius: 16px;
+        background: Shell.mobile ? #151519b8 : #12171edb;
+        backdrop-blur: Shell.mobile ? 24px : 12px; border-radius: 16px;
         drop-shadow-color: #00000038; drop-shadow-blur: 38px; drop-shadow-offset-y: 14px;
         TouchArea {}
         choices := VerticalLayout {
@@ -7763,12 +7939,13 @@ component PickerButton inherits ChromeButton {
     in property <bool> preset;
     height: preset ? 26px : 28px;
     radius: preset ? 6px : 8px;
-    rest: self.selected ? #fffc : #ffffff1a;
+    rest: self.preset && Shell.mobile ? transparent : self.selected ? #fffc : #ffffff1a;
     nav: true;
-    hover-background: self.selected ? #fffc : #ffffff2e;
+    hover-background: self.preset && Shell.mobile ? #ffffff12 : self.selected ? #fffc : #ffffff2e;
     opacity: self.enabled ? 1 : 0.3;
     Text {
         text: root.label; color: root.selected ? #151515 : #ffffffbf;
+        animate color { duration: !Shell.mobile || App.reduced-motion ? 0ms : 160ms; }
         horizontal-alignment: center; vertical-alignment: center;
         font-size: root.preset ? 11px : 18px; font-weight: root.preset ? 600 : 400;
     }
@@ -7789,6 +7966,24 @@ component PlaybackRuler inherits Rectangle {
         root.changed(clamp(round((root.value + direction * root.step) * 100) / 100, root.minimum, root.maximum));
     }
     property <float> ratio: value <= neutral ? (value - minimum) / max(0.001, neutral - minimum) * 0.5 : 0.5 + (value - neutral) / max(0.001, maximum - neutral) * 0.5;
+    animate ratio {
+        duration: !Shell.mobile || App.reduced-motion ? 0ms : hit.pressed ? 60ms : 230ms;
+        easing: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    // Animate the readout only; intermediate values never reach the audio engine.
+    property <float> display-value: self.value;
+    animate display-value { duration: !Shell.mobile || App.reduced-motion ? 0ms : 180ms; easing: ease-out; }
+    pure function formatted(v: float) -> string {
+        let hundredths = round(v * 100);
+        let tenths = round(v * 10);
+        if self.label == "Speed" {
+            return "x" + floor(hundredths / 100) + "." + (mod(hundredths, 100) < 10 ? "0" : "") + mod(hundredths, 100);
+        }
+        if self.label == "Pitch" {
+            return (tenths > 0 ? "+" : "") + tenths / 10 + (mod(tenths, 10) == 0 ? ".0" : "") + " st";
+        }
+        return hundredths + "%";
+    }
 
     VerticalLayout {
         spacing: 5px;
@@ -7806,7 +8001,7 @@ component PlaybackRuler inherits Rectangle {
             }
             Rectangle {
                 y: 13px; height: 25px; border-radius: 6px; clip: true;
-                for i in 34: Rectangle {
+                for i in ceil(root.width / 8px): Rectangle {
                     x: i * 8px; width: 3px;
                     background: @linear-gradient(180deg, #ffffff00, #ffffff33 30%, #ffffff33);
                 }
@@ -7848,7 +8043,7 @@ component PlaybackRuler inherits Rectangle {
                 enabled: root.resettable;
                 label: Language.t(root.label) + ": " + root.value-text;
                 clicked => { root.changed(root.neutral); }
-                amount := Text { text: root.value-text; color: Theme.foreground; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                amount := Text { text: Shell.mobile ? root.formatted(root.display-value) : root.value-text; color: Theme.foreground; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             }
             Rectangle { }
             PickerButton { width: 36px; label: "+"; enabled: root.value < root.maximum; clicked => { root.nudge(1); } }
@@ -7878,13 +8073,27 @@ component PickerToggle inherits HorizontalLayout {
 
 component PlaybackRatePanel inherits Rectangle {
     height: panel.preferred-height;
+    property <[float]> rates: [0.8, 0.9, 1.0, 1.15, 1.25, 1.35];
+    property <int> preset: abs(App.playback-rate - rates[0]) < 0.02 ? 0
+        : abs(App.playback-rate - rates[1]) < 0.02 ? 1 : abs(App.playback-rate - rates[2]) < 0.02 ? 2
+        : abs(App.playback-rate - rates[3]) < 0.02 ? 3 : abs(App.playback-rate - rates[4]) < 0.02 ? 4
+        : abs(App.playback-rate - rates[5]) < 0.02 ? 5 : -1;
     panel := VerticalLayout {
         spacing: 14px;
-        HorizontalLayout {
-            height: 26px; spacing: 4px;
-            for rate in [0.8, 0.9, 1.0, 1.15, 1.25, 1.35]: PickerButton {
-                preset: true; width: (parent.width - 20px) / 6;
-                label: rate == 1 ? "x1.0" : "x" + rate; selected: abs(App.playback-rate - rate) < 0.02;
+        presets := Rectangle {
+            height: 26px;
+            property <length> stride: (self.width + 4px) / root.rates.length;
+            for rate[i] in (Shell.mobile ? root.rates : []): Rectangle {
+                x: i * presets.stride; width: presets.stride - 4px; border-radius: 6px; background: #ffffff1a;
+            }
+            if Shell.mobile: Rectangle {
+                x: max(0, root.preset) * presets.stride; width: presets.stride - 4px;
+                border-radius: 6px; background: #fffc; opacity: root.preset >= 0 ? 1 : 0;
+                animate x { duration: App.reduced-motion || root.preset < 0 ? 0ms : 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            }
+            for rate[i] in root.rates: PickerButton {
+                x: i * presets.stride; preset: true; width: presets.stride - 4px;
+                label: rate == 1 ? "x1.0" : "x" + rate; selected: root.preset == i;
                 clicked => { App.set-playback-rate(rate); }
             }
         }
@@ -7929,6 +8138,32 @@ component PlayerEqualizer inherits SettingsEqualizer {
     save-preset(name) => { return App.save-eq-preset(name); }
     delete-preset(id) => { App.delete-eq-preset(id); }
     reset => { App.reset-eq(); }
+}
+
+component MobileAudioSheet inherits Rectangle {
+    out property <length> displacement;
+    in property <length> available;
+    in property <bool> speed;
+    height: min(root.available * 0.9, content.preferred-height + 66px);
+    animate height { duration: App.reduced-motion ? 0ms : 230ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    border-top-left-radius: 16px; border-top-right-radius: 16px;
+    background: Theme.surface.with-alpha(0.72);
+    Rectangle { y: root.height; height: Shell.bottom-inset; background: root.background; }
+    TouchArea {}
+    SheetDrag {
+        y: 0px; height: 50px; threshold: 90px; fling-dismiss: true;
+        slide(value) => { if App.speed-open || App.effects-open { root.displacement = value; } }
+        commit => { App.speed-open = false; App.effects-open = false; }
+    }
+    Flickable {
+        y: 50px; height: parent.height - 50px;
+        content-width: self.width; content-height: max(self.height, content.preferred-height + 16px);
+        content := VerticalLayout {
+            x: 18px; y: 0px; width: root.width - 36px; height: self.preferred-height;
+            if root.speed: PlaybackRatePanel {}
+            if !root.speed: PlayerEqualizer { popup: true; }
+        }
+    }
 }
 
 component AudioPopover inherits Rectangle {
@@ -8147,6 +8382,17 @@ export component MainWindow inherits Window {
     property <bool> queue-menu-allowed: self.show-player && !Auth.locked && !Shell.settings-open && !Shell.search-open
         && (App.fullscreen-player ? App.fullscreen-queue-open : Shell.queue-open);
     changed queue-menu-allowed => { if !self.queue-menu-allowed { App.queue-context-position = -1; } }
+    property <int> queue-action-position: App.queue-context-position;
+    property <int> closing-row: -1;
+    changed queue-action-position => {
+        if self.queue-action-position >= 0 { self.closing-row = self.queue-action-position; }
+        if self.mobile-full && self.queue-menu-allowed { shortcuts.focus(); }
+    }
+    property <float> queue-action-reveal: self.queue-action-position >= 0 ? 1 : 0;
+    animate queue-action-reveal {
+        duration: !root.mobile || App.reduced-motion ? 0ms : root.queue-action-position >= 0 ? 240ms : 200ms;
+        easing: cubic-bezier(0.2, 0.75, 0.25, 1);
+    }
     property <int> pin-menu-index: -1;
     property <length> pin-menu-x;
     property <length> pin-menu-y;
@@ -8155,13 +8401,36 @@ export component MainWindow inherits Window {
     changed fullscreen-active => {
         App.lyrics-tab = false; App.quality-open = false; App.lyrics-picker = false; App.volume-open = false;
         App.speed-open = false; App.effects-open = false; App.devices-open = false;
-        if !self.fullscreen-active { App.fullscreen-queue-open = false; }
+        if !self.fullscreen-active { App.fullscreen-queue-open = false; App.mobile-lyrics = false; }
     }
     property <float> fullscreen-visibility: root.mobile && App.player-lift != 0px
         ? clamp((App.player-lift < 0px ? 1 : 0) + App.player-lift / max(1px, root.height), 0, 1)
         : App.fullscreen-player ? 1 : 0;
     property <float> fullscreen-queue-visibility: App.fullscreen-player && App.fullscreen-queue-open ? 1 : 0;
-    animate fullscreen-queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    changed fullscreen-queue-visibility => {
+        if self.fullscreen-queue-visibility == 0 && !App.fullscreen-queue-open { App.open-comments = false; }
+    }
+    property <bool> mobile-full: self.mobile && App.fullscreen-player;
+    // Buttons and sliders can own keyboard focus when a sheet is removed.
+    // Return Android Back to the player instead of the activity underneath.
+    property <bool> player-sheet-open: self.mobile-full && (App.speed-open || App.effects-open
+        || App.devices-open || App.fullscreen-queue-open || App.lyrics-picker);
+    changed player-sheet-open => {
+        if self.mobile-full && !App.lyrics-editor-open && !Auth.locked { shortcuts.focus(); }
+    }
+    property <float> speed-reveal: self.mobile-full && App.speed-open ? 1 : 0;
+    property <float> eq-reveal: self.mobile-full && App.effects-open ? 1 : 0;
+    property <float> device-reveal: self.mobile-full && App.devices-open ? 1 : 0;
+    property <float> shade: max(self.fullscreen-queue-visibility, self.speed-reveal, self.eq-reveal);
+    animate fullscreen-queue-visibility, speed-reveal, eq-reveal {
+        duration: App.reduced-motion ? 0ms : !root.mobile ? 280ms
+            : App.fullscreen-queue-open || App.speed-open || App.effects-open ? 280ms : 220ms;
+        easing: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    animate device-reveal {
+        duration: App.reduced-motion ? 0ms : App.devices-open ? 240ms : 200ms;
+        easing: cubic-bezier(0.2, 0.75, 0.25, 1);
+    }
     animate fullscreen-visibility {
         duration: !root.mobile ? 280ms : App.player-lift != 0px ? 0ms : App.fullscreen-player ? 360ms : 310ms;
         easing: cubic-bezier(0.22, 1, 0.36, 1);
@@ -8199,16 +8468,18 @@ export component MainWindow inherits Window {
         y: root.mobile ? root.safe-area-insets.top : 0px;
         width: parent.width - self.x - (root.mobile ? root.safe-area-insets.right : 0px);
         height: max(0px, parent.height - self.y - (root.mobile ? max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height) : 0px));
-        if root.mobile && !root.mobile-library && !Shell.settings-open && shortcuts.y > 0px
+        if root.mobile && root.fullscreen-visibility < 1 && !root.mobile-library && !Shell.settings-open && shortcuts.y > 0px
             && !(root.scroll-top-inset > 0px && App.page == 9 && App.detail.kind == 3): MobileGlass {
-            z: 6; x: 0px; y: -shortcuts.y; width: parent.width;
+            z: root.fullscreen-visibility > 0 ? 1 : 6; x: 0px; y: -shortcuts.y; width: parent.width;
             height: shortcuts.y + (Shell.search-open || App.fullscreen-player ? 12px
                 : root.scroll-top-inset > 0px ? 24px : 0px);
         }
-        if root.mobile && !Auth.locked && !root.loading && !App.fullscreen-player && root.nav-space > 0px: MobileNav {
-            opacity: clamp(1 - root.fullscreen-visibility * 10, 0, 1);
-            // Paint the extended blur behind the mini-player, before its controls.
-            z: Shell.settings-open ? 6 : 3;
+        if root.mobile && !Auth.locked && !root.loading && root.nav-space > 0px: MobileNav {
+            // Fade only the icons. Opacity on the parent puts the blur on
+            // an empty Skia layer while the fullscreen player is closing.
+            reveal: clamp(1 - root.fullscreen-visibility * 14, 0, 1);
+            visible: self.reveal > 0;
+            z: Shell.settings-open ? 6 : 1;
             x: 0px; width: parent.width; y: parent.height - root.nav-space;
             height: root.nav-space + root.safe-area-insets.bottom;
             page: Shell.settings-open ? 4 : Shell.search-open ? 2 : App.page == 0 ? 0 : 3;
@@ -8300,6 +8571,7 @@ export component MainWindow inherits Window {
                 else if App.speed-open { App.speed-open = false; }
                 else if App.effects-open { App.effects-open = false; }
                 else if App.fullscreen-player && App.fullscreen-queue-open { App.fullscreen-queue-open = false; }
+                else if App.mobile-lyrics { App.mobile-lyrics = false; }
                 else if App.fullscreen-player { App.close-fullscreen(); }
                 else if Shell.search-open { App.dismiss-search-layer(); if !Shell.search-open { self.focus(); } }
                 else if Shell.settings-open { root.close-settings(); }
@@ -9367,16 +9639,25 @@ export component MainWindow inherits Window {
             y: (parent.height + self.top-inset + self.bottom-inset) * (1 - self.reveal);
             visible: self.reveal > 0;
         }
-        if root.mobile && root.fullscreen-queue-visibility > 0: Rectangle {
-            y: -shortcuts.y; height: root.height;
-            z: 2; background: #0007; backdrop-blur: 16px; opacity: root.fullscreen-queue-visibility;
-            TouchArea { clicked => { App.fullscreen-queue-open = false; } }
+        // A single full-window pass also covers the system insets. Keep the
+        // blur on the same canvas as the player during both transitions.
+        if root.mobile && root.shade > 0: Rectangle {
+            x: -shortcuts.x; y: -shortcuts.y; width: root.width; height: root.height;
+            z: 2; background: #000.with-alpha(0.36 * root.shade);
+            backdrop-blur: 18px * root.shade;
+            TouchArea {
+                clicked => {
+                    App.fullscreen-queue-open = false;
+                    App.effects-open = false; App.speed-open = false;
+                }
+            }
         }
         if root.fullscreen-queue-visibility > 0: QueuePanel {
             z: 2; fullscreen: true;
             width: root.mobile ? parent.width : min(440px, parent.width * 0.4);
-            height: root.mobile ? parent.height * 0.82 : parent.height;
-            y: root.mobile ? parent.height - self.height * root.fullscreen-queue-visibility + self.displacement : 0px;
+            height: root.mobile ? parent.height * (self.direct-comments ? 0.68 : 0.82) : parent.height;
+            y: root.mobile ? parent.height + root.bottom-inset
+                - (self.height + root.bottom-inset - self.displacement) * root.fullscreen-queue-visibility : 0px;
             x: root.mobile ? 0px : parent.width - self.width * root.fullscreen-queue-visibility; queue-model: root.queue-model;
         }
         }
@@ -9396,7 +9677,7 @@ export component MainWindow inherits Window {
         share-copy := TextInput { visible: false; read-only: true; }
         copied := Timer { running: false; interval: 2200ms; triggered => { self.stop(); } }
         failed-track := Timer { running: false; interval: 2400ms; triggered => { self.stop(); } }
-        property <length> audio-notice-y: App.fullscreen-player ? 76px
+        property <length> audio-notice-y: App.mobile-lyrics ? max(90px, self.height - 56px) : App.fullscreen-player ? 76px
             : max(8px, min(root.player-top, self.height - root.nav-space) - 52px);
         if failed-track.running && !App.player-loading-audio && !App.playing
             && (root.mobile || App.fullscreen-player || App.player-error == ""): Rectangle {
@@ -9684,17 +9965,31 @@ export component MainWindow inherits Window {
                 dismiss => { App.close-lyrics-editor(); }
             }
         }
-        if App.devices-open && root.show-player && (root.mobile || !App.fullscreen-player) && !Auth.locked: Rectangle {
+        if (root.mobile-full ? root.device-reveal > 0 : App.devices-open && !App.fullscreen-player)
+            && root.show-player && !Auth.locked: Rectangle {
             z: 3;
             TouchArea { clicked => { App.devices-open = false; } }
             DevicePicker {
                 x: clamp(surface.x + surface.width - 109px - self.width / 2,
                     10px, parent.width - self.width - 10px);
                 // Desktop tools start 14px below player-top. Leave an 8px gap.
-                y: root.player-top - self.height + (root.mobile ? -10px : 6px);
+                property <float> progress: root.mobile-full ? root.device-reveal : 1;
+                y: root.mobile-full ? 54px - (1 - self.progress) * 40px : root.player-top - self.height + (root.mobile ? -10px : 6px);
+                opacity: self.progress;
+                transform-origin: { x: self.width - 96px, y: 0px };
+                transform-scale-x: 0.2 + self.progress * 0.8;
+                transform-scale-y: self.transform-scale-x;
             }
         }
-        if (App.speed-open || App.effects-open) && !Auth.locked: Rectangle {
+        if root.speed-reveal > 0 && !Auth.locked: MobileAudioSheet {
+            z: 3; speed: true; available: parent.height;
+            y: parent.height + root.bottom-inset - (self.height + root.bottom-inset - self.displacement) * root.speed-reveal;
+        }
+        if root.eq-reveal > 0 && !Auth.locked: MobileAudioSheet {
+            z: 3; speed: false; available: parent.height;
+            y: parent.height + root.bottom-inset - (self.height + root.bottom-inset - self.displacement) * root.eq-reveal;
+        }
+        if !root.mobile-full && (App.speed-open || App.effects-open) && !Auth.locked: Rectangle {
             z: 3; background: App.fullscreen-player ? #0008 : transparent;
             // The mini player remains interactive while either picker is open.
             TouchArea {
@@ -9879,7 +10174,7 @@ export component MainWindow inherits Window {
         }
         // The queue's virtualized rows use a single window-level popover,
         // so scrolling/recycling a row cannot steal a native menu click.
-        if root.queue-menu-allowed && App.queue-context-position >= 0: Rectangle {
+        if root.queue-menu-allowed && root.queue-action-reveal > 0: Rectangle {
             z: 8;
             TouchArea {
                 clicked => { App.queue-context-position = -1; shortcuts.focus(); }
@@ -9890,8 +10185,12 @@ export component MainWindow inherits Window {
                 }
             }
             MenuSurface {
-                property <int> position: App.queue-context-position;
+                property <int> position: App.queue-context-position >= 0 ? App.queue-context-position : root.closing-row;
                 property <int> index: self.position >= 0 && self.position < root.queue-model.length ? root.queue-model[self.position].index : -1;
+                opacity: root.queue-action-reveal;
+                transform-origin: { x: self.width - 16px, y: self.y < App.queue-context-y ? self.height : 0px };
+                transform-scale-x: 0.15 + 0.85 * root.queue-action-reveal;
+                transform-scale-y: self.transform-scale-x;
                 width: 242px; height: queue-actions.preferred-height + 8px;
                 x: clamp(App.queue-context-x, 8px, max(8px, parent.width - self.width - 8px));
                 y: clamp(App.queue-context-y + self.height > parent.height - 8px
@@ -9905,6 +10204,7 @@ export component MainWindow inherits Window {
                     play => { App.play-queue-row(parent.position); }
                     remove => { App.remove-queue-row(parent.position); }
                 }
+                if App.queue-context-position < 0: TouchArea {}
             }
         }
         login := LoginScreen {

@@ -2530,6 +2530,81 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_cover_likes_once_and_commits_swipe_after_animation() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_likes_ready(true);
+        app.set_now_liked(false);
+        app.set_queue_position(0);
+        app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![0, 0])));
+        app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0])));
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::QueueRow { index: 0, current: true, ..Default::default() },
+            crate::QueueRow { index: 1, ..Default::default() },
+        ])));
+        let likes = Rc::new(Cell::new(0));
+        let skips = Rc::new(Cell::new(0));
+        app.on_toggle_like({ let likes = likes.clone(); move |_| likes.set(likes.get() + 1) });
+        app.on_next_track({ let skips = skips.clone(); move || skips.set(skips.get() + 1) });
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        let x = cover[0] + cover[2] / 2.;
+        let y = cover[1] + cover[3] / 2.;
+        click(window, x, y);
+        assert_eq!(likes.get(), 0);
+        click(window, x, y);
+        assert_eq!(likes.get(), 1);
+        app.set_now_liked(true);
+        click(window, x, y);
+        click(window, x, y);
+        assert_eq!(likes.get(), 1, "double tapping must never remove a like");
+        let button = PointerEventButton::Left;
+        let position = LogicalPosition::new(x, y);
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        let position = LogicalPosition::new(x - 100., y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(skips.get(), 0);
+        clock.settled_frame(&ui);
+        assert_eq!(skips.get(), 1, "the preview must advance playback");
+        app.set_queue_position(1);
+        app.set_now_index(1);
+        clock.settled_frame(&ui);
+        assert_eq!(skips.get(), 1);
+        assert!((ui.get_fullscreen_cover_bounds().row_data(0).unwrap() - cover[0]).abs() < 1.);
+
+        // The mobile sheets keep their content mounted during the exit.
+        // Tapping the dimmed area should close only the topmost sheet.
+        app.set_speed_open(true);
+        clock.settled_frame(&ui);
+        click(window, 120., 150.);
+        assert!(!app.get_speed_open());
+        clock.settled_frame(&ui);
+        app.set_effects_open(true);
+        clock.settled_frame(&ui);
+        click(window, 120., 150.);
+        assert!(!app.get_effects_open());
+        clock.settled_frame(&ui);
+        app.set_fullscreen_queue_open(true);
+        clock.settled_frame(&ui);
+        click(window, 120., 90.);
+        assert!(!app.get_fullscreen_queue_open());
+        clock.settled_frame(&ui);
+        assert!(app.get_fullscreen_player());
+        assert_eq!(skips.get(), 1);
+    }
+
+    #[test]
     fn mobile_history_continued_swipe_removes_only_on_release() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -3370,6 +3445,76 @@ mod menu_tests {
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         assert!(!app.get_creating_playlist());
         assert_eq!(app.get_page(), 3);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_plain_lyrics_keep_scroll_when_reopened() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.on_lyrics_active_line(crate::lyrics::active_line_at);
+        let text = (0..30).map(|i| format!("Verse {i}")).collect::<Vec<_>>().join("\n");
+        app.set_lyrics_lines(slint::ModelRc::new(slint::VecModel::from(crate::lyrics::flow_rows(
+            &oryva_platform::lyrics::Lyrics::from_text(&text), 0.,
+        ))));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        app.set_mobile_lyrics(true);
+        let verses = || {
+            clock.settled_frame(&ui);
+            let frame = clock.settled_frame(&ui);
+            frame.as_bytes()[150 * 390 * 4..400 * 390 * 4].to_vec()
+        };
+        let top = verses();
+        drag(window, 155., 420., 170.);
+        let scrolled = verses();
+        assert!(scrolled != top, "lyrics must scroll");
+        app.set_mobile_lyrics(false);
+        clock.settled_frame(&ui);
+        app.set_mobile_lyrics(true);
+        assert!(verses() == scrolled, "reopening lyrics reset the reading position");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_queue_keeps_playing_row_fixed() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(1);
+        app.set_queue_position(1);
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..4).map(|index| {
+            crate::QueueRow { index, current: index == 1, ..Default::default() }
+        }).collect::<Vec<_>>())));
+        let moved = Rc::new(Cell::new((-1, -1)));
+        app.on_reorder_queue({ let moved = moved.clone(); move |from, to| moved.set((from, to)) });
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        app.set_fullscreen_queue_open(true);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        let grip = 390. - 18. - 24.;
+        let playing = 800. * 0.18 + 84. + 68. + 24. + 34.;
+        let next = playing + 68. + 28.;
+        click(window, grip, playing);
+        assert_eq!(app.get_queue_context_position(), -1);
+        drag(window, grip, playing, next);
+        drag(window, grip, next, playing - 68.);
+        assert_eq!(moved.get(), (-1, -1));
+        drag(window, grip, next, next + 68.);
+        assert_eq!(moved.get(), (2, 3));
         ui.hide().unwrap();
     }
 

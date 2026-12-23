@@ -549,6 +549,7 @@ impl Element {
     }
 
     fn parse_lyrics(value: &Value) -> Option<crate::lyrics::Lyrics> {
+        if !value["lines"].is_nil() { return Self::parse_lines(&value["lines"]); }
         let versions = value.as_array()?;
         versions.iter().filter(|v| v["type"].as_str() == Some("original"))
             .chain(versions.iter().filter(|v| v["type"].as_str() != Some("original")))
@@ -558,7 +559,17 @@ impl Element {
     fn parse_lines(lines: &Value) -> Option<crate::lyrics::Lyrics> {
         let decoded;
         let lines = if let Some(raw) = lines.as_str() {
-            decoded = serde_json::from_str::<Value>(raw).ok()?;
+            decoded = match serde_json::from_str::<Value>(raw) {
+                Ok(value) => value,
+                Err(_) => {
+                    let text = raw.trim_start();
+                    if text.starts_with('{') || text.strip_prefix('[').is_some_and(|s| s.trim_start().starts_with(['{', '"'])) {
+                        return None;
+                    }
+                    let lyrics = crate::lyrics::Lyrics::from_text(text);
+                    return (!lyrics.lines.is_empty()).then_some(lyrics);
+                }
+            };
             &decoded
         } else {
             lines

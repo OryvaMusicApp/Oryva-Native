@@ -107,14 +107,20 @@ fn playlist_songs(body: &Value) -> impl Iterator<Item = catalog::Track> + '_ {
 }
 
 fn youtube_lyrics_text(body: &Value) -> Option<crate::lyrics::Lyrics> {
-    let section = &body["contents"]["sectionListRenderer"]["contents"][0];
-    let timed = &section["musicLyricsRenderer"]["lyrics"]["timedLyricsModel"]["lyricsData"]["timedLyricsData"];
-    if let Some(rows) = timed.as_array()
-        && let Some(lyrics) = crate::lyrics::timed_lines(rows.iter().filter_map(|row| {
-            let start = &row["cueRange"]["startTimeMilliseconds"];
-            Some((start.as_u64().or_else(|| start.as_str()?.parse().ok())?, row["lyricLine"].as_str()?))
-        })) { return Some(lyrics); }
-    let runs = section["musicDescriptionShelfRenderer"]["description"]["runs"].as_array()?;
+    let contents = &body["contents"];
+    let sections = contents["sectionListRenderer"]["contents"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for section in std::iter::once(contents).chain(sections) {
+        let model = &section["elementRenderer"]["newElement"]["type"]["componentType"]["model"];
+        let lyrics = &section["musicLyricsRenderer"]["lyrics"];
+        for source in [model, lyrics] {
+            let Some(rows) = source["timedLyricsModel"]["lyricsData"]["timedLyricsData"].as_array() else { continue };
+            if let Some(lyrics) = crate::lyrics::timed_lines(rows.iter().filter_map(|row| {
+                let start = &row["cueRange"]["startTimeMilliseconds"];
+                Some((start.as_u64().or_else(|| start.as_str()?.parse().ok())?, row["lyricLine"].as_str()?))
+            })) { return Some(lyrics); }
+        }
+    }
+    let runs = sections.iter().find_map(|s| s["musicDescriptionShelfRenderer"]["description"]["runs"].as_array())?;
     let raw = runs.iter().filter_map(|r| r["text"].as_str()).collect::<String>();
     let lyrics = crate::lyrics::Lyrics::from_text(&raw);
     (!lyrics.lines.is_empty()).then_some(lyrics)
@@ -129,6 +135,10 @@ fn youtube_lyrics_ignore_attribution_and_parse_timing() {
         "timedLyricsModel":{"lyricsData":{"timedLyricsData":[{"cueRange":{"startTimeMilliseconds":"1000"},"lyricLine":"Test"}]}}
     }}}]}}});
     assert_eq!(youtube_lyrics_text(&timed).unwrap().lines[0].at_ms, Some(1000));
+    let element = json!({"contents":{"elementRenderer":{"newElement":{"type":{"componentType":{"model":{
+        "timedLyricsModel":{"lyricsData":{"timedLyricsData":[{"cueRange":{"startTimeMilliseconds":1500},"lyricLine":"Test"}]}}
+    }}}}}}});
+    assert_eq!(youtube_lyrics_text(&element).unwrap().lines[0].at_ms, Some(1500));
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, String> {

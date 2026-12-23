@@ -4,6 +4,10 @@ import { Shell, Theme } from "chrome.slint";
 // Commit to one axis for the whole gesture, including direction reversals.
 export component SheetDrag inherits TouchArea {
     in property <length> threshold: 48px;
+    in property <bool> fling-dismiss;
+    private property <duration> sample-time;
+    private property <length> sample-distance;
+    private property <float> velocity;
     in property <bool> handle: true;
     in property <bool> upward;
     in property <bool> track-swipe;
@@ -31,6 +35,14 @@ export component SheetDrag inherits TouchArea {
                 } else { self.axis = abs(dy) > abs(dx) ? 1 : -1; }
             }
             if self.axis == 1 { self.distance = max(0px, self.upward ? -dy : dy); }
+            if self.fling-dismiss && self.axis == 1 {
+                let elapsed = animation-tick() - self.sample-time;
+                if elapsed >= 24ms {
+                    self.velocity = (self.distance - self.sample-distance) / 1px / (elapsed / 1s);
+                    self.sample-time = animation-tick();
+                    self.sample-distance = self.distance;
+                }
+            }
             if self.direct-slide && self.axis == 1 { self.slide(self.distance); }
         }
     }
@@ -38,13 +50,16 @@ export component SheetDrag inherits TouchArea {
         if e.kind == PointerEventKind.down {
             self.start-y = self.absolute-position.y + self.mouse-y;
             self.axis = 0; self.distance = 0px;
+            self.sample-time = animation-tick(); self.sample-distance = 0px; self.velocity = 0;
         } else if e.kind == PointerEventKind.up {
             if self.direct-slide { self.slide(0px); }
             let dx = self.mouse-x - self.pressed-x;
             let dy = self.absolute-position.y + self.mouse-y - self.start-y;
             if self.track-swipe && self.axis != 1 && abs(dx) >= 56px && abs(dx) > abs(dy) * 1.25 {
                 self.swipe(dx < 0px);
-            } else if self.axis == 1 && self.distance >= self.threshold { self.commit(); }
+            } else if self.axis == 1 && (self.distance >= self.threshold
+                || (self.fling-dismiss && self.velocity > 650 && self.distance >= self.sample-distance
+                    && animation-tick() - self.sample-time < 100ms)) { self.commit(); }
             else if self.axis == 0 && (!self.track-swipe || max(abs(dx), abs(dy)) <= 8px) { self.tap(); }
             self.distance = 0px;
         } else if e.kind == PointerEventKind.cancel {

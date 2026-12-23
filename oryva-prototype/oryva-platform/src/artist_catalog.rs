@@ -44,6 +44,28 @@ impl ArtistCatalog {
     }
 
     pub fn select(name: &str, tracks: &[Track], candidates: Vec<Self>) -> Option<Self> {
+        Self::select_for_track(name, tracks, candidates, None)
+    }
+
+    pub fn select_for_track(
+        name: &str,
+        tracks: &[Track],
+        candidates: Vec<Self>,
+        origin: Option<&Track>,
+    ) -> Option<Self> {
+        // A shared channel may be dominated by a namesake. The recording the
+        // listener opened is independent evidence, even if absent on the page.
+        let credit = |t: &Track| {
+            t.artist_list
+                .iter()
+                .flatten()
+                .next()
+                .map(|c| c.name.as_str())
+                .unwrap_or_else(|| t.artists.split(',').next().unwrap_or_default())
+                .trim()
+                == name.trim()
+        };
+        let distinct_spellings = candidates.iter().any(|c| c.name != name.trim());
         // A shared channel can represent several artists. Never select by
         // spelling alone, even for an exact case match.
         let mut matches: Vec<_> = candidates
@@ -54,17 +76,35 @@ impl ArtistCatalog {
                     .filter(|t| catalog.rank(t).is_some())
                     .map(|t| release_key(&t.title))
                     .collect();
-                (hits.len() >= 2).then_some((catalog, hits))
+                let selected = origin.is_some_and(|song| catalog.rank(song).is_some());
+                let exact_credit = distinct_spellings
+                    && catalog.name == name.trim()
+                    && hits.len() == 1
+                    && tracks
+                        .iter()
+                        .any(|t| credit(t) && catalog.rank(t).is_some());
+                (selected || hits.len() >= 2 || exact_credit).then_some((catalog, hits, selected))
             })
             .collect();
-        matches.sort_by_key(|(c, hits)| {
-            std::cmp::Reverse((c.name == name.trim(), hits.len(), !c.apple))
+        matches.sort_by_key(|(c, hits, selected)| {
+            std::cmp::Reverse((*selected, c.name == name.trim(), hits.len(), !c.apple))
         });
         let mut iter = matches.into_iter();
-        let (mut best, hits) = iter.next()?;
-        for (other, found) in iter {
+        let (mut best, hits, anchored) = iter.next()?;
+        for (other, found, selected) in iter {
+            if anchored && selected && found.is_empty() {
+                continue;
+            }
+            if anchored
+                && !selected
+                && found.difference(&hits).count() >= 2
+                && found.intersection(&hits).count() < 2
+            {
+                best.mixed = true;
+                continue;
+            }
             if found.is_disjoint(&hits) {
-                if other.name == best.name && found.len() == hits.len() {
+                if !selected && other.name == best.name && found.len() == hits.len() {
                     return None;
                 }
                 best.mixed = true;
@@ -77,14 +117,18 @@ impl ArtistCatalog {
         // A provider can be temporarily unavailable. When another catalog
         // identifies the requested spelling, also check whether the channel
         // contains a separate set of credits absent from that catalog.
-        if !best.mixed && best.name == name.trim() {
+        if !best.mixed && (best.name == name.trim() || anchored) {
             let folded = best.name.to_lowercase();
             let mut other = HashMap::<&str, HashSet<String>>::new();
             for t in tracks {
-                let Some(credit) = t.artist_list.iter().flatten().next() else {
-                    continue;
-                };
-                let label = credit.name.trim();
+                let label = t
+                    .artist_list
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|c| c.name.as_str())
+                    .unwrap_or_else(|| t.artists.split(',').next().unwrap_or_default())
+                    .trim();
                 if label != best.name && label.to_lowercase() == folded && best.rank(t).is_none() {
                     other
                         .entry(label)
@@ -308,6 +352,48 @@ mod tests {
                 .collect();
             assert_eq!(kept, expected);
         }
+    }
+
+    #[test]
+    fn origin_recording_separates_shaman_even_when_band_dominates() {
+        let mut singer = ArtistCatalog {
+            name: "SHAMAN".into(),
+            ..Default::default()
+        };
+        singer.add("ВСТАНЕМ", 244000.);
+        singer.add("А ЛЮБОВЬ", 180000.);
+        let mut band = ArtistCatalog {
+            name: "Shaman".into(),
+            ..Default::default()
+        };
+        band.add("Born To Be", 356000.);
+        band.add("Trail Of Tears", 229000.);
+        let song = |title: &str, duration_ms| Track {
+            title: title.into(),
+            duration_ms,
+            ..Default::default()
+        };
+        let mut page = [
+            song("Born To Be", 356000.),
+            song("Trail Of Tears", 229000.),
+            song("А ЛЮБОВЬ", 180000.),
+        ];
+        page[2].artists = "SHAMAN, Ирина Круг".into();
+        let origin = song("ВСТАНЕМ", 244000.);
+        let catalogs = vec![band, singer];
+        let search = ArtistCatalog::select("SHAMAN", &page, catalogs.clone()).unwrap();
+        assert!(search.mixed);
+        assert_eq!(search.rank(&page[0]), None);
+        let selected =
+            ArtistCatalog::select_for_track("SHAMAN", &page, catalogs.clone(), Some(&origin))
+                .unwrap();
+        assert!(selected.mixed);
+        assert_eq!(selected.rank(&page[2]), Some(1));
+        assert_eq!(selected.rank(&page[0]), None);
+        let reverse =
+            ArtistCatalog::select_for_track("Shaman", &page, catalogs, Some(&page[0])).unwrap();
+        assert_eq!(reverse.rank(&page[0]), Some(0));
+        assert_eq!(reverse.rank(&origin), None);
     }
 
     #[test]

@@ -46,14 +46,16 @@ export component MobileNav inherits Rectangle {
     // The Android Skia renderer masks the direct backdrop of a tab list.
     accessible-role: tab-list;
     in property <int> page;
+    in property <float> reveal: 1;
     callback navigate(int);
     Rectangle {
         y: -32px; height: root.height - self.y;
         backdrop-blur: 8px;
-        background: @linear-gradient(180deg, Theme.canvas.with-alpha(0), Theme.canvas.with-alpha(0.36));
+        background: @linear-gradient(180deg, Theme.canvas.with-alpha(0), Theme.canvas.with-alpha(0.36 * root.reveal));
     }
     HorizontalLayout {
         y: 0px; height: 58px;
+        opacity: root.reveal;
         padding-left: root.width * 0.025; padding-right: self.padding-left;
         for item in [
             { label: "Home", icon: @image-url("icons/nav-home.svg"), page: 0 },
@@ -61,6 +63,7 @@ export component MobileNav inherits Rectangle {
             { label: "Library", icon: @image-url("icons/nav-library.svg"), page: 3 },
             { label: "Settings", icon: @image-url("icons/nav-settings.svg"), page: 4 }
         ]: TouchArea {
+            enabled: root.reveal >= 0.99;
             horizontal-stretch: 1;
             accessible-role: tab;
             accessible-label: Language.t(item.label);

@@ -38,6 +38,8 @@ fn lyrics_accept_timed_json_and_plain_alternatives() {
     assert_eq!(timed.lines[0].at_ms, Some(100));
     let plain = Element::parse_lyrics(&value(r#"[{"type":"original","lines":[]},{"lines":[{"words":"b"}]}]"#)).unwrap();
     assert_eq!(plain.lines[0].text, "b");
+    let single = Element::parse_lyrics(&value(r#"{"lines":"One\nTwo"}"#)).unwrap();
+    assert_eq!(single.lines.len(), 2);
 }
 
 #[test]
