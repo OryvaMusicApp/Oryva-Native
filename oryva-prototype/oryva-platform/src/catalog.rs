@@ -943,6 +943,42 @@ impl Catalog {
         self.search_recording(title, artist, deadline, |_| {})
     }
 
+    pub(crate) fn recording_candidates(&self, query: &str, kind: &str, title: &str, artist: &str) -> Result<Vec<Track>, String> {
+        if kind == "track" && self.oryva.as_str().trim_end_matches('/') == ORYVA_API {
+            match self.public_music_search(query, "recording") {
+                Ok(items) => {
+                    let mut tracks: Vec<_> = items.into_iter().filter_map(|item| match item {
+                        catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
+                        _ => None,
+                    }).collect();
+                    // A mixed shelf may show the video or radio edit first.
+                    // Check a linked release by the same artist, keeping each
+                    // numbered track's own ID, version, credits and timing.
+                    let release = tracks.iter().filter(|t| t.duration_ms == 0. && t.album.is_some()
+                        && chart_match::related_release(title, artist, t))
+                        .min_by_key(|t| !chart_match::same_recording_label(title, artist, t))
+                        .and_then(|t| t.album.as_ref());
+                    if !tracks.iter().any(|t| chart_match::is_playable(t) && chart_match::same_recording_label(title, artist, t))
+                        && let Some(album) = release
+                        && let Some(catalog::Details::Album(details)) = self.music_album(&album.id) {
+                        tracks.extend(details.tracks.into_iter().map(|r| self.oryva_track(r.track))
+                            .filter(|t| chart_match::same_recording_label(title, artist, t)));
+                    }
+                    for t in &mut tracks {
+                        if t.album.as_ref().is_some_and(|a| a.title.is_empty()) { t.album = None; }
+                    }
+                    if !tracks.is_empty() { return Ok(tracks); }
+                }
+                Err(e) if is_rate_limited(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(self.search_catalog(query, kind)?.into_iter().filter_map(|item| match item {
+            catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
+            _ => None,
+        }).collect())
+    }
+
     pub(crate) fn search_recording(&self, title: &str, artist: &str, deadline: Instant,
         mut inspect: impl FnMut(&Track)) -> Result<Option<Track>, String> {
         if title.trim().is_empty() || artist.trim().is_empty() { return Ok(None); }
@@ -953,14 +989,10 @@ impl Catalog {
         for (text, kind) in [(query.as_str(), "track"), (query.as_str(), "all"), (title, "track")] {
             if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
             if !attempted.insert((text, kind)) { continue; }
-            match self.search_catalog(text, kind) {
-                Ok(items) => {
+            match self.recording_candidates(text, kind, title, artist) {
+                Ok(tracks) => {
                     successful = true;
-                    let candidates = items.into_iter().filter_map(|item| match item {
-                        catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
-                        _ => None,
-                    });
-                    if let Some(track) = chart_match::select(title, artist, candidates.inspect(&mut inspect)) { return Ok(Some(track)); }
+                    if let Some(track) = chart_match::select(title, artist, tracks.into_iter().inspect(&mut inspect)) { return Ok(Some(track)); }
                 }
                 Err(error) => {
                     if error.contains("429") { return Err(error); }

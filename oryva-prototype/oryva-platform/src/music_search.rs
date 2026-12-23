@@ -389,6 +389,10 @@ fn identity(item: &SearchResult) -> (&'static str, &str) {
 }
 
 fn map(response: &Value) -> Vec<SearchResult> {
+    map_rows(response, false)
+}
+
+fn map_rows(response: &Value, import: bool) -> Vec<SearchResult> {
     let sections = response.pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
         .map(values).unwrap_or_default();
     let mut out = Vec::new();
@@ -419,7 +423,18 @@ fn map(response: &Value) -> Vec<SearchResult> {
         };
         for item in values(items) {
             if let Some(row) = item.get("musicResponsiveListItemRenderer") {
-                add(search_item(row, false));
+                let mut item = search_item(row, false);
+                // Import-only hint: the album menu has an ID but no title.
+                if import && let Some(SearchResult::Track { track, .. }) = &mut item
+                    && track.duration_ms == 0. && track.album.is_none() {
+                    track.album = values(&row["menu"]["menuRenderer"]["items"]).iter().find_map(|entry| {
+                        let nav = &entry["menuNavigationItemRenderer"];
+                        let id = nav["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?;
+                        (nav["icon"]["iconType"] == "ALBUM" && id.starts_with("MPRE") && super::valid_id(id))
+                            .then(|| AlbumCredit { id: id.into(), title: String::new() })
+                    });
+                }
+                add(item);
             }
         }
     }
@@ -654,6 +669,21 @@ mod tests {
         let releases = super::super::youtube_releases(&tracks[0], tracks.clone(), &Default::default());
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].id, "yt:fixture0003");
+    }
+
+    #[test]
+    fn import_can_follow_album_menu_without_changing_normal_search() {
+        let mut item = row("fixture0001", "Song", "Artist", "MUSIC_VIDEO_TYPE_ATV");
+        let renderer = &mut item["musicResponsiveListItemRenderer"];
+        renderer["flexColumns"][1]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][2]["text"] = json!("");
+        renderer["menu"] = json!({"menuRenderer":{"items":[{"menuNavigationItemRenderer":{
+            "icon":{"iconType":"ALBUM"}, "navigationEndpoint":{"browseEndpoint":{"browseId":"MPREb_fixture"}}
+        }}]}});
+        let page = response(vec![item]);
+        let SearchResult::Track { track, .. } = &map_rows(&page, true)[0] else { panic!() };
+        assert_eq!(track.album.as_ref().unwrap().id, "MPREb_fixture");
+        let SearchResult::Track { track, .. } = &map(&page)[0] else { panic!() };
+        assert!(track.album.is_none());
     }
 
     #[test]

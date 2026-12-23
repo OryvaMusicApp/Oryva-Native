@@ -232,15 +232,9 @@ impl Song {
                 if cancelled() {
                     return Err("");
                 }
-                match catalog.search_catalog(text, kind) {
-                    Ok(items) => {
-                        let tracks = items.into_iter().filter_map(|i| match i {
-                            oryva_core::catalog::SearchResult::Track { track, .. } => {
-                                Some(catalog.oryva_track(track))
-                            }
-                            _ => None,
-                        });
-                        if let Some(track) = self.approve(tracks.inspect(&mut inspect)) {
+                match catalog.recording_candidates(text, kind, &self.title, &self.artists[0]) {
+                    Ok(tracks) => {
+                        if let Some(track) = self.approve(tracks.into_iter().inspect(&mut inspect)) {
                             return Ok(Some(track));
                         }
                         break;
@@ -322,9 +316,36 @@ pub fn match_songs_with_preview(
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
+    let mut groups = HashMap::<(&str, &str), Vec<usize>>::new();
+    for (i, song) in songs.iter().enumerate() {
+        if let (Some(album), Some(artist), Some(_)) = (song.album.as_deref(), song.artists.first(), song.duration)
+            && !album.trim().is_empty() {
+            groups.entry((album, artist)).or_default().push(i);
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().filter(|(_, positions)| positions.len() >= 3).collect();
+    groups.sort_by_key(|(_, positions)| (std::cmp::Reverse(positions.len()), positions[0]));
+    let mut matched = HashMap::new();
+    for ((title, artist), positions) in groups.into_iter().take(3) {
+        let cancelled = || !progress(0, songs.len());
+        if cancelled() { return Err(""); }
+        let mut album = super::playlist::ImportAlbum::new(title.into(), artist.into(),
+            positions.iter().map(|&i| songs[i].preview()).collect(),
+            positions.iter().map(|&i| songs[i].duration.unwrap_or_default()).collect());
+        album.resolve(catalog, cancelled);
+        for (i, track) in positions.into_iter().zip(album.recordings) {
+            if let Some(track) = track.and_then(|t| songs[i].approve(std::iter::once(t))) {
+                matched.insert(i, track);
+            }
+        }
+    }
     ordered(
         songs.len(),
         |i, cancel| {
+            if let Some(track) = matched.get(&i) {
+                if i < 3 { preview(i, track); }
+                return Ok(Some(Matched { track: track.clone(), proposal: None }));
+            }
             choose(
                 i,
                 &songs[i].title,
@@ -351,19 +372,19 @@ pub fn match_playlist_with_preview(
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
-    match_with_recordings(catalog, songs, &[], progress, preview)
+    match_with_recordings(catalog, songs, None, progress, preview)
 }
 
-pub fn match_apple_album(
-    catalog: &Catalog, album: &super::playlist::AppleAlbum,
+pub fn match_album(
+    catalog: &Catalog, album: &super::playlist::ImportAlbum,
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
-    match_with_recordings(catalog, &album.songs, &album.recordings, progress, preview)
+    match_with_recordings(catalog, &album.songs, Some(album), progress, preview)
 }
 
 fn match_with_recordings(
-    catalog: &Catalog, songs: &[(String, String)], recordings: &[Option<Track>],
+    catalog: &Catalog, songs: &[(String, String)], album: Option<&super::playlist::ImportAlbum>,
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
@@ -372,14 +393,14 @@ fn match_with_recordings(
     let unique: Vec<_> = songs
         .iter()
         .enumerate()
-        .filter(|(_, pair)| !recordings.is_empty() || keys.insert(*pair))
+        .filter(|(_, pair)| album.is_some() || keys.insert(*pair))
         .collect();
     drop(keys);
     ordered(
         unique.len(),
         |i, cancelled| {
             let (position, (title, artist)) = unique[i];
-            if let Some(Some(track)) = recordings.get(position) {
+            if let Some(track) = album.and_then(|a| a.recordings[position].as_ref()) {
                 if position < 3 { preview(position, track); }
                 return Ok(Some(Matched { track: track.clone(), proposal: None }));
             }
@@ -394,7 +415,10 @@ fn match_with_recordings(
                         Instant::now() + Duration::from_secs(18),
                         &mut *inspect,
                     ) {
-                        Ok(track) => return Ok(track),
+                        Ok(track) => return Ok(track.filter(|t| album.is_none_or(|a| {
+                            let ms = a.durations[position];
+                            ms <= 0. || (t.duration_ms - ms).abs() <= 4000.
+                        }))),
                         Err(e) if e.contains("429") => {
                             if attempt == 4 {
                                 return Err(LIMITED);

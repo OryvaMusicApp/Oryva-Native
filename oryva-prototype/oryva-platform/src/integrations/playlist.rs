@@ -16,15 +16,15 @@ const FAILED: &str = "Failed to import playlist";
 const LIMIT: u64 = 12 * 1024 * 1024;
 type Songs = Vec<(String, String)>;
 
-pub struct AppleAlbum {
+pub struct ImportAlbum {
     pub title: String,
     pub songs: Songs,
     pub recordings: Vec<Option<Track>>,
-    durations: Vec<f64>,
+    pub(super) durations: Vec<f64>,
     artist: String,
 }
 
-impl AppleAlbum {
+impl ImportAlbum {
     fn from_lookup(data: &Value, id: u64, art: &mut Artwork) -> Option<Self> {
         let album = rows(&data["results"]).find(|r| r["collectionId"] == id && r["wrapperType"] == "collection")?;
         let mut tracks: Vec<_> = rows(&data["results"])
@@ -47,10 +47,10 @@ impl AppleAlbum {
     fn match_release(&mut self, candidates: Vec<Track>) {
         let mut used: HashSet<_> = self.recordings.iter().flatten().map(|t| t.id.clone()).collect();
         for (i, (title, credits)) in self.songs.iter().enumerate() {
-            if self.recordings[i].is_some() { continue; }
+            if self.recordings[i].is_some() || self.durations[i] <= 0. { continue; }
             // Apple puts guests in the artist field. Other services often put
             // them in the title. Preserve numbered parts, live and remix tags.
-            let lead = credits.split([',', '&']).next().unwrap_or("").trim();
+            let lead = credits.split(',').next().unwrap_or("").split(" & ").next().unwrap_or("").trim();
             if let Some(track) = candidates.iter().find(|t| !used.contains(&t.id)
                 && crate::chart_match::album_match(title, lead, self.durations[i], t)) {
                 used.insert(track.id.clone());
@@ -58,12 +58,62 @@ impl AppleAlbum {
             }
         }
     }
+
+    pub(super) fn resolve(&mut self, catalog: &crate::catalog::Catalog, cancelled: impl Fn() -> bool) {
+        use oryva_core::catalog::{DetailKind, Details, SearchResult};
+        let query = format!("{} {}", self.artist, self.title);
+        if cancelled() { return; }
+        let hits = catalog.search_typed_collections(&query, "album").unwrap_or_default();
+        let key = crate::chart_match::normalize(&self.title);
+        let same_release = |title: &str| {
+            let name = crate::chart_match::normalize(title);
+            name == key || matches!(name.strip_prefix(&key), Some(" deluxe" | " deluxe version" | " deluxe edition" | " expanded edition"))
+        };
+        let mut ids: Vec<_> = hits.into_iter().filter_map(|hit| match hit {
+            SearchResult::Album(hit) if same_release(&hit.title) => Some(hit.id),
+            _ => None,
+        }).take(3).collect();
+        for i in 0..4 {
+            let Some(id) = ids.get(i) else { break };
+            if cancelled() { return; }
+            let details = if let Some((details, editions)) = catalog.album_with_editions(id, true) {
+                for edition in editions {
+                    if same_release(&edition.title) && !ids.contains(&edition.id) { ids.push(edition.id); }
+                }
+                details
+            } else if let Ok(Details::Album(details)) = catalog.details(DetailKind::Album, id) {
+                details
+            } else { continue };
+            if !same_release(&details.album.title) { continue; }
+            self.match_release(details.tracks.into_iter().map(|t| catalog.oryva_track(t.track)).collect());
+            if self.recordings.iter().all(Option::is_some) { break; }
+        }
+    }
+
+    pub(super) fn new(title: String, artist: String, songs: Songs, durations: Vec<f64>) -> Self {
+        Self { title, artist, recordings: vec![None; songs.len()], songs, durations }
+    }
 }
 
 #[derive(Default)]
 pub struct Artwork {
     pub cover: String,
     pub previews: HashMap<(String, String), String>,
+    album_artist: String,
+    timings: HashMap<(String, String), f64>,
+}
+
+impl Artwork {
+    pub fn resolve_album(&self, catalog: &crate::catalog::Catalog, title: &str, songs: &Songs,
+        cancelled: impl Fn() -> bool) -> Option<ImportAlbum> {
+        if self.album_artist.is_empty() || self.timings.is_empty() { return None; }
+        // Authenticated Spotify results may differ from the embed's preview.
+        // Never transfer a duration using only its position.
+        let durations = songs.iter().map(|pair| self.timings.get(pair).copied().unwrap_or_default()).collect();
+        let mut album = ImportAlbum::new(title.into(), self.album_artist.clone(), songs.clone(), durations);
+        album.resolve(catalog, cancelled);
+        Some(album)
+    }
 }
 
 fn image(value: &Value) -> Option<String> {
@@ -173,7 +223,12 @@ pub fn parse(input: &str) -> Option<Playlist> {
             (
                 "Deezer",
                 "deezer",
-                format!("https://api.deezer.com/{}/{id}", if matches!(parts.as_slice(), [.., "track", _]) { "track" } else { "playlist" }),
+                format!("https://api.deezer.com/{}/{id}", match parts.as_slice() {
+                    [.., "track", _] => "track",
+                    [.., "album", _] => "album",
+                    [.., "playlist", _] => "playlist",
+                    _ => return None,
+                }),
             )
         }
         ("on.soundcloud.com", [id]) if safe(id) => (
@@ -390,29 +445,15 @@ impl Playlist {
     }
 
     pub fn apple_album(&self, catalog: &crate::catalog::Catalog, cancelled: impl Fn() -> bool,
-        art: &mut Artwork) -> Option<AppleAlbum> {
-        use oryva_core::catalog::{DetailKind, Details, SearchResult};
+        art: &mut Artwork) -> Option<ImportAlbum> {
         let path = self.endpoint.strip_prefix("https://music.apple.com/")?;
         let (country, id) = path.split_once("/album/")?;
         let id = id.parse::<u64>().ok()?;
         if cancelled() { return None; }
         let url = format!("https://itunes.apple.com/lookup?id={id}&entity=song&country={country}&limit=200");
         let body = Self::fetch(Self::client().ok()?.get(url)).ok()?;
-        let mut album = AppleAlbum::from_lookup(&serde_json::from_str(&body).ok()?, id, art)?;
-        let query = format!("{} {}", album.artist, album.title);
-        if cancelled() { return None; }
-        let hits = catalog.search_typed_collections(&query, "album").unwrap_or_default();
-        let key = crate::chart_match::normalize(&album.title);
-        for hit in hits.into_iter().filter_map(|hit| match hit {
-            SearchResult::Album(hit) if crate::chart_match::normalize(&hit.title) == key => Some(hit),
-            _ => None,
-        }).take(3) {
-            if cancelled() { return None; }
-            let Ok(Details::Album(details)) = catalog.details(DetailKind::Album, &hit.id) else { continue };
-            if crate::chart_match::normalize(&details.album.title) != key { continue; }
-            album.match_release(details.tracks.into_iter().map(|t| catalog.oryva_track(t.track)).collect());
-            if album.recordings.iter().all(Option::is_some) { break; }
-        }
+        let mut album = ImportAlbum::from_lookup(&serde_json::from_str(&body).ok()?, id, art)?;
+        album.resolve(catalog, cancelled);
         Some(album)
     }
 
@@ -502,7 +543,16 @@ impl Playlist {
         let html = Self::fetch(client.get(&self.endpoint))?;
         if self.source == "deezer" {
             let data: Value = serde_json::from_str(&html).map_err(|_| FAILED)?;
-            art.cover = ["picture_xl", "picture_big", "picture_medium", "picture"].iter()
+            if self.endpoint.contains("/album/") {
+                art.album_artist = data["artist"]["name"].as_str().unwrap_or_default().into();
+                for track in rows(&data["tracks"]["data"]) {
+                    if let Some(pair) = song(&track["title"], &track["artist"]["name"])
+                        && let Some(seconds) = track["duration"].as_f64() {
+                        art.timings.insert(pair, seconds * 1000.);
+                    }
+                }
+            }
+            art.cover = ["cover_xl", "cover_big", "cover_medium", "cover", "picture_xl", "picture_big", "picture_medium", "picture"].iter()
                 .find_map(|key| image(&data[key])).unwrap_or_default();
             for t in rows(&data["tracks"]["data"]).take(3) {
                 if let Some(pair) = song(&t["title"], &t["artist"]["name"]) {
@@ -571,9 +621,15 @@ impl Playlist {
                 let tracks: Songs = if self.endpoint.contains("/embed/track/") {
                     vec![spotify_song(title, &entity["subtitle"])?]
                 } else {
+                    if self.endpoint.contains("/embed/album/") {
+                        art.album_artist = entity["subtitle"].as_str().unwrap_or_default().trim().into();
+                    }
                     rows(&entity["trackList"])
                     .filter_map(|t| {
                         let pair = spotify_song(&t["title"], &t["subtitle"])?;
+                        if !art.album_artist.is_empty() && let Some(ms) = t["duration"].as_f64() {
+                            art.timings.insert(pair.clone(), ms);
+                        }
                         art.preview(&pair, t.get("coverArt").unwrap_or(&t["albumOfTrack"]["coverArt"]));
                         Some(pair)
                     })
@@ -1191,6 +1247,49 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "read-only public Spotify, Deezer and YouTube Music metadata"]
+    fn live_public_album_imports() {
+        let catalog = crate::catalog::Catalog::new().unwrap();
+        for (link, count) in [("deezer.com/us/album/302127", 14),
+            ("open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy", 18)] {
+            let list = parse(link).unwrap();
+            let mut art = Artwork::default();
+            let (title, songs) = list.read_with_art(|| false, &mut art).unwrap();
+            assert_eq!(songs.len(), count);
+            let album = art.resolve_album(&catalog, &title, &songs, || false).unwrap();
+            let missing: Vec<_> = album.recordings.iter().enumerate()
+                .filter_map(|(i, t)| t.is_none().then_some(i+1)).collect();
+            eprintln!("{link}: {title}, missing before individual search: {missing:?}");
+            let result = crate::integrations::yandex_import::match_album(&catalog, &album, |_, _| true, |_, _| {}).unwrap();
+            let ids: HashSet<_> = result.iter().filter(|t| t.proposal.is_none()).map(|r| &r.track.id).collect();
+            eprintln!("{}: {}/{} confirmed", list.name, ids.len(), count);
+            // Spotify also lists two bonus remixes absent from the 16-song
+            // deluxe edition. Never fill these with the original recordings.
+            let required = if list.source == "spotify" { 16 } else { count };
+            assert!(ids.len() >= required);
+            assert!(album.recordings[..required].iter().all(Option::is_some));
+            for row in result.iter().filter(|r| r.proposal.is_none()).skip(required) {
+                assert!(songs[required..].iter().zip(&album.durations[required..]).any(|((name, _), ms)|
+                    crate::chart_match::album_match(name, "Pitbull", *ms, &row.track)));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only public YouTube Music recording lookup"]
+    fn live_playlist_recording_duration() {
+        let catalog = crate::catalog::Catalog::new().unwrap();
+        let tracks = catalog.recording_candidates("Daft Punk One More Time", "track", "One More Time", "Daft Punk").unwrap();
+        assert!(tracks.iter().any(|t| t.title == "One More Time" && (t.duration_ms - 320000.).abs() <= 4000.));
+    }
+
+    #[test]
+    fn deezer_album_is_not_a_playlist() {
+        assert_eq!(parse("deezer.com/us/album/302127").unwrap().endpoint, "https://api.deezer.com/album/302127");
+        assert!(parse("deezer.com/artist/302127").is_none());
+    }
+
+    #[test]
     #[ignore = "read-only public Apple Music and YouTube Music album check"]
     fn live_apple_score() {
         let link = parse("https://music.apple.com/us/album/grand-theft-auto-vi-original-score/6844984231?l=ru").unwrap();
@@ -1200,7 +1299,7 @@ mod tests {
         let missing: Vec<_> = album.recordings.iter().enumerate()
             .filter_map(|(i, t)| t.is_none().then_some(i + 1)).collect();
         assert!(missing.is_empty(), "unmatched positions: {missing:?}");
-        let rows = crate::integrations::yandex_import::match_apple_album(&catalog, &album, |_, _| true, |_, _| {}).unwrap();
+        let rows = crate::integrations::yandex_import::match_album(&catalog, &album, |_, _| true, |_, _| {}).unwrap();
         assert_eq!(rows.iter().map(|r| &r.track.id).collect::<HashSet<_>>().len(), 51);
         assert!(rows.iter().zip(&album.recordings).all(|(row, t)| row.track.id == t.as_ref().unwrap().id && row.proposal.is_none()));
     }
@@ -1212,7 +1311,7 @@ mod tests {
             {"collectionId":1,"kind":"song","trackNumber":2,"trackName":"Finale (II)","artistName":"A","trackTimeMillis":120000},
             {"collectionId":1,"kind":"song","trackNumber":1,"trackName":"Finale (I)","artistName":"A","trackTimeMillis":120000}
         ]});
-        let mut album = AppleAlbum::from_lookup(&data, 1, &mut Artwork::default()).unwrap();
+        let mut album = ImportAlbum::from_lookup(&data, 1, &mut Artwork::default()).unwrap();
         let track = |id: &str, title: &str, artists: &str, duration_ms| Track {
             id: id.into(), title: title.into(), artists: artists.into(), duration_ms, ..Default::default()
         };

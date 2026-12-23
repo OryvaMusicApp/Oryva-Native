@@ -627,6 +627,10 @@ impl Catalog {
     }
 
     pub(in crate::catalog) fn music_album(&self, id: &str) -> Option<Details> {
+        self.album_with_editions(id, false).map(|(album, _)| Details::Album(album))
+    }
+
+    pub(crate) fn album_with_editions(&self, id: &str, include_editions: bool) -> Option<(AlbumDetails, Vec<ArtistRelease>)> {
         if self.oryva.as_str().trim_end_matches('/') != ORYVA_API
             || !valid_id(id)
             || !["MPRE", "MPL", "OLAK"]
@@ -635,7 +639,19 @@ impl Catalog {
         {
             return None;
         }
-        album(id, &self.browse_release(id).ok()?).map(Details::Album)
+        let body = self.browse_release(id).ok()?;
+        let details = album(id, &body)?;
+        let mut editions = Vec::new();
+        if include_editions {
+            walk(&body["contents"], &mut |node| {
+                let shelf = &node["musicCarouselShelfRenderer"];
+                let label = &shelf["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"];
+                if matches!(text(label).as_deref(), Some("Другие версии" | "Other versions" | "Other Versions")) {
+                    editions.extend(release_cards(&shelf["contents"], 0));
+                }
+            });
+        }
+        Some((details, editions))
     }
 
     pub fn release_shelves(&self, id: &str, name: &str) -> Result<(String, Shelves), String> {

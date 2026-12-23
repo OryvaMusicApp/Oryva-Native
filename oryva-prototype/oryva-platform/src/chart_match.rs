@@ -196,6 +196,14 @@ pub(crate) fn review_score(title: &str, artist: &str, track: &Track) -> Option<u
     (overlap >= 67).then_some((overlap / 2) as u32 + quality * 10)
 }
 
+pub(crate) fn same_recording_label(title: &str, artist: &str, track: &Track) -> bool {
+    related_release(title, artist, track) && base_title(title) == base_title(&track.title)
+}
+
+pub(crate) fn related_release(title: &str, artist: &str, track: &Track) -> bool {
+    versions(title) == versions(&track.title) && artist_quality(artist, track) > 0
+}
+
 fn score(title: &str, artist: &str, track: &Track) -> Option<u32> {
     if !is_playable(track) || versions(title) != versions(&track.title) { return None; }
     let quality = artist_quality(artist, track);

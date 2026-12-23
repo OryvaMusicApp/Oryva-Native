@@ -75,6 +75,9 @@ impl Catalog {
             &[("q", query), ("hl", "ru")],
         )?;
         let data = initial_data(&html, "search").ok_or("Music search unavailable")?;
+        if kind == "recording" {
+            return Ok(super::map_rows(&data, true));
+        }
         Ok(search_items(&data, kind))
     }
 

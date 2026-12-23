@@ -892,7 +892,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             }
                             if source == "apple" && let Some(album) = playlist.apple_album(catalog, cancelled, &mut art) {
                                 show(&album.title, album.songs.iter().take(3).cloned().collect(), &art);
-                                let tracks = oryva_platform::integrations::yandex_import::match_apple_album(
+                                let tracks = oryva_platform::integrations::yandex_import::match_album(
                                     catalog, &album, progress, cover)?;
                                 if tracks.is_empty() { return Err("No matching tracks found"); }
                                 let mut review = Review::matched(album.title, album.songs.len(), source, false, tracks);
@@ -954,8 +954,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             catalog.ok_or("Sign in to your Oryva account to import tracks.")?;
                         let total = songs.len();
                         show(&title, songs.iter().take(3).cloned().collect(), &art);
-                        let tracks = oryva_platform::integrations::yandex_import::match_playlist_with_preview(
-                            &catalog, &songs, progress, cover)?;
+                        let tracks = if let Some(album) = art.resolve_album(&catalog, &title, &songs, cancelled) {
+                            oryva_platform::integrations::yandex_import::match_album(&catalog, &album, progress, cover)?
+                        } else {
+                            oryva_platform::integrations::yandex_import::match_playlist_with_preview(
+                                &catalog, &songs, progress, cover)?
+                        };
                         if tracks.is_empty() {
                             return Err("No matching tracks found");
                         }
