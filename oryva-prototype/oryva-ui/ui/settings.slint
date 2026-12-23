@@ -620,8 +620,8 @@ component ServiceCard inherits Rectangle {
     in property <bool> link;
     in property <bool> yandex;
     in property <bool> youtube;
-    private property <bool> stacked: root.yandex ? self.width - 28px < 480px
-        : root.youtube && self.width - 28px < 210px + 16px + actions.preferred-width;
+    private property <bool> stacked: root.yandex || root.link ? self.width - 28px < 480px
+        : self.width - 28px < 210px + 16px + actions.preferred-width;
     height: 92px + (self.stacked ? 16px + actions.height : 0px);
     border-radius: 16px; background: root.youtube ? Theme.foreground.transparentize(0.93) : Theme.ink.transparentize(0.91);
     HorizontalLayout {
@@ -648,7 +648,7 @@ component ServiceCard inherits Rectangle {
         }
     }
     actions := HorizontalLayout {
-        width: root.stacked && root.yandex ? parent.width - 28px : self.preferred-width;
+        width: root.stacked && (root.yandex || root.link) ? parent.width - 28px : self.preferred-width;
         height: self.preferred-height;
         x: parent.width - self.width - 14px;
         y: root.stacked ? 94px : (92px - self.height) / 2;
@@ -928,8 +928,8 @@ component ProviderSettings inherits VerticalLayout {
         logo: @image-url("icons/spotify.svg"); tint: #1ed760;
         title: "Exportify CSV"; subtitle: "exportify.app ↗"; link: true;
         ActionButton {
-            width: 132px; label: Language.t("Import") + " CSV";
-            enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
+            horizontal-stretch: 1; preferred-width: 132px; height: 42px; label: Language.t("Import") + " CSV";
+            enabled: !Settings.import-busy && !Settings.import-ready;
             clicked => { Settings.import-tracks(false, ""); }
         }
     }

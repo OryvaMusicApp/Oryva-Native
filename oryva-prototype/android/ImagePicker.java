@@ -33,6 +33,10 @@ public final class ImagePicker extends Fragment {
     }
 
     static byte[] pick(Activity activity) throws Exception {
+        return pick(activity, false);
+    }
+
+    static byte[] pick(Activity activity, boolean csv) throws Exception {
         CompletableFuture<Uri> selection = new CompletableFuture<>();
         activity.runOnUiThread(() -> {
             ImagePicker picker = new ImagePicker();
@@ -41,8 +45,13 @@ public final class ImagePicker extends Fragment {
                 else selection.completeExceptionally(error);
             });
             try {
-                activity.getFragmentManager().beginTransaction().add(picker, "image").commitNow();
-                picker.openGallery();
+                activity.getFragmentManager().beginTransaction().add(picker, csv ? "csv" : "image").commitNow();
+                if (csv) {
+                    picker.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/csv", "text/comma-separated-values",
+                            "text/plain", "application/csv", "application/vnd.ms-excel", "application/octet-stream"}), 1);
+                } else picker.openGallery();
             } catch (RuntimeException error) {
                 selection.completeExceptionally(error);
                 picker.remove();
@@ -55,10 +64,21 @@ public final class ImagePicker extends Fragment {
         try (InputStream input = activity.getContentResolver().openInputStream(uri)) {
             if (input == null) return new byte[0];
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            if (csv) {
+                String key = android.provider.OpenableColumns.DISPLAY_NAME;
+                String name = "Spotify.csv";
+                try (android.database.Cursor cursor = activity.getContentResolver().query(uri, new String[]{key}, null, null, null)) {
+                    if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) name = cursor.getString(0);
+                } catch (RuntimeException ignored) { /* Optional metadata. */ }
+                if (name.length() > 512 || name.indexOf(0) >= 0) name = "Spotify.csv";
+                bytes.write(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                bytes.write(0);
+            }
+            int limit = bytes.size() + (csv ? 16 : 20) * 1024 * 1024;
             byte[] chunk = new byte[16384];
             int n;
             while ((n = input.read(chunk)) != -1) {
-                if (bytes.size() + n > 20 * 1024 * 1024) return new byte[0];
+                if (bytes.size() + n > limit) return csv ? new byte[]{0} : new byte[0];
                 bytes.write(chunk, 0, n);
             }
             return bytes.toByteArray();

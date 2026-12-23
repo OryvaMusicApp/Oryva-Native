@@ -666,6 +666,7 @@ impl State {
 
     fn register_tracks(&mut self, tracks: Vec<Track>) -> Vec<usize> {
         tracks.into_iter().map(|mut track| {
+            track.separate_artists();
             if let Some(&index) = self.remote_indices.get(&track.id) {
                 let old = &self.remote_tracks[&index];
                 if track.id.starts_with("local:") {
@@ -694,7 +695,14 @@ impl State {
                     let needs_cover = old.cover_url.is_empty() && !track.cover_url.is_empty();
                     let old = self.remote_tracks.get_mut(&index).expect("registered track");
                     if old.music_video_type.is_none() { old.music_video_type = track.music_video_type; }
-                    if old.artist_list.is_none() { old.artist_list = track.artist_list; }
+                    if track.artist_list.as_ref().is_some_and(|new| !new.is_empty()
+                        && old.artist_list.as_ref().is_none_or(|prev| prev.len() < new.len()
+                            || prev.len() == new.len() && prev.iter().filter(|a| a.id.is_some()).count()
+                                < new.iter().filter(|a| a.id.is_some()).count())) {
+                        old.artist_list = track.artist_list;
+                        if track.artist_id.is_some() { old.artist_id = track.artist_id; }
+                        if !track.artists.is_empty() { old.artists = track.artists; }
+                    }
                     if old.album.is_none() { old.album = track.album; }
                     if old.duration_ms <= 0. && track.duration_ms > 0. {
                         old.duration_ms = track.duration_ms;

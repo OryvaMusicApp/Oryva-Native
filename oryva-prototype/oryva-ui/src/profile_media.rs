@@ -75,18 +75,27 @@ thread_local! {
 
 #[cfg(target_os = "android")]
 fn pick_android(activity: slint::android::AndroidApp, max_edge: u32) -> (bool, Option<DynamicImage>) {
+    match pick_document(activity, "pickImage") {
+        Ok(None) => (false, None),
+        Ok(Some(bytes)) => (true, decode(bytes, max_edge)),
+        Err(_) => (true, None),
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn pick_document(activity: slint::android::AndroidApp, method: &'static str) -> Result<Option<Vec<u8>>, &'static str> {
     use jni::objects::{JByteArray, JObject, JValue};
     // AndroidApp owns the VM and Activity references for this request.
     let Ok(vm) = (unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) }) else {
-        return (true, None);
+        return Err("File picker unavailable");
     };
     let Ok(mut env) = vm.attach_current_thread() else {
-        return (true, None);
+        return Err("File picker unavailable");
     };
     let object = unsafe { JObject::from_raw(activity.activity_as_ptr().cast()) };
     let result = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
         let app = env.call_method(&object, "getApplication", "()Landroid/app/Application;", &[])?.l()?;
-        let data = env.call_method(app, "pickImage", "(Landroid/app/Activity;)[B",
+        let data = env.call_method(app, method, "(Landroid/app/Activity;)[B",
             &[JValue::Object(&object)])?.l()?;
         if data.is_null() {
             return Ok(None);
@@ -94,11 +103,10 @@ fn pick_android(activity: slint::android::AndroidApp, max_edge: u32) -> (bool, O
         Ok(Some(env.convert_byte_array(JByteArray::from(data))?))
     });
     match result {
-        Ok(None) => (false, None),
-        Ok(Some(bytes)) => (true, decode(bytes, max_edge)),
+        Ok(data) => Ok(data),
         Err(_) => {
             let _ = env.exception_clear();
-            (true, None)
+            Err("Could not read the file")
         }
     }
 }

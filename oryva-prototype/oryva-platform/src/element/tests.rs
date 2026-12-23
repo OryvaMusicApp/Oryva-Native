@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn joined_and_partial_element_credits_are_independent() {
+    for (name, primary) in [("BRANYA, MACAN", None), ("BRANYA", Some("el_artist:42"))] {
+        let song = track(&packed(json!({"id":8,"title":"Пополам","artist":"BRANYA, MACAN",
+            "artists":[{"id":42,"name":name}]}))).unwrap();
+        let credits = song.artist_list.unwrap();
+        assert_eq!(credits.len(), 2);
+        assert_eq!(credits[0].name, "BRANYA");
+        assert_eq!(credits[0].id.as_deref(), primary);
+        assert_eq!(credits[1].name, "MACAN");
+        assert!(credits[1].id.is_none());
+    }
+}
+
+#[test]
 #[ignore = "read-only check of Oryva liked track artwork with linked Element"]
 fn live_oryva_liked_art() {
     let mut account = crate::account::AccountClient::new().ok().unwrap();

@@ -174,7 +174,7 @@ fn track(row: &Value) -> Option<Track> {
             })
             .collect()
     });
-    Some(Track {
+    let mut track = Track {
         id: format!("el:{}", id(&row["id"])?),
         title: row["title"].as_str()?.to_owned(),
         artists,
@@ -203,7 +203,9 @@ fn track(row: &Value) -> Option<Track> {
                 title: title.to_owned(),
             }),
         ..Default::default()
-    })
+    };
+    track.separate_artists();
+    Some(track)
 }
 fn results(response: &Value) -> Result<Vec<Track>, String> {
     let mut ids = std::collections::HashSet::new();

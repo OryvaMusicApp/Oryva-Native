@@ -391,7 +391,7 @@ impl Link {
 
 // Keep just the current CSV row. Exportify supports escaped quotes, quoted
 // line breaks and backslash-escaped commas within individual artist names.
-fn parse(text: &str) -> Result<Vec<(String, String)>, &'static str> {
+fn parse(text: &str) -> Result<Vec<oryva_platform::integrations::yandex_import::Song>, &'static str> {
     let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
     let mut columns = None;
     let mut tracks = Vec::new();
@@ -427,7 +427,7 @@ fn parse(text: &str) -> Result<Vec<(String, String)>, &'static str> {
             }
             break;
         }
-        let Some((uri, title, artists)) = columns else {
+        let Some((uri, title, artists, album, duration)) = columns else {
             let index = |name| {
                 row.iter()
                     .position(|v| v.trim().eq_ignore_ascii_case(name))
@@ -437,6 +437,8 @@ fn parse(text: &str) -> Result<Vec<(String, String)>, &'static str> {
                 index("track uri")?,
                 index("track name")?,
                 index("artist name(s)")?,
+                index("album name").ok(),
+                index("track duration (ms)").ok(),
             ));
             continue;
         };
@@ -447,21 +449,26 @@ fn parse(text: &str) -> Result<Vec<(String, String)>, &'static str> {
         if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
+        let mut credits = Vec::new();
         let mut artist = String::new();
         for ch in get(artists).chars() {
             if ch == ',' {
                 if artist.ends_with('\\') {
                     artist.pop();
                 } else if !artist.trim().is_empty() {
-                    break;
+                    credits.push(artist.trim().to_owned());
+                    artist.clear();
+                    continue;
                 } else {
                     continue;
                 }
             }
             artist.push(ch);
         }
-        if !get(title).is_empty() && !artist.trim().is_empty() && ids.insert(id.to_owned()) {
-            tracks.push((get(title).into(), artist.trim().into()));
+        if !artist.trim().is_empty() { credits.push(artist.trim().to_owned()); }
+        if !get(title).is_empty() && !credits.is_empty() && ids.insert(id.to_owned()) {
+            tracks.push(oryva_platform::integrations::yandex_import::Song::exportify(
+                get(title), credits, album.map(get), duration.and_then(|i| get(i).parse().ok())));
         }
     }
     if tracks.is_empty() {
@@ -482,6 +489,7 @@ struct Review {
 }
 #[derive(Default)]
 struct SaveProgress {
+    csv: bool,
     cover: String,
     id: Option<String>,
     create_attempted: bool,
@@ -497,7 +505,7 @@ struct SaveProgress {
 
 impl Review {
     fn single_link(&self, from_link: bool) -> bool {
-        from_link && self.total == 1 && self.tracks.len() == 1
+        from_link && !self.progress.csv && self.total == 1 && self.tracks.len() == 1
     }
 
     fn save_single(&self, write: impl FnOnce(Write) -> Result<Checkpoint, &'static str>) -> Result<(), &'static str> {
@@ -652,7 +660,7 @@ struct Import {
     saved: Option<String>,
 }
 
-fn pick() -> Result<Option<(String, String)>, &'static str> {
+fn pick(#[cfg(target_os = "android")] activity: Option<slint::android::AndroidApp>) -> Result<Option<(String, String)>, &'static str> {
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
         let Some(path) = rfd::FileDialog::new()
@@ -682,7 +690,19 @@ fn pick() -> Result<Option<(String, String)>, &'static str> {
         }
         Ok(Some((title.chars().take(100).collect(), text)))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let Some(bytes) = crate::profile_media::pick_document(activity.ok_or("File picker unavailable")?, "pickCsv")? else {
+            return Ok(None);
+        };
+        if bytes == [0] { return Err("CSV is too large"); }
+        let (name, body) = std::str::from_utf8(&bytes).map_err(|_| INVALID)?.split_once('\0').ok_or(INVALID)?;
+        if body.len() as u64 > MAX_BYTES { return Err("CSV is too large"); }
+        let title = name.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("csv"))
+            .map_or(name, |(stem, _)| stem).trim();
+        Ok(Some((if title.is_empty() { "Spotify".into() } else { title.chars().take(100).collect() }, body.into())))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
     Err("File picker unavailable")
 }
 
@@ -764,6 +784,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     // Keep the import gate closed while an acknowledged write is in flight.
                     cancelled.store(true, std::sync::atomic::Ordering::Release);
                 } else {
+                    if import.review.as_ref().is_some_and(|review| review.progress.csv) {
+                        ui.global::<crate::App>().set_creating_playlist(false);
+                    }
                     reset(&settings, &mut import);
                 }
             }
@@ -808,9 +831,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 settings.set_import_message("Sign in to your Oryva account to import tracks.".into());
                 return;
             }
-            if !yandex && (link.is_empty() || spotify_likes) && !settings.get_spotify_account().connected {
+            if spotify_likes && !settings.get_spotify_account().connected {
                 reset(&settings, &mut import);
-                settings.set_import_message("Connect Spotify in Settings before importing personal playlists or CSV files.".into());
+                settings.set_import_message("Sign in to import personal playlists.".into());
                 return;
             }
             settings.set_import_message(
@@ -824,6 +847,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 .into(),
             );
             let locale = ui.global::<crate::Language>().get_selected() as usize;
+            #[cfg(target_os = "android")]
+            let activity = crate::profile_media::PICKER_ACTIVITY.with_borrow(Clone::clone);
             let _ = std::thread::Builder::new()
                 .name("oryva-match-import".into())
                 .spawn(move || {
@@ -920,7 +945,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                                 }
                             } else { public };
                             public.map_err(|e| if e == "Sign in to Spotify" {
-                                "Connect Spotify in Settings before importing personal playlists or CSV files."
+                                "Sign in to import personal playlists."
                             } else { e })?
                         } else if yandex {
                             let (commands, owner) =
@@ -945,10 +970,18 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             let (total, songs) = access.yandex_likes(cancelled)?;
                             return match_yandex("Music from Yandex".into(), total, songs, true, art);
                         } else {
-                            let Some((title, text)) = pick()? else {
+                            let Some((title, text)) = pick(#[cfg(target_os = "android")] activity)? else {
                                 return Err("");
                             };
-                            (title, parse(&text)?)
+                            if cancelled() { return Err(""); }
+                            let songs = parse(&text)?;
+                            show(&title, songs.iter().take(3).map(|s| s.preview()).collect(), &art);
+                            let tracks = oryva_platform::integrations::yandex_import::match_exportify(
+                                catalog.as_ref().ok_or("Could not reach the Oryva catalog")?, &songs, progress, cover)?;
+                            if tracks.is_empty() { return Err("No matching tracks found"); }
+                            let mut review = Review::matched(title, songs.len(), "spotify", false, tracks);
+                            review.progress.csv = true;
+                            return Ok(review);
                         };
                         let catalog =
                             catalog.ok_or("Sign in to your Oryva account to import tracks.")?;
@@ -1474,6 +1507,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             }
             Ok(ResultState::Review(review)) => {
                 reset(&settings, &mut import);
+                if review.progress.csv {
+                    settings.set_import_from_link(true);
+                    ui.global::<crate::Shell>().set_settings_open(false);
+                    ui.global::<crate::Auth>().set_message("".into());
+                    ui.global::<crate::App>().set_creating_playlist(true);
+                }
                 preview(&settings, &mut state.borrow_mut(), &review);
                 let choices = review.proposals.iter().map(|(index, proposal)| {
                     let track = &review.tracks[*index];
@@ -1532,6 +1571,9 @@ fn single_link_only_likes_the_selected_track() {
     }]);
     assert!(review.single_link(true));
     assert!(!review.single_link(false));
+    review.progress.csv = true;
+    assert!(!review.single_link(true), "a one-track CSV still creates a playlist");
+    review.progress.csv = false;
     review.save_single(|step| {
         assert!(matches!(step, Write::Like(track) if track.id == "fixture"));
         Ok(Checkpoint::default())
@@ -1720,10 +1762,11 @@ fn import_lost_create_reply_rechecks_the_same_operation_and_resumes_prefix() {
 #[test]
 fn exportify_quotes_ids_and_artist_separators() {
     let text = "\u{feff}Artist Name(s),Track Name,Track URI\r\n\"A\\, B,C\",\"One \"\"Two\"\"\nThree\",spotify:track:12X\r\nbad,no,spotify:episode:xyz";
-    assert_eq!(
-        parse(text).unwrap(),
-        [("One \"Two\"\nThree".to_owned(), "A, B".to_owned())]
-    );
+    let rows = parse(text).unwrap();
+    assert_eq!(rows.len(), 1);
+    let (title, artists) = rows[0].identity();
+    assert_eq!(title, "One \"Two\"\nThree");
+    assert_eq!(artists, ["A, B", "C"]);
     assert!(parse(&format!("{text}\n\"unterminated")).is_err());
     assert!(parse("artist,title\nx,y").is_err());
     assert_eq!(parse(&format!("{text}\r\nИсполнитель,Дубль,spotify:track:12X")).unwrap().len(), 1);

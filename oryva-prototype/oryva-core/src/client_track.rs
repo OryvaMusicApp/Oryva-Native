@@ -60,6 +60,33 @@ pub struct Track {
     pub recommended: Option<bool>,
 }
 
+impl Track {
+    /// Some providers send one joined credit, or only the first artist in
+    /// the structured list. Never assign that artist's ID to a collaborator.
+    pub fn separate_artists(&mut self) {
+        let list = self.artist_list.as_deref().unwrap_or_default();
+        if list.len() > 1 { return; }
+        let first = list.first();
+        let name = first.map(|a| a.name.trim()).unwrap_or_default();
+        let label = if name.contains(',') { name } else { self.artists.trim() };
+        if !label.contains(',') { return; }
+        let mut credits = Vec::new();
+        for part in label.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let primary = credits.is_empty();
+            let id = if !name.is_empty() && !name.contains(',') {
+                (name.to_lowercase() == part.to_lowercase()).then(|| first.and_then(|a| a.id.clone())
+                    .or_else(|| if primary { self.artist_id.clone() } else { None })).flatten()
+            } else if primary && !name.contains(',') { self.artist_id.clone() } else { None };
+            credits.push(ArtistCredit { id, name: part.into() });
+        }
+        if credits.len() < 2 { return; }
+        if !name.is_empty() && !name.contains(',') && !credits.iter().any(|c| c.name.to_lowercase() == name.to_lowercase()) { return; }
+        self.artist_id.clone_from(&credits[0].id);
+        self.artists = credits.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+        self.artist_list = Some(credits);
+    }
+}
+
 impl From<crate::catalog::Track> for Track {
     fn from(track: crate::catalog::Track) -> Self {
         let artist_list: Vec<_> = track.artists.into_iter().map(|artist| ArtistCredit {
@@ -72,7 +99,7 @@ impl From<crate::catalog::Track> for Track {
             id: track.id,
             title: track.title,
             artists,
-            artist_id: artist_list.iter().find_map(|artist| artist.id.clone()),
+            artist_id: artist_list.first().and_then(|artist| artist.id.clone()),
             artist_list: (!artist_list.is_empty()).then_some(artist_list),
             cover_url: track.cover.map_or_else(String::new, |cover| cover.url),
             duration_ms: track.duration_ms,

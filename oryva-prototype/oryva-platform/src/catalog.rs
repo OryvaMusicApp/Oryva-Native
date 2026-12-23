@@ -943,7 +943,7 @@ impl Catalog {
         self.search_recording(title, artist, deadline, |_| {})
     }
 
-    pub(crate) fn recording_candidates(&self, query: &str, kind: &str, title: &str, artist: &str) -> Result<Vec<Track>, String> {
+    pub fn recording_candidates(&self, query: &str, kind: &str, title: &str, artist: &str) -> Result<Vec<Track>, String> {
         if kind == "track" && self.oryva.as_str().trim_end_matches('/') == ORYVA_API {
             match self.public_music_search(query, "recording") {
                 Ok(items) => {

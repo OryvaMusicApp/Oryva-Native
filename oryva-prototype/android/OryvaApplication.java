@@ -16,6 +16,10 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class OryvaApplication extends Application {
+    public byte[] pickCsv(android.app.Activity activity) throws Exception {
+        return ImagePicker.pick(activity, true);
+    }
+
     public byte[] pickImage(android.app.Activity activity) throws Exception {
         return ImagePicker.pick(activity);
     }

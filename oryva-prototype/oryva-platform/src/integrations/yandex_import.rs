@@ -151,6 +151,10 @@ impl RecordingIndex {
 }
 
 impl Song {
+    pub fn exportify(title: &str, artists: Vec<String>, album: Option<&str>, duration: Option<f64>) -> Self {
+        Self { title: title.into(), artists, album: album.filter(|s| !s.is_empty()).map(str::to_owned),
+            duration: duration.filter(|ms| ms.is_finite() && *ms > 0.) }
+    }
     pub fn preview(&self) -> (String, String) {
         (self.title.clone(), self.artists.join(", "))
     }
@@ -311,11 +315,8 @@ pub fn match_songs(
     match_songs_with_preview(catalog, songs, progress, |_, _| {})
 }
 
-pub fn match_songs_with_preview(
-    catalog: &Catalog, songs: &[Song],
-    progress: impl Fn(usize, usize) -> bool + Sync,
-    preview: impl Fn(usize, &Track) + Sync,
-) -> Result<Vec<Matched>, &'static str> {
+fn grouped_recordings(catalog: &Catalog, songs: &[Song], progress: &impl Fn(usize, usize) -> bool)
+    -> Result<HashMap<usize, Track>, &'static str> {
     let mut groups = HashMap::<(&str, &str), Vec<usize>>::new();
     for (i, song) in songs.iter().enumerate() {
         if let (Some(album), Some(artist), Some(_)) = (song.album.as_deref(), song.artists.first(), song.duration)
@@ -334,17 +335,24 @@ pub fn match_songs_with_preview(
             positions.iter().map(|&i| songs[i].duration.unwrap_or_default()).collect());
         album.resolve(catalog, cancelled);
         for (i, track) in positions.into_iter().zip(album.recordings) {
-            if let Some(track) = track.and_then(|t| songs[i].approve(std::iter::once(t))) {
-                matched.insert(i, track);
-            }
+            if let Some(track) = track { matched.insert(i, track); }
         }
     }
+    Ok(matched)
+}
+
+pub fn match_songs_with_preview(
+    catalog: &Catalog, songs: &[Song],
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
+    let matched = grouped_recordings(catalog, songs, &progress)?;
     ordered(
         songs.len(),
         |i, cancel| {
-            if let Some(track) = matched.get(&i) {
-                if i < 3 { preview(i, track); }
-                return Ok(Some(Matched { track: track.clone(), proposal: None }));
+            if let Some(track) = matched.get(&i).and_then(|t| songs[i].approve(std::iter::once(t.clone()))) {
+                if i < 3 { preview(i, &track); }
+                return Ok(Some(Matched { track, proposal: None }));
             }
             choose(
                 i,
@@ -357,6 +365,19 @@ pub fn match_songs_with_preview(
         },
         progress,
     )
+}
+
+pub fn match_exportify(
+    catalog: &Catalog, songs: &[Song],
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
+    let mut album = super::playlist::ImportAlbum::new(String::new(), String::new(),
+        songs.iter().map(Song::preview).collect(), songs.iter().map(|s| s.duration.unwrap_or_default()).collect());
+    for (i, track) in grouped_recordings(catalog, songs, &progress)? {
+        album.recordings[i] = Some(track);
+    }
+    match_album(catalog, &album, progress, preview)
 }
 
 pub fn match_playlist(

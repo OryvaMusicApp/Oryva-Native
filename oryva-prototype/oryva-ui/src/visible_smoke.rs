@@ -3457,10 +3457,7 @@ mod menu_tests {
         ui.global::<Auth>().set_locked(false);
         let app = ui.global::<App>();
         app.set_now_index(0);
-        let shuffle = Rc::new(Cell::new(0));
-        let repeat = Rc::new(Cell::new(0));
-        app.on_toggle_shuffle({ let n = shuffle.clone(); move || n.set(n.get() + 1) });
-        app.on_cycle_repeat({ let n = repeat.clone(); move || n.set(n.get() + 1) });
+        use oryva_core::{playback_queue::PlaybackQueue, models::RepeatMode};
         window.set_size(PhysicalSize::new(390, 800));
         ui.show().unwrap();
         app.set_fullscreen_player(true);
@@ -3471,15 +3468,37 @@ mod menu_tests {
             let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
             let y = bounds[1] + bounds[3] + 24. + 97. + 28.;
             let center = w as f32 / 2.;
-            shuffle.set(0);
-            repeat.set(0);
+            let queue = Rc::new(RefCell::new(PlaybackQueue::default()));
+            app.set_shuffle(false);
+            app.set_repeat(0);
+            app.on_toggle_shuffle({
+                let weak = ui.as_weak();
+                let queue = queue.clone();
+                move || {
+                    let mut q = queue.borrow_mut();
+                    let enabled = !q.is_shuffled();
+                    q.set_shuffle(enabled, |_| 0);
+                    weak.upgrade().unwrap().global::<App>().set_shuffle(q.is_shuffled());
+                }
+            });
+            app.on_cycle_repeat({
+                let weak = ui.as_weak();
+                move || {
+                    let mode = queue.borrow_mut().cycle_repeat();
+                    weak.upgrade().unwrap().global::<App>().set_repeat(match mode {
+                        RepeatMode::Off => 0, RepeatMode::All => 1, RepeatMode::One => 2,
+                    });
+                }
+            });
             for i in 1..=3 {
                 click(window, center - 114., y);
                 click(window, center + 114., y);
-                assert_eq!((shuffle.get(), repeat.get()), (i, i), "{w}x{h} at y={y}");
-                app.set_shuffle(i % 2 == 1);
-                app.set_repeat(i % 3);
-                clock.settled_frame(&ui);
+                assert_eq!((app.get_shuffle(), app.get_repeat()), (i % 2 == 1, i % 3), "{w}x{h} at y={y}");
+                let frame = clock.settled_frame(&ui);
+                for (x, active) in [(center - 114., i % 2 == 1), (center + 114., i % 3 != 0)] {
+                    let p = frame.as_slice()[(y as usize - 17) * w as usize + x as usize];
+                    assert_eq!(p.r > 240 && p.g > 240 && p.b > 240, active, "{w}x{h} x={x} y={y} {p:?}");
+                }
             }
         }
         ui.hide().unwrap();
@@ -3543,8 +3562,14 @@ mod menu_tests {
         clock.settled_frame(&ui);
         clock.settled_frame(&ui);
         let grip = 390. - 18. - 24.;
-        let playing = 800. * 0.18 + 84. + 68. + 24. + 34.;
+        let playing = 800. * 0.18 + 84. + 24. + 34.;
         let next = playing + 68. + 28.;
+        let selected = Rc::new(Cell::new(-1));
+        app.on_play_queue_row({ let selected = selected.clone(); move |pos| selected.set(pos) });
+        click(window, 110., playing);
+        assert_eq!(selected.get(), 1);
+        click(window, 110., next);
+        assert_eq!(selected.get(), 2);
         click(window, grip, playing);
         assert_eq!(app.get_queue_context_position(), -1);
         drag(window, grip, playing, next);
@@ -3605,6 +3630,43 @@ mod menu_tests {
             drag(ui.window(), 1114., row_y, row_y + row_height);
             assert_eq!(moved.get(), (after_drag, after_drag + 1));
         }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn element_collaborators_open_separately_on_rows_and_cards() {
+        use oryva_core::client_track::{ArtistCredit, Track};
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 900));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(9);
+        app.set_detail(crate::CollectionRow { kind: 3, title: "BRANYA".into(), ..Default::default() });
+        app.set_detail_ready(true);
+        let song = Track {
+            id: "el:10".into(), artists: "BRANYA, MACAN".into(),
+            artist_list: Some(vec![ArtistCredit { name: "BRANYA, MACAN".into(), id: Some("el_artist:1".into()) }]),
+            ..Default::default()
+        };
+        let row = crate::TrackRow {
+            title: "Пополам".into(), artists: song.artists.as_str().into(), origin: crate::TrackOrigin::Element,
+            credits: crate::collections::card_credits(&song), ..Default::default()
+        };
+        let tracks = slint::ModelRc::new(slint::VecModel::from(vec![row]));
+        app.set_detail_tracks(tracks.clone());
+        app.set_artist_saved(tracks);
+        app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from(vec![0])));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        app.on_open_collection({ let opened = opened.clone(); move |row| opened.borrow_mut().push(row.title.to_string()) });
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        for (x, y) in [(115.,403.), (180.,403.), (48.,719.), (113.,719.)] {
+            click(ui.window(), x, y);
+        }
+        assert_eq!(*opened.borrow(), ["BRANYA", "MACAN", "BRANYA", "MACAN"]);
         ui.hide().unwrap();
     }
 
