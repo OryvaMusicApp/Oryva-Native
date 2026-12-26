@@ -1857,6 +1857,13 @@ impl Desktop {
         let catalog = self.catalog.clone();
         let account = self.account_commands.clone().zip(self.player_owner.clone());
         let account_first = self.youtube_account_first(&id);
+        let element_backup = if session != 0 && recovery.is_none()
+            && (oryva_platform::catalog::youtube_video_id(&id).is_some()
+                || oryva_platform::catalog::soundcloud_track_id(&id).is_some()) {
+            catalog.as_ref().zip(self.player_owner.as_ref())
+                .filter(|(catalog, _)| catalog.element.connected())
+                .map(|(catalog, owner)| (catalog.element.clone(), owner.clone(), catalog.element.epoch()))
+        } else { None };
         let cache = self.audio_cache.as_ref().map(|cache| cache.for_track(&track));
         let downloads = self.downloads.clone();
         // Native playback reads the current vault grant in youtube_account_stream.
@@ -1934,7 +1941,7 @@ impl Desktop {
                         let resolved = if session == 0 {
                             catalog.prefetch_track_audio_with_progress(&track, quality, &flag, &worker_progress)
                         } else {
-                            resolve_audio(catalog, track, quality, account, recovery, flag.clone(), worker_progress.clone())
+                            resolve_audio(catalog, track.clone(), quality, account, recovery, flag.clone(), worker_progress.clone())
                         };
                         resolved.map(|(audio, retrieved_quality)| {
                             store_quality = Some(retrieved_quality);
@@ -1950,7 +1957,19 @@ impl Desktop {
                         .filter(|candidate| *candidate != quality)
                         .find_map(|candidate| cache.get_playable(&id, candidate))
                 });
-                fallback.ok_or(error)
+                if let Some(audio) = fallback { return Ok(audio); }
+                if let Some((element, owner, epoch)) = element_backup
+                    && !rate_limited(&error) && !flag.load(Ordering::Relaxed)
+                    && (error.contains("SoundCloud has no supported clear")
+                        || error.contains("Invidious audio: HTTP 5")
+                        || error.contains("Invidious audio: request timed out"))
+                    && let Some(audio) = element.matching_audio(&owner, epoch, &track, &flag) {
+                    // Keep the queue identity; never cache a linked stream as
+                    // an unauthenticated file under the original provider ID.
+                    playback_debug(format_args!("stage=resolver_winner source=Element"));
+                    return Ok(audio);
+                }
+                Err(error)
             });
             if flag.load(Ordering::Relaxed) {
                 let _ = sender.send(Err("Audio load cancelled".into()));

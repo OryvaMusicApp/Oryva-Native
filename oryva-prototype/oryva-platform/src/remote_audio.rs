@@ -198,7 +198,7 @@ impl RemoteAudio {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return Err("Remote audio probe timed out".into()); }
             let open_ended = continuous && matches!(mode, RangeMode::Header);
-            let mut response = if open_ended {
+            let response = if open_ended {
                 // In particular, a prefetched response may sit unused for the
                 // rest of the preceding song. The client bounds individual I/O.
                 let request = client.get(url.clone()).header(USER_AGENT, user_agent)
@@ -218,40 +218,57 @@ impl RemoteAudio {
             };
             if let Some((end, length)) = interval {
                 let mode = if open_ended && response.status().as_u16() == 200 { RangeMode::Whole } else { mode };
-                let next = (end + 1).min(STARTUP_BYTES);
-                let mut prefix = vec![0; next as usize];
-                let mut left = prefix.as_mut_slice();
-                while !left.is_empty() {
-                    if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
-                    if Instant::now() >= deadline { return Err("Remote audio probe timed out".into()); }
-                    let Ok(n @ 1..) = response.read(left) else {
-                        return Err("Remote audio probe did not return the promised bytes".into());
-                    };
-                    left = &mut left[n..];
-                }
-                if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
-                if Instant::now() >= deadline { return Err("Remote audio probe timed out".into()); }
-                if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
-                let mut cached = RangeCache::new();
-                if let Some(cache) = cached.as_mut() {
-                    if cache.record(0, &prefix).is_err() {
-                        cached = None;
-                    } else if next <= end {
-                        // Do not drain a speculative selection. The decoder and
-                        // its read-ahead worker share this response on demand.
-                        cache.continuation = Some(Arc::new(Mutex::new(BlockResponse {
-                            response: Box::new(response), next, end,
-                        })));
-                    }
-                }
-                crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={} continuous={}", prefix.len(), cached.is_some(), next <= end));
-                return Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(cached)),
-                    refusal: Default::default(), expired_read: Default::default(), denied_read: Default::default(),
-                    transfer_failed: Default::default() });
+                return Self::from_response(client, url, user_agent, response, mode, end, length,
+                    || cancelled.load(Ordering::Relaxed), deadline);
             }
             if open_ended || response.status().as_u16() != 200 || length_hint.is_none() { break; }
         }
         Err("Remote audio source does not support verified byte ranges".into())
+    }
+
+    // Keep the accepted 200 body. Reopening the URL to probe it would throw
+    // away the first bytes and may yield a different upstream response.
+    pub(crate) fn from_relay(client: Client, url: Url, response: Response,
+        cancelled: impl Fn() -> bool, deadline: Instant) -> Result<Self, String> {
+        let (end, length) = initial_range(&response, None)
+            .filter(|_| response.status().as_u16() == 200)
+            .ok_or("Invalid relay audio length")?;
+        Self::from_response(client, url, "Oryva/1.8 (native)", response, RangeMode::Whole,
+            end, length, cancelled, deadline)
+    }
+
+    fn from_response(client: Client, url: Url, user_agent: &'static str, mut response: Response,
+        mode: RangeMode, end: u64, length: u64, cancelled: impl Fn() -> bool,
+        deadline: Instant) -> Result<Self, String> {
+        let next = (end + 1).min(STARTUP_BYTES);
+        let mut prefix = vec![0; next as usize];
+        let mut left = prefix.as_mut_slice();
+        while !left.is_empty() {
+            if cancelled() { return Err("Audio load cancelled".into()); }
+            if Instant::now() >= deadline { return Err("Remote audio probe timed out".into()); }
+            let Ok(n @ 1..) = response.read(left) else {
+                return Err("Remote audio probe did not return the promised bytes".into());
+            };
+            left = &mut left[n..];
+        }
+        if cancelled() { return Err("Audio load cancelled".into()); }
+        if Instant::now() >= deadline { return Err("Remote audio probe timed out".into()); }
+        if prefix.starts_with(b"<") || prefix.starts_with(b"{") { return Err("Remote audio returned an error document".into()); }
+        let mut cached = RangeCache::new();
+        if let Some(cache) = cached.as_mut() {
+            if cache.record(0, &prefix).is_err() {
+                cached = None;
+            } else if next <= end {
+                // The decoder and its read-ahead worker share this response on demand.
+                cache.continuation = Some(Arc::new(Mutex::new(BlockResponse {
+                    response: Box::new(response), next, end,
+                })));
+            }
+        }
+        crate::catalog::playback_debug(format_args!("stage=stream_probe_bytes bytes={} cached={} continuous={}", prefix.len(), cached.is_some(), next <= end));
+        Ok(Self { client, url, user_agent, length, mode, mp4_index: Arc::new(Mutex::new(None)), cached: Arc::new(Mutex::new(cached)),
+            refusal: Default::default(), expired_read: Default::default(), denied_read: Default::default(),
+            transfer_failed: Default::default() })
     }
 
     pub(crate) fn open(&self, cancelled: Arc<AtomicBool>) -> RangeSource {

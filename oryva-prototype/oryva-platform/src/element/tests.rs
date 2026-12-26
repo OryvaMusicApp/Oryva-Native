@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+#[ignore = "read-only metadata check with a linked Element account and an explicit test recording"]
+fn live_recording_metadata() {
+    let source: Track = serde_json::from_str(&std::env::var("ORYVA_TEST_RECORDING").unwrap()).unwrap();
+    let provider = Element::default();
+    provider.state.lock().unwrap().client = Some(linked_client());
+    let rows = provider.search(&source.title, provider.revision()).unwrap();
+    let matched = matching_recording(&source, rows).expect("no verified match");
+    let song = provider.song(&provider.client().unwrap(), matched.id[3..].parse().unwrap(),
+        &AtomicBool::new(false)).unwrap();
+    assert!(matching_recording(&source, [song.track]).is_some());
+}
+
+#[test]
+fn linked_recording_requires_artist_version_duration_and_compatible_explicit_flag() {
+    let source = Track { id: "sc:1".into(), title: "Test".into(), artists: "Singer".into(),
+        duration_ms: 144582., explicit: Some(false), ..Default::default() };
+    let good = Track { id: "el:2".into(), duration_ms: 144576., ..source.clone() };
+    assert!(matching_recording(&source, [good.clone()]).is_some());
+    assert!(matching_recording(&source, [
+        Track { artists: "Other".into(), ..good.clone() },
+        Track { title: "Test (Live)".into(), ..good.clone() },
+        Track { explicit: Some(true), ..good.clone() },
+        Track { duration_ms: 147000., ..good },
+    ]).is_none());
+}
+
+#[test]
 fn joined_and_partial_element_credits_are_independent() {
     for (name, primary) in [("BRANYA, MACAN", None), ("BRANYA", Some("el_artist:42"))] {
         let song = track(&packed(json!({"id":8,"title":"Пополам","artist":"BRANYA, MACAN",

@@ -65,11 +65,40 @@ struct Entry {
 }
 
 struct Request {
+    fallback: Option<Arc<str>>,
     disk: Option<ArtworkCache>,
     key: CoverKey,
     source: CoverSource,
     target: u32,
     refresh: Option<String>,
+}
+
+fn larger_artwork(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() { return None; }
+    match parsed.host_str()? {
+        "yt3.googleusercontent.com" | "lh3.googleusercontent.com" | "lh3.ggpht.com" => {
+            let (base, size) = url.rsplit_once("=w")?;
+            let (width, rest) = size.split_once("-h")?;
+            let suffix = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            if width != &rest[..rest.len() - suffix.len()] || width.parse::<u32>().ok()? >= 1024
+                || !(suffix.is_empty() || suffix.starts_with('-')) { return None; }
+            Some(format!("{base}=w1024-h1024{suffix}"))
+        }
+        "i1.sndcdn.com" => Some(format!("{}-t500x500.jpg", url.strip_suffix("-large.jpg")?)),
+        _ => None,
+    }
+}
+
+#[test]
+fn large_art_preserves_crop_options_and_skips_signed_and_nonsquare_urls() {
+    let base = "https://yt3.googleusercontent.com/cover";
+    assert_eq!(larger_artwork(&format!("{base}=w120-h120-l90-rj")), Some(format!("{base}=w1024-h1024-l90-rj")));
+    for suffix in ["=w120-h90", "=w120-h120?sig=test", "=w1600-h1600"] {
+        assert!(larger_artwork(&format!("{base}{suffix}")).is_none());
+    }
+    assert!(larger_artwork("https://example.org/a=w120-h120").is_none());
+    assert_eq!(larger_artwork("https://i1.sndcdn.com/art-large.jpg").unwrap(), "https://i1.sndcdn.com/art-t500x500.jpg");
 }
 
 pub enum CoverSource {
@@ -243,14 +272,20 @@ impl CoverCache {
                 .name("oryva-cover".into())
                 .spawn(move || {
                     loop {
-                        let request = {
+                        let mut request = {
                             let receiver = request_rx.lock().unwrap();
                             match receiver.recv() {
                                 Ok(request) => request,
                                 Err(_) => break,
                             }
                         };
-                        let decoded = decode(&request, &fetch, None);
+                        let mut decoded = decode(&request, &fetch, None);
+                        if decoded.decoded.is_err() && request.refresh.is_none()
+                            && let Some(original) = request.fallback.take() {
+                            request.source = CoverSource::Remote(original.clone());
+                            let entry = request.disk.as_ref().and_then(|cache| cache.lookup_cover(&original));
+                            decoded = decode(&request, &fetch, entry.as_ref().map(|e| e.bytes.as_slice()));
+                        }
                         if result_tx.send(Completion::Ready(decoded)).is_err() {
                             break;
                         }
@@ -307,7 +342,13 @@ impl CoverCache {
             if self.pending.len() >= MAX_PENDING {
                 self.queue_full = true;
             } else {
-                let request = Request { key, source: source(), target, disk: self.disk.clone(), refresh: None };
+                let mut source = source();
+                let mut fallback = None;
+                if target >= 256 && !key.blurred && let CoverSource::Remote(url) = &mut source
+                    && let Some(large) = larger_artwork(url) {
+                    fallback = Some(std::mem::replace(url, large.into()));
+                }
+                let request = Request { key, source, target, disk: self.disk.clone(), refresh: None, fallback };
                 let original = match &request.source {
                     CoverSource::Remote(url) | CoverSource::Banner(url)
                         if request.disk.is_some() && !url.starts_with("data:") => Some(url.clone()),
@@ -942,6 +983,27 @@ mod tests {
         }
         assert_eq!(cache.metrics.network_requests, 0);
         println!("Offline inline artwork: {} images × 3 sizes", images.len());
+    }
+
+    #[test]
+    fn missing_large_artwork_falls_back_to_the_original_thumbnail() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let mut cache = CoverCache::with_fetch(1024 * 1024, true, move |url, _| {
+            log.lock().unwrap().push(url.to_owned());
+            if url.contains("1024") { return Err("unavailable".into()); }
+            let mut png = Cursor::new(Vec::new());
+            image::RgbaImage::new(120, 120).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            Ok(Some((png.into_inner(), String::new())))
+        }, move || { let _ = tx.send(()); });
+        let key = CoverKey { cover: 0, size: 384, corner_radius: 0, blurred: false };
+        let url = "https://yt3.googleusercontent.com/cover=w120-h120";
+        cache.get_or_request(key, || CoverSource::Remote(url.into()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cache.poll().unwrap().0, key);
+        assert!(cache.pixels(key).is_some());
+        assert_eq!(*calls.lock().unwrap(), ["https://yt3.googleusercontent.com/cover=w1024-h1024", url]);
     }
 
     #[test]

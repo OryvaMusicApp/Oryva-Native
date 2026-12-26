@@ -127,6 +127,7 @@ pub fn artist_name_matches(left: &str, right: &str) -> bool {
         &["big baby tape","биг бейби тейп","bbtape"], &["егор крид","egor kreed"],
         &["morgenshtern","моргенштерн"], &["mc doni","doni","дони"],
         &["billie eilish","билли айлиш","билли эйлиш"],
+        &["siouxxie", "siouxxie sixxsta"],
         &["даня милохин","danya milohin"], &["христина соловій","khrystyna soloviy"],
         &["тоня матвієнко","тоня матвиенко","tonya matvienko","tonya matviienko","антонина петровна матвиенко"],
     ];
@@ -258,6 +259,26 @@ fn playback_title(source: &Track) -> &str {
     &source.title
 }
 
+// Uploader names can differ from the recording credit. Accept an explicit
+// artist in the title only with a tight time match and the same version.
+fn embedded_playback_credit(title: &str, artist: &str, track: &Track, delta: f64) -> Option<u32> {
+    if delta > 1_000. || !is_playable(track) || versions(title) != versions(&track.title) {
+        return None;
+    }
+    let expected = base_title(title);
+    if expected.is_empty() { return None; }
+    let matches = |name: &str, song: &str| {
+        artist_name_matches(artist, name.trim()) && expected == base_title(song)
+    };
+    for sep in ["- ", "– ", "— ", " -", " –", " —"] {
+        if track.title.split_once(sep).is_some_and(|(name, song)| matches(name, song)) {
+            return Some(85);
+        }
+    }
+    let lower = track.title.to_lowercase();
+    lower.rsplit_once(" by ").filter(|(song, name)| matches(name, song)).map(|_| 85)
+}
+
 /// Rank only matching recordings of the requested track. A close duration is
 /// mandatory for playback stand-ins; the result never changes queue identity.
 pub(crate) fn playback_candidates(source: &Track, candidates: impl IntoIterator<Item = Track>) -> Vec<Track> {
@@ -267,7 +288,8 @@ pub(crate) fn playback_candidates(source: &Track, candidates: impl IntoIterator<
     let mut ranked: Vec<_> = candidates.into_iter().filter_map(|track| {
         let delta = (source.duration_ms - track.duration_ms).abs();
         if track.id == source.id || delta > 15_000.0 || delta > source.duration_ms * 0.1 { return None; }
-        let rank = score(title, &source.artists, &track).or_else(|| {
+        let rank = score(title, &source.artists, &track)
+            .or_else(|| embedded_playback_credit(title, &source.artists, &track, delta)).or_else(|| {
             // A featured artist may only appear in the other service's title.
             // Require explicit evidence for every missing credit and a tight
             // duration match, and rank behind a full metadata match.
@@ -297,6 +319,23 @@ mod tests {
         assert_eq!(review_score("Вперёд", "Группа", &track("1", "Вперед", "Другая")), None);
         assert_eq!(review_score("One Two Three", "A", &track("2", "One Two Three (Live)", "A")), None);
         assert_eq!(review_score("Вперёд", "Группа, Гость", &track("3", "Вперед", "Группа")), Some(65));
+    }
+
+    #[test]
+    fn playback_credits_require_matching_version_artist_and_duration() {
+        let source = track("sc:1", "Song", "Artist");
+        let mut long = track("sc:2", "Song by Artist", "Uploader");
+        long.duration_ms += 1_001.;
+        let mut unavailable = track("sc:3", "Artist- Song", "Uploader");
+        unavailable.catalog_unavailable = Some(true);
+        let matches = playback_candidates(&source, [
+            long, unavailable, track("1", "Song BY Artist", "Uploader"),
+            track("2", "Artist- Song", "Uploader"), track("3", "Song by Other", "Uploader"),
+            track("4", "Song (Remix) by Artist", "Uploader"),
+            track("5", "Artist- Song (Acoustic Version)", "Uploader"),
+        ]);
+        assert_eq!(matches.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+        assert!(artist_name_matches("siouxxie", "Siouxxie Sixxsta"));
     }
 
     #[test]

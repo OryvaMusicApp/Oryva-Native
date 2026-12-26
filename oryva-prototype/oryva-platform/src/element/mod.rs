@@ -651,6 +651,37 @@ impl Element {
         state.songs.insert(song_id, (Instant::now(), song.clone()));
         Ok(song)
     }
+    // Foreground fallback only. Pin the connected client across search,
+    // canonical song lookup and stream opening, even during account changes.
+    pub fn matching_audio(&self, owner: &str, epoch: u64, source: &Track,
+        cancel: &AtomicBool) -> Option<AudioFile> {
+        let owner = format!("{:x}", Sha256::digest(owner.as_bytes()));
+        let client = {
+            let state = self.state.lock().ok()?;
+            if state.epoch != epoch || state.owner.as_deref() != Some(&owner) { return None; }
+            state.client.clone()?
+        };
+        let stopped = || cancel.load(Ordering::Acquire) || !client.active.load(Ordering::Acquire)
+            || !self.state.lock().is_ok_and(|state| state.epoch == epoch
+                && state.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)));
+        if stopped() || source.title.trim().is_empty() || source.artists.trim().is_empty()
+            || !source.duration_ms.is_finite() || source.duration_ms <= 0. { return None; }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // Element indexes the title separately from the artist name.
+        let reply = client.request(
+            json!({"type":"social","action":"search","category":"music","value":source.title.trim()}),
+            || stopped() || Instant::now() >= deadline,
+        ).ok()?;
+        let candidate = matching_recording(source, results(&reply).ok()?)?;
+        if stopped() { return None; }
+        let id = candidate.id.strip_prefix("el:")?.parse().ok()?;
+        let song = self.song(&client, id, cancel).ok()?;
+        matching_recording(source, [song.track.clone()])?;
+        if stopped() { return None; }
+        let file = stream::open(client.clone(), song, cancel, true).ok()?;
+        (!stopped()).then_some(file)
+    }
+
     pub(crate) fn audio(
         &self,
         song_id: u64,
@@ -693,4 +724,12 @@ impl Element {
         }
         stream::cover(client, raw.parse().map_err(|_| INVALID)?)
     }
+}
+
+fn matching_recording(source: &Track, rows: impl IntoIterator<Item = Track>) -> Option<Track> {
+    let rows = rows.into_iter().filter(|row| row.id.starts_with("el:")
+        && (source.duration_ms - row.duration_ms).abs() <= 2_000.
+        && !matches!((source.explicit, row.explicit), (Some(a), Some(b)) if a != b)
+        && crate::chart_match::same_artist_recording(source, row));
+    crate::chart_match::playback_candidates(source, rows).into_iter().next()
 }

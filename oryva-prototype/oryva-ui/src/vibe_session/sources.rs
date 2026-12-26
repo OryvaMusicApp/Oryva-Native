@@ -59,6 +59,7 @@ impl Profile {
                     .take(3).count() >= 3)
         });
         done.store(true, Ordering::Relaxed);
+        pool.truncate(60);
         if cyrillic {
             pool.sort_by_cached_key(|t| !crate::vibe_language::title_fallback(&t.title, &t.artists, language));
         }
@@ -67,7 +68,7 @@ impl Profile {
     }
 
     pub(super) fn radio(&self, catalog: &impl Sources, seeds: &[Track], budget: Duration,
-        accept: impl Fn(&Track) -> bool) -> Vec<Track> {
+        accept: impl Fn(&Track) -> bool, taste: &super::Taste) -> Vec<Track> {
         if self.cancelled() || seeds.is_empty() || budget.is_zero() { return Vec::new(); }
         let deadline = Instant::now() + budget;
         let (send, receive) = mpsc::channel();
@@ -91,7 +92,15 @@ impl Profile {
             });
         }
         drop(send);
-        self.collect(receive, deadline, accept, |tracks| tracks.len() >= BATCH)
+        // A fast reply full of likes should not preempt the other in-flight seeds.
+        let discovery = self.character == super::Character::Default;
+        let mut tracks = self.collect(receive, deadline, accept, |tracks| tracks.len() >= BATCH
+            && (!discovery || tracks.iter().filter(|t| !taste.familiar(t)).take(BATCH).count() == BATCH));
+        if discovery && tracks.len() > 60 {
+            tracks.sort_by_cached_key(|t| taste.familiar(t));
+        }
+        tracks.truncate(60);
+        tracks
     }
 
     fn collect(&self, receive: mpsc::Receiver<Result<Vec<Track>, String>>, deadline: Instant,
@@ -115,7 +124,6 @@ impl Profile {
             }
         }
         if self.cancelled() { return Vec::new(); }
-        tracks.truncate(60);
         tracks
     }
 }

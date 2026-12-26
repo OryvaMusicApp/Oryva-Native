@@ -86,6 +86,14 @@ fn poll_search_jobs(jobs: &mut Vec<SearchJob>, revision: u64) -> Option<Search> 
     latest
 }
 
+pub(super) fn profile_music_search(catalog: Catalog, query: String, artists: bool) -> Receiver<Search> {
+    let (send, results) = mpsc::channel();
+    let filter = if artists { SearchFilter::Artists } else { SearchFilter::Songs };
+    let revision = catalog.element.revision();
+    std::thread::spawn(move || run_search(catalog, &query, "", filter, send, revision));
+    results
+}
+
 fn run_search(catalog: Catalog, query: &str, backend: &str, filter: SearchFilter, send: mpsc::Sender<Search>, revision: u64) {
     if matches!(filter, SearchFilter::All | SearchFilter::Artists)
         && let Some(link) = oryva_platform::catalog::ArtistCatalog::apple_link(query) {

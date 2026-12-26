@@ -173,6 +173,7 @@ impl Feedback {
         let (mut positive, negative) = self.signals();
         positive.retain(|t| self.exclusions.allows(t));
         let mut taste = Taste::build(&liked, &history, &positive, &negative);
+        taste.include_library(&self.liked);
         taste.downrank(&self.exclusions.less_tracks, &self.exclusions.less_artists);
         taste
     }
@@ -317,7 +318,7 @@ impl Profile {
             && (self.character != Character::Unfamiliar || taste.unfamiliar(t));
         let mut candidates = Vec::new();
         if !first || pool.is_empty() {
-            candidates = self.radio(catalog, &seeds, Duration::from_secs(if first { 3 } else { 7 }), fits);
+            candidates = self.radio(catalog, &seeds, Duration::from_secs(if first { 3 } else { 7 }), fits, &taste);
             candidates.extend(extra.into_iter().filter(&fits).take(30));
         }
         if self.cancelled() { return Vec::new(); }
@@ -359,7 +360,7 @@ impl Profile {
                     (t, if pool_ids.contains(track_key(&t.id)) { 2. } else { 1. })).collect();
                 avoid.extend(seeds.iter().map(|t| track_key(&t.id).to_owned()));
                 let more_seeds = vibe_taste::pick_weighted(weighted, 4, &avoid, &mut rng);
-                let more = self.radio(catalog, &more_seeds, budget(4), fits);
+                let more = self.radio(catalog, &more_seeds, budget(4), fits, &taste);
                 cache.lookup(&more, self.language, budget(5), false);
                 candidates.extend(more_seeds.into_iter().filter(&fits));
                 candidates.extend(more);

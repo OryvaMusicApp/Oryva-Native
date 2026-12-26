@@ -36,6 +36,10 @@ fn initial_data(html: &str, path: &str) -> Option<Value> {
 
 impl Catalog {
     fn public_page(&self, url: &str, params: &[(&str, &str)]) -> Result<String, String> {
+        self.public_page_with_timeout(url, params, Duration::from_secs(4))
+    }
+
+    fn public_page_with_timeout(&self, url: &str, params: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
         const LIMIT: u64 = 5 * 1024 * 1024;
         let request = self
             .youtube_direct
@@ -43,7 +47,7 @@ impl Catalog {
             .query(params)
             .header("user-agent", crate::soundcloud::USER_AGENT)
             .header("accept-encoding", "gzip")
-            .timeout(Duration::from_secs(4));
+            .timeout(timeout);
         let response = send(request, "YouTube catalog")?;
         let mut html = String::new();
         let gzip = response
@@ -70,9 +74,16 @@ impl Catalog {
         query: &str,
         kind: &str,
     ) -> Result<Vec<SearchResult>, String> {
-        let html = self.public_page(
+        self.public_music_search_with_timeout(query, kind, Duration::from_secs(4))
+    }
+
+    pub(in crate::catalog) fn public_music_search_with_timeout(
+        &self, query: &str, kind: &str, timeout: Duration,
+    ) -> Result<Vec<SearchResult>, String> {
+        let html = self.public_page_with_timeout(
             "https://music.youtube.com/search",
             &[("q", query), ("hl", "ru")],
+            timeout,
         )?;
         let data = initial_data(&html, "search").ok_or("Music search unavailable")?;
         if kind == "recording" {
@@ -102,9 +113,16 @@ impl Catalog {
     }
 
     pub(in crate::catalog) fn public_videos(&self, query: &str) -> Result<Vec<Track>, String> {
-        let html = self.public_page(
+        self.public_videos_with_timeout(query, Duration::from_secs(4))
+    }
+
+    pub(in crate::catalog) fn public_videos_with_timeout(
+        &self, query: &str, timeout: Duration,
+    ) -> Result<Vec<Track>, String> {
+        let html = self.public_page_with_timeout(
             "https://www.youtube.com/results",
             &[("search_query", query)],
+            timeout,
         )?;
         let data = [
             "var ytInitialData",

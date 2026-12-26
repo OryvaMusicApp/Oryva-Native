@@ -556,6 +556,7 @@ impl State {
         app.set_search_collections(ModelRc::default());
         app.set_account_profile(Default::default());
         app.set_favorite_results(ModelRc::default());
+        app.set_favorite_open(false);
         app.set_favorite_status("".into());
         app.set_public_profile(Default::default());
         app.set_release_status("".into());
@@ -909,6 +910,9 @@ impl State {
         let account = self.desktop.account_owner().map(str::to_owned).zip(self.account_commands.clone());
         let profile = vibe_session::Profile::new(liked, history, popular, character, mood, language)
             .with_account(self.desktop.vibe_memory.clone(), account);
+        if self.liked_indices.is_some() {
+            profile.update_likes(&self.liked_ids, self.vibe_likes());
+        }
         profile.set_exclusions(vibe_session::Exclusions::from_preferences(&self.desktop.player.preferences));
         profile
     }

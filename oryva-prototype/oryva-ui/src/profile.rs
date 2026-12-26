@@ -384,6 +384,31 @@ fn bio_rows(bio: &str) -> Vec<Vec<&str>> {
     rows
 }
 
+fn selectable_track(t: &oryva_core::client_track::Track) -> bool {
+    !t.id.is_empty() && t.catalog_unavailable != Some(true) && !t.id.starts_with("local:")
+        && t.only_on_device.is_none() && t.duration_ms > 0.0 && t.duration_ms.is_finite()
+}
+
+#[test]
+#[ignore = "public profile picker search; requires network access"]
+fn live_profile_picker_sha() {
+    let catalog = oryva_platform::catalog::Catalog::new().unwrap();
+    for artists in [false, true] {
+        let batches = crate::remote::profile_music_search(catalog.clone(), "sha".into(), artists);
+        let mut count = 0;
+        let mut complete = false;
+        for batch in batches {
+            complete |= batch.complete;
+            count += if artists {
+                batch.collections.iter().filter(|item| matches!(item,
+                    oryva_core::catalog::SearchResult::Artist(a) if !a.id.is_empty())).count()
+            } else { batch.tracks.iter().filter(|t| selectable_track(t)).count() };
+        }
+        eprintln!("sha artists={artists} eligible={count} complete={complete}");
+        assert!(complete && count > 0);
+    }
+}
+
 fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     use oryva_core::catalog::SearchResult;
     use serde_json::json;
@@ -402,17 +427,19 @@ fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         request.set(id);
         pending.borrow_mut().clear();
         app.set_favorite_results(ModelRc::default());
-        app.set_favorite_status("".into());
-        let query = query.trim().to_owned();
+        app.set_favorite_status("Enter at least two characters to search.".into());
+        let query: String = query.trim().chars().take(200).collect();
         let state = model.borrow();
         let (Some(owner), Some(catalog)) = (state.desktop.account_owner(), state.catalog.clone()) else { return };
-        if query.is_empty() || ui.global::<Auth>().get_locked() { return; }
+        if query.chars().count() < 2 || ui.global::<Auth>().get_locked() { return; }
         let (weak, tx, owner) = (weak.clone(), tx.clone(), owner.to_owned());
         app.set_favorite_status("Searching…".into());
+        let artists = app.get_favorite_artists();
+        let batches = crate::remote::profile_music_search(catalog, query, artists);
         std::thread::spawn(move || {
-            let result = catalog.search_music(&query, true);
-            if tx.send((id, owner, result)).is_ok() {
-                let _ = weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_favorites_ready());
+            for batch in batches {
+                if tx.send((id, owner.clone(), artists, batch)).is_err() { break; }
+                if weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_favorites_ready()).is_err() { break; }
             }
         });
     });
@@ -423,31 +450,38 @@ fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         let mut state = model.borrow_mut();
-        for (id, owner, result) in rx.try_iter() {
-            if generation.get() != id || ui.global::<Auth>().get_locked()
+        for (id, owner, artists, batch) in rx.try_iter() {
+            if generation.get() != id || !app.get_favorite_open() || artists != app.get_favorite_artists()
+                || ui.global::<Auth>().get_locked()
                 || state.desktop.account_owner() != Some(&owner) { continue; }
-            let Ok((tracks, collections)) = result else {
-                app.set_favorite_status("Search unavailable".into());
-                continue;
-            };
-            let mut rows = Vec::new();
+            let mut rows: Vec<_> = app.get_favorite_results().iter().collect();
+            let before = rows.len();
             let mut values = results.borrow_mut();
-            for artist in collections.into_iter().filter_map(|item| match item {
-                SearchResult::Artist(a) if !a.id.is_empty() => Some(a), _ => None,
-            }).take(3) {
+            for artist in batch.collections.into_iter().filter_map(|item| match item {
+                SearchResult::Artist(a) if artists && !a.id.is_empty() => Some(a), _ => None,
+            }) {
+                if rows.len() >= 20 { break; }
+                if values.iter().any(|(_, patch): &(String, serde_json::Value)| patch["artist"]["id"] == artist.id) { continue; }
                 let cover = artist.cover.map(|c| c.url).unwrap_or_default();
                 values.push((owner.clone(), json!({"artist":{"id":artist.id,"name":artist.name,"coverUrl":cover},"tracks":[]})));
                 rows.push(CollectionRow { title: artist.name.into(), kind: collections::ARTIST,
                     cover_slot: state.register_cover(&cover), ..Default::default() });
             }
-            for t in tracks.into_iter().filter(|t| t.catalog_unavailable != Some(true)
-                && !t.id.starts_with("local:") && t.only_on_device.is_none() && t.duration_ms > 0.0).take(8) {
+            for t in batch.tracks.into_iter().filter(|t| !artists && selectable_track(t)) {
+                if rows.len() >= 20 { break; }
+                if values.iter().any(|(_, patch)| patch["tracks"][0]["id"] == t.id) { continue; }
                 values.push((owner.clone(), json!({"artist":null,"tracks":[t]})));
                 rows.push(CollectionRow { title: t.title.into(), subtitle: t.artists.into(),
                     cover_slot: state.register_cover(&t.cover_url), ..Default::default() });
             }
-            app.set_favorite_status(if rows.is_empty() { "No results".into() } else { "".into() });
-            app.set_favorite_results(ModelRc::new(VecModel::from(rows)));
+            if rows.len() > before {
+                app.set_favorite_status("".into());
+                app.set_favorite_results(ModelRc::new(VecModel::from(rows)));
+            } else if rows.is_empty() && batch.complete {
+                app.set_favorite_status(if batch.error.is_some() {
+                    "Search is unavailable. Try another query or try again later."
+                } else { "No results found" }.into());
+            }
         }
     });
     let weak = ui.as_weak();

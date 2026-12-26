@@ -3203,6 +3203,33 @@ mod menu_tests {
     }
 
     #[test]
+    fn profile_music_picker_switches_tabs_and_escape_preserves_settings() {
+        use crate::{Settings, SettingsPage};
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_enabled(true);
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<Settings>().set_page(SettingsPage::Profile);
+        ui.global::<Shell>().set_settings_open(true);
+        let app = ui.global::<App>();
+        app.set_favorite_open(true);
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        click(ui.window(), 710., 223.);
+        clock.settled_frame(&ui);
+        assert!(app.get_favorite_artists());
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert!(!app.get_favorite_open());
+        assert!(ui.global::<Shell>().get_settings_open());
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            let frame = clock.settled_frame(&ui);
+            image::RgbaImage::from_raw(frame.width(), frame.height(), frame.as_bytes().to_vec())
+                .unwrap().save(std::path::PathBuf::from(dir).join("profile-empty.png")).unwrap();
+        }
+    }
+
+    #[test]
     fn account_dialogs_open_and_escape_keeps_settings_open() {
         use crate::{AccountDialog, Settings, SettingsPage};
         let clock = SnapshotClock::install();

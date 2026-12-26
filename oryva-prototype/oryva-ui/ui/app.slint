@@ -546,6 +546,8 @@ export global App {
     callback bio-ready();
     callback play-profile-track(bool, int);
     callback find-favorite(string);
+    in-out property <bool> favorite-open;
+    in-out property <bool> favorite-artists;
     callback favorites-ready();
     callback save-favorite(int);
     in property <[CollectionRow]> favorite-results;
@@ -1564,7 +1566,7 @@ component TrackListRow inherits Rectangle {
     height: 64px;
     border-radius: root.local-actions ? 10px : 8px;
     background: root.selecting || (Shell.mobile && (root.liked-actions || root.search-smoke-row)) ? transparent : (root.history-row || root.local-actions || root.collection-row || root.playlist-row) && (row-hit.has-hover || options.hovering || heart.hovered) ? Theme.hover
-        : current ? rgba(255,77,77,0.10) : transparent;
+        : current && !root.artist-row ? rgba(255,77,77,0.10) : transparent;
     HorizontalLayout {
         x: 0px;
         width: root.playlist-row && !root.selecting ? root.album-x - 12px : root.width;
@@ -7029,10 +7031,83 @@ component ProfileStat inherits Rectangle {
     }
 }
 
+component FavoritePicker inherits Rectangle {
+    callback dismiss();
+    background: #0008;
+    TouchArea { clicked => { root.dismiss(); } scroll-event => { return accept; } }
+    panel := Rectangle {
+        width: min(480px, parent.width - 24px); height: min(510px, parent.height - 24px);
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        background: Theme.canvas; border-radius: 18px; clip: true;
+        TouchArea { scroll-event => { return accept; } }
+        delay := Timer { running: false; interval: 300ms; triggered => { self.stop(); App.find-favorite(query.text); } }
+        VerticalLayout {
+            padding: 24px; spacing: 14px;
+            HorizontalLayout {
+                height: 32px; cross-axis-alignment: center;
+                Text { text: Language.t("Favorites"); font-weight: 700; font-size: 20px; color: Theme.foreground; horizontal-stretch: 1; overflow: elide; }
+                ChromeButton {
+                    width: 32px; height: 32px; radius: 16px;
+                    icon: @image-url("icons/close.svg"); label: Language.t("Close"); clicked => { root.dismiss(); }
+                }
+            }
+            SettingSegments {
+                left-width: (panel.width - 54px) / 2; right-width: self.left-width;
+                label: Language.t("Favorites"); left: Language.t("Songs"); right: Language.t("Artists");
+                checked: App.favorite-artists;
+                selected(value) => {
+                    App.favorite-artists = value; delay.stop(); App.find-favorite(query.text); query.focus();
+                }
+            }
+            Rectangle {
+                height: 44px; border-radius: 12px; background: Theme.ink.transparentize(0.93);
+                Image { x: 12px; width: 18px; height: 18px; source: @image-url("icons/search.svg"); colorize: Theme.tertiary; }
+                if query.text == "": Text { x: 40px; text: Language.t("Search"); color: Theme.tertiary; vertical-alignment: center; }
+                query := TextInput {
+                    x: 40px; width: parent.width - 52px; height: parent.height;
+                    accessible-label: Language.t("Search"); single-line: true; color: Theme.foreground;
+                    font-size: 14px; vertical-alignment: center;
+                    init => { self.focus(); }
+                    edited => { App.find-favorite(""); delay.stop(); if self.text != "" { delay.start(); } }
+                    accepted => { delay.stop(); App.find-favorite(self.text); }
+                    key-pressed(event) => {
+                        if event.text == Key.Escape || event.text == Key.Back { root.dismiss(); return accept; }
+                        return reject;
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1; clip: true;
+                if App.favorite-status != "": Text {
+                    text: Language.t(delay.running ? "Searching…" : App.favorite-status);
+                    color: Theme.secondary; horizontal-alignment: center; wrap: word-wrap;
+                }
+                ListView {
+                    for item[i] in App.favorite-results: Rectangle {
+                        height: 56px; background: choose.has-hover ? Theme.hover : transparent; border-radius: 10px;
+                        HorizontalLayout {
+                            padding-left: 6px; padding-right: 6px; spacing: 12px; cross-axis-alignment: center;
+                            CoverArt { width: 40px; height: 40px; radius: App.favorite-artists ? 20px : 6px; cover-slot: item.cover-slot; }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 3px; alignment: center;
+                                Text { text: item.title; color: Theme.foreground; font-size: 14px; font-weight: 600; overflow: elide; }
+                                if item.subtitle != "": Text { text: item.subtitle; color: Theme.tertiary; font-size: 12px; overflow: elide; }
+                            }
+                        }
+                        choose := TouchArea {
+                            mouse-cursor: pointer; enabled: !Auth.busy;
+                            clicked => { App.save-favorite(i); root.dismiss(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component ProfileView inherits VerticalLayout {
     in property <bool> own;
     property <string> active-field;
-    property <bool> picking;
     private property <ProfileCard> card: root.own ? App.account-profile : App.public-profile;
     private property <string> bio: root.card.bio;
     private property <string> bio-owner: root.card.owner;
@@ -7194,49 +7269,23 @@ component ProfileView inherits VerticalLayout {
         Rectangle {
             property <bool> empty: root.card.artist.id == "" && root.card.tracks.length == 0;
             border-radius: 22px; background: empty ? transparent : Theme.ink.transparentize(0.95);
-            border-width: empty ? 1px : 0px; border-color: Theme.border;
+            if empty: Image {
+                width: parent.width; height: parent.height;
+                source: @image-url("icons/profile-music-outline.svg", nine-slice(23));
+                colorize: Theme.ink; opacity: 0.16;
+            }
             VerticalLayout {
-                padding: empty ? 24px : 18px;
+                padding: empty ? (Shell.mobile ? 20px : 24px) : 18px;
                 if !root.own && root.card.artist.id == "" && root.card.tracks.length == 0: Text {
                     min-height: 22px; text: Language.t("No favorite song or artist selected yet."); color: Theme.tertiary; wrap: word-wrap;
                     vertical-alignment: center; font-size: 13px;
                 }
-                if root.own && root.card.artist.id == "" && root.card.tracks.length == 0: VerticalLayout {
-                    spacing: 8px;
-                    SettingButton {
-                        label: Language.t(root.picking ? "Close" : "Favorites");
-                        icon: root.picking ? @image-url("icons/close.svg") : @image-url("icons/add.svg");
-                        enabled: !Auth.busy;
-                        clicked => { App.find-favorite(""); root.picking = !root.picking; }
-                    }
-                    if root.picking: HorizontalLayout {
-                        spacing: 8px;
-                        query := LineEdit {
-                            horizontal-stretch: 1; placeholder-text: Language.t("Search");
-                            accepted => { App.find-favorite(self.text); }
-                        }
-                        ChromeButton {
-                            width: 36px; height: 36px; icon: @image-url("icons/search.svg"); label: Language.t("Search");
-                            clicked => { App.find-favorite(query.text); }
-                        }
-                    }
-                    if root.picking && App.favorite-status != "": Text { text: Language.t(App.favorite-status); color: Theme.secondary; }
-                    for item[i] in App.favorite-results: Rectangle {
-                        height: root.picking ? 48px : 0px; visible: root.picking;
-                        background: choose.has-hover ? Theme.hover : transparent; border-radius: 8px;
-                        HorizontalLayout {
-                            spacing: 10px; cross-axis-alignment: center;
-                            CoverArt { width: 40px; height: 40px; radius: item.subtitle == "" ? 20px : 6px; cover-slot: item.cover-slot; }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: item.title; color: Theme.foreground; overflow: elide; }
-                                Text { text: item.subtitle == "" ? Language.t("Favorite artist") : item.subtitle; color: Theme.secondary; font-size: 12px; overflow: elide; }
-                            }
-                        }
-                        choose := TouchArea {
-                            mouse-cursor: pointer; enabled: !Auth.busy;
-                            clicked => { App.save-favorite(i); root.picking = false; App.find-favorite(""); }
-                        }
+                if root.own && root.card.artist.id == "" && root.card.tracks.length == 0: HorizontalLayout {
+                    min-height: Shell.mobile ? 60px : 52px; spacing: 14px; cross-axis-alignment: center;
+                    Image { width: 24px; height: 24px; source: @image-url("icons/add.svg"); colorize: Theme.tertiary; }
+                    Text {
+                        horizontal-stretch: 1; color: Theme.tertiary; wrap: word-wrap; font-size: 13px;
+                        text: Language.t("Add only one song or one artist. Remove the current selection before choosing another.");
                     }
                 }
                 if root.card.artist.id != "": Rectangle {
@@ -7288,6 +7337,19 @@ component ProfileView inherits VerticalLayout {
                         Text { text: App.elapsed; color: Theme.tertiary; font-size: 11px; }
                         Text { text: App.duration-text; color: Theme.tertiary; font-size: 11px; horizontal-alignment: right; }
                     }
+                }
+            }
+            if root.own && empty: Rectangle {
+                width: parent.width; height: parent.height; border-radius: 22px;
+                background: add-music.has-hover ? Theme.ink.transparentize(0.95) : transparent;
+                animate background { duration: App.reduced-motion ? 0ms : 150ms; }
+                if add-music.has-hover: Image {
+                    width: parent.width; height: parent.height;
+                    source: @image-url("icons/profile-music-outline.svg", nine-slice(23)); colorize: Theme.tertiary;
+                }
+                add-music := TouchArea {
+                    enabled: !Auth.busy; mouse-cursor: pointer; accessible-role: button; accessible-label: Language.t("Favorites");
+                    clicked => { App.find-favorite(""); App.favorite-artists = false; App.favorite-open = true; }
                 }
             }
             if root.own && !empty: ChromeButton {
@@ -8139,7 +8201,7 @@ component OryvaMiniPlayer inherits Rectangle {
             return accept;
         }
     }
-    if App.player-error != "": Rectangle {
+    if App.player-error != "" && App.player-error != "Cannot play this track. Try again.": Rectangle {
         x: (parent.width - self.width) / 2; y: -35px;
         width: min(parent.width - 16px, max(232px, message.preferred-width + 24px)); height: 30px; border-radius: 8px; background: Theme.panel;
         message := Text { text: Language.t(App.player-error); overflow: elide; font-size: 12px; color: Theme.secondary; horizontal-alignment: center; vertical-alignment: center; }
@@ -8653,6 +8715,7 @@ export component MainWindow inherits Window {
     animate queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     callback drag-window(bool);
     function close-settings() {
+        if App.favorite-open { App.favorite-open = false; App.find-favorite(""); }
         Auth.crop = @image-url("");
         Shell.settings-open = false;
         Settings.shortcut-query = "";
@@ -8770,7 +8833,8 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape || (root.mobile && event.text == Key.Back) {
-                if FollowList.open { FollowList.close(); }
+                if App.favorite-open { App.favorite-open = false; App.find-favorite(""); }
+                else if FollowList.open { FollowList.close(); }
                 else if App.queue-context-position >= 0 { App.queue-context-position = -1; }
                 else if App.daily-context-mix > 0 { App.daily-context-mix = -1; }
                 else if App.library-context-open { App.library-context-open = false; }
@@ -9903,11 +9967,12 @@ export component MainWindow inherits Window {
         property <length> audio-notice-y: App.mobile-lyrics ? max(90px, self.height - 56px) : App.fullscreen-player ? 76px
             : max(8px, min(root.player-top, self.height - root.nav-space) - 52px);
         if failed-track.running && !App.player-loading-audio && !App.playing
-            && (root.mobile || App.fullscreen-player || App.player-error == ""): Rectangle {
-            z: 12; y: shortcuts.audio-notice-y; width: min(parent.width - 24px, failure-label.preferred-width + 50px); height: 38px;
+            && (root.mobile || App.fullscreen-player || App.player-error == "" || App.player-error == "Cannot play this track. Try again."): Rectangle {
+            z: 12; x: (parent.width - self.width) / 2; y: root.mobile ? shortcuts.audio-notice-y : 44px;
+            width: min(parent.width - 24px, failure-label.preferred-width + 50px); height: 38px;
             border-radius: 12px; background: Theme.elevated; border-color: Theme.border; border-width: 1px;
             Image { x: 12px; width: 16px; height: 16px; source: @image-url("icons/info-circle.svg"); colorize: #ff6666; }
-            failure-label := Text { x: 36px; text: Language.t("Track not loaded"); color: Theme.foreground; font-size: 13px; font-weight: 600; }
+            failure-label := Text { x: 36px; width: parent.width - 48px; overflow: elide; vertical-alignment: center; text: Language.t("Track not loaded"); color: Theme.foreground; font-size: 13px; font-weight: 600; }
         }
         property <bool> page-visible: !Shell.search-open && !Shell.settings-open && !App.fullscreen-player;
         property <bool> waiting-for-page: self.page-visible && (
@@ -10624,6 +10689,10 @@ export component MainWindow inherits Window {
                     ProfileSettings {}
                 }
                 if Settings.page == SettingsPage.Audio: PlayerEqualizer {}
+            }
+            if App.favorite-open && Settings.page == SettingsPage.Profile: FavoritePicker {
+                height: parent.height - root.bottom-inset;
+                dismiss => { App.favorite-open = false; App.find-favorite(""); settings-dialog.restore-focus(); }
             }
             if settings-layer.donations: DonationDialog {
                 dismiss => {
