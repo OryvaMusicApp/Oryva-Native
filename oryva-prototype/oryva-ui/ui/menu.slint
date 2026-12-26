@@ -86,6 +86,9 @@ export component MenuSurface inherits Rectangle {
 // rather than a scrolling row or carousel that can clip the trigger.
 export component OryvaMenu inherits PopupWindow {
     in property <bool> sheet;
+    in property <string> sheet-title;
+    in property <string> sheet-artists;
+    in property <image> sheet-art;
     in property <bool> scrollable;
     in property <Point> origin;
     in property <length> anchor-x;
@@ -93,7 +96,7 @@ export component OryvaMenu inherits PopupWindow {
     in property <length> trigger-height: 0px;
     in property <length> inset: 6px;
     width: 184px;
-    height: root.sheet ? min(Shell.window-height * 0.88, rows.preferred-height + Shell.bottom-inset) :
+    height: root.sheet ? Shell.window-height :
         root.scrollable ? min(Shell.window-height * 0.7, rows.preferred-height) : rows.preferred-height;
     x: root.sheet ? -origin.x : clamp(origin.x + anchor-x, 8px, max(8px, Shell.window-width - self.width - 8px)) - origin.x;
     y: root.sheet ? Shell.window-height - self.height - origin.y : clamp(origin.y + anchor-y + self.height > Shell.window-height - 8px
@@ -101,11 +104,62 @@ export component OryvaMenu inherits PopupWindow {
         : origin.y + anchor-y, 8px, max(8px, Shell.window-height - self.height - 8px)) - origin.y;
     close-policy: close-on-click-outside;
 
-    MenuSurface {
+    public function dismiss() {
+        if !root.sheet || Shell.reduced-motion { root.close(); return; }
+        if !panel.closing { panel.closing = true; finish.start(); }
+    }
+    if root.sheet: Rectangle {
+        background: #0007;
+        opacity: panel.entered && !panel.closing ? 1 : 0;
+        animate opacity { duration: Shell.reduced-motion ? 0ms : panel.closing ? 150ms : 250ms; easing: ease-in-out; }
+        TouchArea { clicked => { root.dismiss(); } }
+    }
+    Timer {
+        running: root.sheet && !panel.entered && !panel.closing; interval: 16ms;
+        triggered => { panel.entered = true; keys.focus(); }
+    }
+    finish := Timer {
+        running: false; interval: 220ms;
+        triggered => { self.stop(); root.close(); }
+    }
+    panel := MenuSurface {
+        property <bool> entered: !root.sheet || Shell.reduced-motion;
+        property <bool> closing;
+        property <float> reveal: self.entered && !self.closing ? 1 : 0;
+        animate reveal {
+            duration: Shell.reduced-motion ? 0ms : panel.closing ? 220ms : 320ms;
+            easing: panel.closing ? cubic-bezier(0.4, 0, 1, 1) : cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        background: root.sheet ? Theme.surface.with-alpha(0.91) : Theme.elevated.transparentize(Theme.light ? 0.22 : 0.18);
+        border-radius: root.sheet ? 16px : 12px;
+        border-bottom-left-radius: root.sheet ? 0px : 12px;
+        border-bottom-right-radius: root.sheet ? 0px : 12px;
         property <length> displacement;
-        y: self.displacement;
-        height: parent.height;
+        property <length> header: !root.sheet ? 0px : root.sheet-title == "" ? 54px : 174px;
+        y: root.sheet ? root.height - (self.height - self.displacement) * self.reveal : 0px;
+        height: root.sheet ? min(root.height * 0.88, self.header + rows.preferred-height + Shell.bottom-inset) : parent.height;
+        TouchArea {}
+        keys := FocusScope {
+            key-pressed(event) => {
+                if root.sheet && (event.text == Key.Back || event.text == Key.Escape) { root.dismiss(); return accept; }
+                return reject;
+            }
+        }
+        if root.sheet && root.sheet-title != "": Rectangle {
+            x: 26px; y: 54px; width: parent.width - 52px; height: 112px;
+            Rectangle {
+                x: 0px; width: 112px; height: 112px; border-radius: 14px; clip: true;
+                background: Theme.elevated;
+                Image { source: root.sheet-art; image-fit: cover; }
+            }
+            VerticalLayout {
+                x: 128px; width: max(0px, parent.width - 128px); alignment: center; spacing: 4px;
+                Text { text: root.sheet-title; color: Theme.foreground; font-size: 17px; font-family: "Roboto"; wrap: word-wrap; max-height: 46px; overflow: elide; }
+                Text { text: root.sheet-artists; color: Theme.secondary; font-size: 14px; overflow: elide; }
+            }
+        }
         Flickable {
+            y: panel.header; height: max(0px, panel.height - panel.header);
             interactive: root.sheet || (root.scrollable && self.content-height > self.height);
             content-width: self.width;
             content-height: rows.preferred-height + (root.sheet ? Shell.bottom-inset : 0px);
@@ -113,15 +167,19 @@ export component OryvaMenu inherits PopupWindow {
                 y: 0px;
                 height: self.preferred-height;
                 padding: root.inset;
+                padding-top: root.sheet ? 12px : root.inset;
                 spacing: 2px;
                 @children
             }
         }
         if root.sheet: SheetDrag {
-            y: 0px; height: 24px;
-            slide(value) => { parent.displacement = value; }
-            commit => { root.close(); }
+            y: 3px; height: 52px; threshold: 90px; fling-dismiss: true;
+            handle: false;
+            Rectangle { width: 36px; height: 4px; border-radius: 2px; background: Theme.ink.with-alpha(0.33); }
+            slide(value) => { if !panel.closing { panel.displacement = value; } }
+            commit => { root.dismiss(); }
         }
+        if self.closing: TouchArea {}
     }
 }
 
@@ -130,10 +188,18 @@ export component LibraryPopup inherits PopupWindow {
     in property <Point> button;
     in property <length> panel-width;
     in property <length> inset: 10px;
+    in property <bool> dropdown;
+    in property <bool> align-left;
+    in property <length> trigger-width: 44px;
+    in property <length> trigger-height: 44px;
+    in property <length> max-panel-height: Shell.window-height;
+    in property <bool> inner-scroll;
+    callback opened();
     x: -origin.x; y: -origin.y;
     width: Shell.window-width; height: Shell.window-height;
     close-policy: no-auto-close;
     public function dismiss() {
+        if Shell.reduced-motion || (!Shell.mobile && !root.dropdown) { root.close(); return; }
         if !panel.closing {
             panel.closing = true;
             finish.start();
@@ -150,32 +216,37 @@ export component LibraryPopup inherits PopupWindow {
         panel := MenuSurface {
             property <bool> entered;
             property <bool> closing;
-            property <duration> close-duration: 200ms;
-            property <float> progress: self.entered && !self.closing ? 1 : 0;
+            property <duration> close-duration: root.dropdown ? 130ms : 200ms;
+            property <float> progress: Shell.reduced-motion || (!Shell.mobile && !root.dropdown) || (self.entered && !self.closing) ? 1 : 0;
             animate progress {
-                duration: panel.closing ? panel.close-duration : 240ms;
+                duration: Shell.reduced-motion ? 0ms : panel.closing ? panel.close-duration : root.dropdown ? 190ms : 240ms;
                 easing: cubic-bezier(0.2, 0.75, 0.25, 1);
             }
-            // Start with a 40px circle centred on the 44px button. The upper
-            // right corner stays fixed while the opposite corner travels diagonally.
-            property <length> full-height: min(rows.preferred-height, max(40px, root.height - self.y - Shell.bottom-inset - 8px));
-            width: 40px + (root.panel-width - 40px) * self.progress;
-            height: 40px + (self.full-height - 40px) * self.progress;
-            x: root.button.x + 42px - self.width;
-            y: root.button.y + 2px;
-            border-radius: 20px;
-            background: Theme.canvas.with-alpha(0.52);
+            // Only the round library button expands diagonally. Selects reveal
+            // full-size rows from the edge closest to the field.
+            property <length> below: root.height - root.button.y - root.trigger-height - Shell.bottom-inset - 12px;
+            property <length> above: root.button.y - 12px;
+            property <bool> upwards: root.dropdown && self.below < min(root.max-panel-height, rows.preferred-height) && self.above > self.below;
+            property <length> full-height: min(root.max-panel-height, rows.preferred-height,
+                max(40px, root.dropdown ? (self.upwards ? self.above : self.below) : root.height - root.button.y - Shell.bottom-inset - 10px));
+            width: root.dropdown ? root.panel-width : 40px + (root.panel-width - 40px) * self.progress;
+            height: root.dropdown ? self.full-height * self.progress : 40px + (self.full-height - 40px) * self.progress;
+            x: root.dropdown ? clamp(root.button.x + (root.align-left ? 0px : root.trigger-width - self.width), 8px, root.width - self.width - 8px) : root.button.x + 42px - self.width;
+            y: root.dropdown ? root.button.y + (self.upwards ? -self.height - 4px : root.trigger-height + 4px) : root.button.y + 2px;
+            border-radius: root.dropdown ? 12px : 20px;
+            background: root.dropdown ? Theme.elevated.with-alpha(0.94) : Theme.canvas.with-alpha(0.52);
             backdrop-blur: 12px;
             opacity: clamp(self.progress * 6, 0, 1);
             TouchArea {}
             Flickable {
                 width: root.panel-width; height: panel.full-height;
-                x: panel.width - self.width; y: 0px;
-                transform-origin: { x: self.width, y: 0px };
-                transform-scale-x: min(panel.width / self.width, panel.height / self.height);
+                x: root.align-left ? 0px : panel.width - self.width;
+                y: panel.upwards ? panel.height - self.height : 0px;
+                transform-origin: { x: root.align-left ? 0px : self.width, y: panel.upwards ? self.height : 0px };
+                transform-scale-x: root.dropdown ? 1 : min(panel.width / self.width, panel.height / self.height);
                 transform-scale-y: self.transform-scale-x;
                 opacity: clamp((panel.progress - 0.18) / 0.62, 0, 1);
-                interactive: self.content-height > self.height;
+                interactive: !root.inner-scroll && self.content-height > self.height;
                 content-width: self.width; content-height: rows.preferred-height;
                 rows := VerticalLayout {
                     y: 0px; height: self.preferred-height;
@@ -188,7 +259,7 @@ export component LibraryPopup inherits PopupWindow {
     }
     Timer {
         running: !panel.entered && !panel.closing; interval: 16ms;
-        triggered => { keys.focus(); panel.entered = true; }
+        triggered => { keys.focus(); panel.entered = true; root.opened(); }
     }
     finish := Timer {
         running: false; interval: panel.close-duration + 10ms;
@@ -245,6 +316,7 @@ export component MenuItem inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> separator: false;
     in property <length> row-height: 34px;
+    in property <bool> large-action;
     callback clicked();
     height: (Shell.mobile ? max(44px, row-height) : row-height) + (separator ? 11px : 0px);
     accessible-role: button;
@@ -255,20 +327,20 @@ export component MenuItem inherits Rectangle {
 
     if root.separator: Rectangle {
         x: 4px; y: 5px; width: parent.width - 8px; height: 1px;
-        background: Theme.ink.transparentize(0.86);
+        background: Theme.ink.transparentize(Shell.mobile ? 0.91 : 0.86);
     }
     Rectangle {
-        y: parent.height - self.height; height: root.row-height;
+        y: parent.height - self.height; height: Shell.mobile ? max(44px, root.row-height) : root.row-height;
         border-radius: 7px;
         background: root.enabled && root.show-hover && (hit.has-hover || keys.has-focus) ? Theme.hover : transparent;
         opacity: root.enabled ? 1 : 0.4;
         Image {
-            x: 8px; width: 16px; height: 16px;
+            x: root.large-action ? 12px : 8px; width: root.large-action ? 20px : 16px; height: self.width;
             source: root.icon; colorize: root.icon-color;
         }
         Text {
-            x: 32px; width: parent.width - (root.checked ? 64px : 40px);
-            text: root.text; color: root.ink; font-size: 13px;
+            x: root.large-action ? 44px : 32px; width: parent.width - self.x - (root.checked ? 32px : 8px);
+            text: root.text; color: root.ink; font-size: root.large-action ? 15px : 13px;
             vertical-alignment: center; overflow: elide;
         }
         if root.checked: Image {

@@ -152,6 +152,7 @@ use oryva_platform::catalog::playback_debug;
 use oryva_platform::streaming::StreamingPlayer;
 use oryva_storage::SqliteStorage;
 use crate::audio_lifecycle::{Lifecycle, Pending as AudioOpening, Ready as AudioReady, Source as AudioSource};
+mod crossfade;
 
 const OWNER: &str = "visible-migration-fixture";
 
@@ -503,6 +504,9 @@ pub struct Desktop {
     pub library: LikedLibrary,
     pub player: PlayerState,
     pub audio: Option<StreamingPlayer>,
+    transition: Option<crossfade::Preparation>,
+    outgoing: Option<AudioReady>,
+    crossfade_media_ms: f64,
     output_monitor: oryva_platform::output_device::OutputDeviceMonitor,
     reopen_output: bool,
     output_retried: bool,
@@ -739,6 +743,7 @@ impl Desktop {
                 range_recovery: None,
                 playback_diagnostics: Default::default(),
                 library: LikedLibrary::default(), player: PlayerState::default(), audio: None,
+                transition: None, outgoing: None, crossfade_media_ms: 0.,
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                 providers: Default::default(),
                 sidebar_expanded: false, liked_view: 1, indices: HashMap::new(), session_storage: None, player_owner: None, account_commands: None,
@@ -795,6 +800,7 @@ impl Desktop {
             providers: Default::default(),
             audio_dir: std::env::var_os("ORYVA_UI_AUDIO_DIR").map(PathBuf::from),
             audio: None,
+            transition: None, outgoing: None, crossfade_media_ms: 0.,
             output_monitor: Default::default(),
             reopen_output: false,
             output_retried: false,
@@ -1105,6 +1111,11 @@ impl Desktop {
     }
 
     fn skip_without_refill(&mut self, next: bool, auto_end: bool) {
+        let effect = self.advance_queue(next, auto_end);
+        self.apply(effect);
+    }
+
+    fn advance_queue(&mut self, next: bool, auto_end: bool) -> PlayerEffect {
         let before = self.vibe_departure();
         let position = self.player.position_ms;
         let effect = self.player.edit_queue(0.0, |queue| {
@@ -1118,7 +1129,7 @@ impl Desktop {
             queue.skip_next(auto_end, false)
         });
         self.finish_vibe_departure(before, auto_end, false);
-        self.apply(effect);
+        effect
     }
 
     pub fn play_queue_position(&mut self, position: i32) {
@@ -1260,6 +1271,7 @@ impl Desktop {
         if let Some(audio) = &self.audio {
             audio.set_volume(volume);
         }
+        if let Some(old) = &self.outgoing { old.audio.set_volume(volume); }
     }
 
     pub fn toggle_mute(&mut self) {
@@ -1367,6 +1379,7 @@ impl Desktop {
         }
         self.poll_radio_refill();
         self.maybe_refill_early();
+        if self.crossfade(advance) { return; }
         self.maybe_prefetch_audio();
         self.history.retry_pending();
         self.checkpoint_history(false, false, false);
@@ -1498,6 +1511,7 @@ impl Desktop {
                 if self.radio_refill.take().is_some() { self.last_refill_session = None; self.refill_due = None; }
                 self.cancel_audio_request();
                 if let Some(audio) = &self.audio { audio.pause(); }
+                if let Some(old) = &self.outgoing { old.audio.pause(); }
                 if self.player.queue().current().is_none() {
                     self.cancel_prefetch();
                     self.reopen_output = false;
@@ -1525,9 +1539,11 @@ impl Desktop {
                         self.player.set_status(Status::Loading, None);
                     }
                     audio.play();
+                    if let Some(old) = &self.outgoing { old.audio.play(); }
                 }
             }
             PlayerEffect::Seek(position) => {
+                self.cancel_transition();
                 if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
                     if self.player.duration_ms > 0.0 {
                         audio.seek_to_ms(position as u64);
@@ -1680,6 +1696,7 @@ impl Desktop {
     }
 
     fn retire_audio(&mut self) {
+        self.cancel_transition();
         if let Some(audio) = self.audio.take() {
             self.audio_lifecycle.retire(AudioReady { audio, file: self.remote_file.take() });
         } else {
@@ -1718,6 +1735,11 @@ impl Desktop {
             if let Ok(ready) = result { self.audio_lifecycle.retire(ready); }
             return;
         }
+        self.accept_opened(pending, result);
+    }
+
+    fn accept_opened(&mut self, pending: AudioOpening, result: Result<AudioReady, String>) {
+        let session = self.player.queue().session();
         match result {
             Ok(ready) => {
                 let AudioReady { audio, file } = ready;
@@ -1784,6 +1806,7 @@ impl Desktop {
     }
 
     fn maybe_prefetch_audio(&mut self) {
+        if self.transition.is_some() { return; }
         if self.player.status != Status::Playing || self.catalog.is_none() ||
             self.audio_fixture.is_some() || self.audio_request.is_some() ||
             self.audio_downloads.active.is_some() || self.audio.as_ref().is_some_and(StreamingPlayer::failed) { return; }

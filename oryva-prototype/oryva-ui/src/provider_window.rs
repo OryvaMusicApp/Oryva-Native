@@ -264,7 +264,17 @@ fn window(request: Request) -> Result<Reply, Box<dyn std::error::Error>> {
                 ..
             }
         ) {
-            result = Some(Ok(Reply::Cancelled));
+            // Like Electron, closing the login window still accepts a session
+            // cookie stored by the final navigation.
+            result = Some(if matches!(&request, Request::Spotify { .. }) {
+                match spotify_cookie(&view) {
+                    Ok(Some(reply)) => Ok(reply),
+                    Ok(None) => Ok(Reply::Cancelled),
+                    Err(_) => Err(FAILED),
+                }
+            } else {
+                Ok(Reply::Cancelled)
+            });
         }
         if result.is_none() && matches!(event, Event::MainEventsCleared) && Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(250);
@@ -335,13 +345,21 @@ fn spotify_login_is_restricted_to_https_provider_origins() {
     }
 }
 
-/// Reads the web player session cookie from this window's own partition.
-/// Only `sp_dc` is returned, and the caller stores it in the account vault.
+/// Reads the web player session cookies from this window's own partition.
+/// Electron's session attaches every Spotify cookie to its token request, so
+/// keep the browser's whole Cookie header once `sp_dc` is present.
 fn spotify_cookie(view: &WebView) -> wry::Result<Option<Reply>> {
-    let cookie = view
-        .cookies_for_url(SPOTIFY)?
-        .into_iter()
-        .find(|cookie| cookie.name() == "sp_dc" && !cookie.value().is_empty())
-        .map(|cookie| cookie.value().to_owned());
-    Ok(cookie.map(|cookie| Reply::Spotify(Some(cookie))))
+    let cookies = view.cookies_for_url(SPOTIFY)?;
+    if !cookies
+        .iter()
+        .any(|cookie| cookie.name() == "sp_dc" && !cookie.value().is_empty())
+    {
+        return Ok(None);
+    }
+    let header = cookies
+        .iter()
+        .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Ok(Some(Reply::Spotify(Some(header))))
 }

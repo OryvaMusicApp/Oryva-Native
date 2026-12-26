@@ -127,8 +127,9 @@ struct Session {
     issued: u64,
     #[serde(default)]
     page_id: Option<String>,
-    /// Spotify web-player login cookie (`sp_dc`), present only for the in-app
-    /// browser sign-in that mirrors the Electron login window.
+    /// The Spotify web-player login cookies, present only for the in-app
+    /// browser sign-in that mirrors the Electron login window. Older sessions
+    /// store only the bare `sp_dc` value; both forms are accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cookie: Option<String>,
 }
@@ -264,6 +265,18 @@ fn spotify_session_error(error: Error) -> Error {
     match error {
         Error::Failed => Error::SpotifySession,
         other => other,
+    }
+}
+
+/// The signed-in Spotify web session is the cookie/token pair. Looking up
+/// the display profile through `api.spotify.com` is best effort: Spotify
+/// rate-limits that endpoint independently of the web-player token. Keep the
+/// session and show the generic "Spotify" name instead of failing sign-in.
+fn web_profile_name(result: Result<String, Error>) -> Result<String, Error> {
+    match result {
+        Ok(name) => Ok(name),
+        Err(error @ (Error::Expired | Error::Forbidden)) => Err(error),
+        Err(_) => Ok(String::new()),
     }
 }
 
@@ -421,11 +434,12 @@ impl Attempt {
             Err(error) => return Err(if self.check().is_err() { Error::Cancelled } else { error }),
         };
         self.check()?;
-        if !spotify_web::valid_cookie(&cookie) {
+        if spotify_web::cookie_header(&cookie).is_none() {
             return Err(Error::SpotifySession);
         }
         self.check()?;
-        let web = spotify_web::token(&cookie).map_err(spotify_session_error)?;
+        let web = spotify_web::token(&cookie, || self.check().is_err())
+            .map_err(spotify_session_error)?;
         self.check()?;
         let http = http()?;
         let session = Session {
@@ -444,7 +458,7 @@ impl Attempt {
             page_id: None,
             cookie: Some(cookie.to_string()),
         };
-        let name = self.account_name(&http, &session)?;
+        let name = web_profile_name(self.account_name(&http, &session))?;
         self.save(&session)?;
         Ok(name)
     }
@@ -452,7 +466,7 @@ impl Attempt {
     /// Renew the web player token from the stored cookie and persist it.
     fn refresh_web(&self, session: &mut Session) -> Result<(), Error> {
         let cookie = session.cookie.take().ok_or(Error::Configuration)?;
-        let web = spotify_web::token(&cookie);
+        let web = spotify_web::token(&cookie, || self.check().is_err());
         session.cookie = Some(cookie);
         let web = web.map_err(spotify_session_error)?;
         session.tokens.access_token = web.access.to_string();
@@ -499,14 +513,15 @@ impl Attempt {
             if stale {
                 self.refresh_web(&mut session)?;
             }
-            return match self.account_name(&http, &session) {
+            let name = match self.account_name(&http, &session) {
                 Err(Error::Expired) if !stale => {
                     self.check()?;
                     self.refresh_web(&mut session)?;
-                    self.account_name(&http, &session).map(Some)
+                    self.account_name(&http, &session)
                 }
-                result => result.map(Some),
+                result => result,
             };
+            return web_profile_name(name).map(Some);
         }
         if session.issued.saturating_add(session.tokens.expires_in) > now() + 60 {
             if self.provider == Provider::Youtube && session.youtube_tv {
@@ -625,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn spotify_ignores_old_clients_and_web_sessions() {
+    fn spotify_web_session_follows_the_selected_login_flow() {
         let vault = Vault::default();
         let job = || Attempt {
             vault: Box::new(vault.clone()),
@@ -634,15 +649,25 @@ mod tests {
         let mut session: Session = serde_json::from_str(
             r#"{"registration":{"client_id":"previous"},"tokens":{"access_token":"synthetic","expires_in":3600},"issued":1}"#
         ).unwrap();
-        job().save(&session).unwrap();
-        assert!(job().load().unwrap().is_none());
         session.registration = Registration::spotify();
         session.cookie = Some("fixture".into());
         job().save(&session).unwrap();
-        assert!(job().load().unwrap().is_none());
+        // The default Electron-style flow restores the stored web session.
+        // An explicit OAuth override ignores it instead of mixing flows.
+        assert_eq!(job().load().unwrap().is_some(), !Attempt::spotify_configured());
         session.cookie = None;
         job().save(&session).unwrap();
-        assert!(job().load().unwrap().is_some());
+        assert_eq!(job().load().unwrap().is_some(), !Attempt::spotify_configured());
+    }
+
+    #[test]
+    fn spotify_web_keeps_the_session_when_the_profile_is_rate_limited() {
+        assert_eq!(web_profile_name(Ok("Listener".into())), Ok("Listener".into()));
+        assert_eq!(web_profile_name(Err(Error::RateLimited)), Ok(String::new()));
+        assert_eq!(web_profile_name(Err(Error::Network)), Ok(String::new()));
+        assert_eq!(web_profile_name(Err(Error::SpotifyProfile)), Ok(String::new()));
+        assert_eq!(web_profile_name(Err(Error::Expired)), Err(Error::Expired));
+        assert_eq!(web_profile_name(Err(Error::Forbidden)), Err(Error::Forbidden));
     }
 
     #[test]

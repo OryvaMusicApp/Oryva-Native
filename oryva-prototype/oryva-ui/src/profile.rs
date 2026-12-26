@@ -174,16 +174,7 @@ impl Loaded {
     }
 }
 
-const SHARE_PREFIX: &str = "https://lane-app.site/s/";
-
-fn bio_token(line: &str) -> Option<&str> {
-    let line = line.trim();
-    let prefix = line.get(..SHARE_PREFIX.len())?;
-    if !prefix.eq_ignore_ascii_case(SHARE_PREFIX) { return None; }
-    let token = &line[SHARE_PREFIX.len()..];
-    (token.len() == 22 && token.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
-        .then_some(token)
-}
+use oryva_platform::catalog::{BioPreview as LinkPreview, SHARE_PREFIX, share_token as bio_token};
 
 fn bio_parts(bio: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -213,14 +204,6 @@ fn bio_parts(bio: &str) -> Vec<&str> {
     parts
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct LinkPreview {
-    backend: String,
-    username: String,
-    title: Option<String>,
-    avatar: Option<String>,
-}
-
 fn preview_tokens(bio: &str) -> Vec<String> {
     if bio.encode_utf16().take(501).count() > 500 { return Vec::new(); }
     let mut seen = std::collections::HashSet::new();
@@ -230,15 +213,34 @@ fn preview_tokens(bio: &str) -> Vec<String> {
 
 fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     let Some(catalog) = state.borrow().catalog.clone() else { return };
+    let weak = ui.as_weak();
+    let playback = state.clone();
+    ui.global::<App>().on_activate_bio(move |row| {
+        let Some(ui) = weak.upgrade() else { return };
+        match row.kind {
+            -2 => {
+                if bio_token(&row.id).is_some() { let _ = webbrowser::open(&row.id); }
+            }
+            -1 => {
+                let mut state = playback.borrow_mut();
+                let indices = state.register_tracks(vec![oryva_core::client_track::Track {
+                    id: row.id.into(), title: row.title.into(), artists: row.subtitle.into(),
+                    cover_url: row.cover_url.into(), ..Default::default()
+                }]);
+                state.play_catalog(&indices, 0, "profile:bio");
+                publish_player(&ui, &mut state);
+            }
+            _ => {
+                ui.global::<crate::Shell>().set_settings_open(false);
+                ui.global::<App>().invoke_open_collection(row);
+            }
+        }
+    });
     let state = state.clone();
     install_bio_with(ui, move |viewer| {
         crate::desktop::profile_dir().ok().filter(|_| !viewer.is_empty())
             .map(|root| oryva_platform::artwork_cache::ArtworkCache::new(&root, viewer))
-    }, move |token| {
-        let p = catalog.shared_profile(token)?;
-        Some(LinkPreview { backend: p.backend, username: p.social.username,
-            title: p.display_name, avatar: p.avatar_url })
-    }, move |avatar| state.borrow_mut().register_cover(avatar));
+    }, move |token| catalog.bio_preview(token), move |avatar| state.borrow_mut().register_cover(avatar));
 }
 
 pub(super) fn install_bio_with(
@@ -260,6 +262,13 @@ pub(super) fn install_bio_with(
         let Some(ui) = weak.upgrade() else { return };
         let viewer = ui.global::<App>().get_account_profile().owner.to_string();
         let tokens = preview_tokens(&bio);
+        if !tokens.is_empty() {
+            let app = ui.global::<App>();
+            let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
+            if card.owner != owner || card.bio != bio { return; }
+            card.bio_lines = render_bio(&bio, |_, _| collections::row(0, "", "…", "", ""));
+            if own { app.set_account_profile(card); } else { app.set_public_profile(card); }
+        }
         let mut jobs = pending.lock().unwrap();
         let slot = &mut jobs[own as usize];
         let notify = slot.is_none();
@@ -276,7 +285,7 @@ pub(super) fn install_bio_with(
             for token in &tokens {
                 if jobs.lock().unwrap()[own as usize].is_some() { break; }
                 profiles.entry(token.to_owned()).or_insert_with(|| {
-                    let key = format!("bio:{token}");
+                    let key = format!("bio:oryva.ink:{token}");
                     if let Some(cache) = &cache
                         && let Some(bytes) = cache.read(&key, std::time::Duration::from_secs(900))
                         && let Ok(preview) = serde_json::from_slice::<LinkPreview>(&bytes)
@@ -305,26 +314,36 @@ pub(super) fn install_bio_with(
             if app.get_account_profile().owner != viewer.as_str() { continue; }
             let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner != owner.as_str() || card.bio != bio.as_str() { continue; }
-            if profiles.values().all(Option::is_none) { continue; }
-            let mut preview = |line: &str| {
-                if let Some(Some(profile)) = bio_token(line).and_then(|id| profiles.get(id)) {
-                    let username = &profile.username;
-                    let avatar = profile.avatar.as_deref().unwrap_or_default();
-                    let title = profile.title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(username);
-                    let mut row = collections::row(collections::USER, &format!("{}:{username}", profile.backend),
-                        title, &format!("@{username} · Profile"), avatar);
-                    row.cover_slot = register(avatar);
-                    return row;
-                }
-                CollectionRow { title: line.into(), ..Default::default() }
-            };
-            let lines = bio_rows(&bio).into_iter().map(|parts| {
-                ModelRc::new(VecModel::from(parts.into_iter().map(&mut preview).collect::<Vec<_>>()))
-            }).collect::<Vec<_>>();
-            card.bio_lines = ModelRc::new(VecModel::from(lines));
+            card.bio_lines = render_bio(&bio, |token, link| {
+                let Some(Some(profile)) = profiles.get(token) else {
+                    return collections::row(-2, link, link, "", "");
+                };
+                let kind = match profile.kind.as_str() {
+                    "profile" => collections::USER,
+                    "artist" => collections::ARTIST,
+                    "album" => collections::ALBUM,
+                    "playlist" => collections::PLAYLIST,
+                    "track" => -1,
+                    _ => return collections::row(-2, link, link, "", ""),
+                };
+                let avatar = profile.avatar.as_deref().unwrap_or_default();
+                let mut row = collections::row(kind, &profile.target, &profile.title, &profile.subtitle, avatar);
+                row.cover_slot = register(avatar);
+                row
+            });
             if own { app.set_account_profile(card); } else { app.set_public_profile(card); }
         }
     });
+}
+
+fn render_bio(bio: &str, mut preview: impl FnMut(&str, &str) -> CollectionRow) -> ModelRc<ModelRc<CollectionRow>> {
+    let lines = bio_rows(bio).into_iter().map(|parts| {
+        ModelRc::new(VecModel::from(parts.into_iter().map(|line| match bio_token(line) {
+            Some(id) => preview(id, line),
+            None => CollectionRow { title: line.into(), ..Default::default() },
+        }).collect::<Vec<_>>()))
+    }).collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(lines))
 }
 
 fn bio_rows(bio: &str) -> Vec<Vec<&str>> {
@@ -609,8 +628,11 @@ mod tests {
     #[test]
     fn inline_and_repeated_oryva_shares_preserve_surrounding_text() {
         let token = "abcdefghijklmnopqrst-_";
-        let link = format!("https://lane-app.site/s/{token}");
+        let link = format!("https://oryva.ink/s/{token}");
         assert_eq!(bio_token(&link), Some(token));
+        let old = format!("https://lane-app.site/s/{token}");
+        assert!(preview_tokens(&old).is_empty());
+        assert_eq!(bio_rows(&format!("Мой парень:\n{link}")), vec![vec!["Мой парень:"], vec![link.as_str()]]);
         let bio = format!("Друзья: {link} {link} здесь\n{link}/extra");
         assert_eq!(bio_rows(&format!("{link}\n{link} {link}\n{link} {link} {link}")),
             vec![vec![link.as_str(); 1], vec![link.as_str(); 2], vec![link.as_str(); 3]]);
@@ -624,8 +646,8 @@ mod tests {
         assert!(preview_tokens(&format!("{} {link}", "🙂".repeat(250))).is_empty());
         assert_eq!(bio_token(&uppercase_prefix), Some(token));
         assert_eq!(bio_parts(&format!("{link}?from=profile {link}/")), [link.as_str(), "?from=profile", link.as_str(), "/"]);
-        assert_eq!(bio_token(&link.replace("lane-app.site", "example.invalid")), None);
-        assert_eq!(bio_token("https://lane-app.site/s/short"), None);
+        assert_eq!(bio_token(&link.replace("oryva.ink", "example.invalid")), None);
+        assert_eq!(bio_token("https://oryva.ink/s/short"), None);
     }
 
     #[test]

@@ -141,6 +141,19 @@ impl CoverCache {
                 return Catalog::inline_cover(url).map(|bytes| Some((bytes, String::new())));
             }
             let catalog = catalog.as_ref().ok_or_else(|| "Catalog is offline".to_owned())?;
+            if let Some(id) = url.strip_prefix("element:song/") {
+                return catalog.element.share_cover(id, catalog.element.epoch())
+                    .map(|bytes| Some((bytes, String::new()))).ok_or_else(|| "Element cover unavailable".into());
+            }
+            if let Some(raw) = url.strip_prefix("soundcloud-art:") {
+                let id = raw.parse::<u64>().map_err(|_| "Invalid SoundCloud track")?;
+                let (_, artwork) = catalog.soundcloud_chart_artwork(&[id]).pop().ok_or("SoundCloud cover unavailable")?;
+                return oryva_platform::artwork_cache::fetch_artwork(catalog, &artwork, "");
+            }
+            if let Some(page) = url.strip_prefix("apple-artist:") {
+                let photo = catalog.apple_artist_photo(page).ok_or("Artist portrait unavailable")?;
+                return oryva_platform::artwork_cache::fetch_artwork(catalog, &photo, validator);
+            }
             oryva_platform::artwork_cache::fetch_artwork(catalog, url, validator)
         }, notify)
     }
@@ -540,7 +553,12 @@ fn decode(
                 let image = if url.starts_with("element:") {
                     decode_element_cover(reader, request.target, request.disk.as_ref(), url, cached.is_none())?
                 } else if matches!(request.source, CoverSource::Banner(_)) {
-                    read_image(reader)?.thumbnail(request.target, request.target).into_rgba8()
+                    let original = read_image(reader)?;
+                    if original.width().max(original.height()) > request.target {
+                        original.resize(request.target, request.target, image::imageops::FilterType::Lanczos3).into_rgba8()
+                    } else {
+                        original.into_rgba8()
+                    }
                 } else {
                     decode_image(reader, request.target)?
                 };

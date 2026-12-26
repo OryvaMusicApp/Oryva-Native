@@ -1055,7 +1055,7 @@ impl AccountClient {
 
     fn share_link(&mut self, kind: &str, id: &str, title: &str) -> Result<String, Error> {
         #[derive(Deserialize)]
-        struct Share { url: String }
+        struct Share { id: String }
         let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
         let share: Share = self.request(Method::POST, endpoint(LEGACY_API, &["v1", "shares"]),
             Some(json!({
@@ -1064,8 +1064,7 @@ impl AccountClient {
                 "snapshot": { "title": title },
                 "authBackend": backend,
             })))?;
-        if !share.url.starts_with("https://") { return Err(Error::InvalidResponse); }
-        Ok(share.url)
+        public_share_url(&share.id)
     }
 
     fn catalog_snapshot(title: &str, subtitle: &str, cover: &str) -> Value {
@@ -1090,7 +1089,7 @@ impl AccountClient {
             return Err(Error::InvalidResponse);
         }
         #[derive(Deserialize)]
-        struct Share { url: String }
+        struct Share { id: String }
         let backend = self.session.as_ref().ok_or(Error::Expired)?.backend.name();
         let mut snapshot = Self::catalog_snapshot(title, subtitle, cover_url);
         let mut endpoint = endpoint(LEGACY_API, &["v1", "shares"]);
@@ -1105,8 +1104,7 @@ impl AccountClient {
                 "snapshot": snapshot,
                 "authBackend": backend,
             })))?;
-        if !share.url.starts_with("https://") { return Err(Error::InvalidResponse); }
-        Ok(share.url)
+        public_share_url(&share.id)
     }
 
     pub fn change_playlist_cover(&mut self, id: &str, jpeg: Option<&[u8]>) -> Result<UserPlaylist, Error> {
@@ -1581,6 +1579,12 @@ fn media_url(base: &Url, path: &str) -> String {
         base.origin().ascii_serialization(),
         path.trim_start_matches('/')
     )
+}
+
+fn public_share_url(id: &str) -> Result<String, Error> {
+    let url = format!("{}{id}", crate::catalog::SHARE_PREFIX);
+    crate::catalog::share_token(&url).ok_or(Error::InvalidResponse)?;
+    Ok(url)
 }
 
 fn endpoint(origin: &str, path: &[&str]) -> Url {

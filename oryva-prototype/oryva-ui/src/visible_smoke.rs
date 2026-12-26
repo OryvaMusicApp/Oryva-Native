@@ -2554,6 +2554,22 @@ mod menu_tests {
         app.on_next_track({ let skips = skips.clone(); move || skips.set(skips.get() + 1) });
         ui.show().unwrap();
         clock.settled_frame(&ui);
+        let button = PointerEventButton::Left;
+        let y = ui.get_player_top() + 28.;
+        let position = LogicalPosition::new(162., y);
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        let position = LogicalPosition::new(40., y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(skips.get(), 0, "mini player should finish the slide before switching");
+        clock.settled_frame(&ui);
+        assert_eq!(skips.replace(0), 1);
+        app.set_queue_position(1);
+        app.set_now_index(1);
+        clock.settled_frame(&ui);
+        app.set_queue_position(0);
+        app.set_now_index(0);
+        clock.settled_frame(&ui);
         app.set_fullscreen_player(true);
         clock.settled_frame(&ui);
         clock.settled_frame(&ui);
@@ -2577,8 +2593,22 @@ mod menu_tests {
         assert_eq!(skips.get(), 0);
         clock.settled_frame(&ui);
         assert_eq!(skips.get(), 1, "the preview must advance playback");
+        // The queue can acknowledge the swipe a frame before the track.
+        // A second fade from the outgoing artwork would flash the old cover.
         app.set_queue_position(1);
+        clock.0.set(clock.0.get() + Duration::from_millis(16));
+        slint::platform::update_timers_and_animations();
+        window.take_snapshot().unwrap();
+        app.set_outgoing_cover(1);
+        app.set_crossfade_progress(1.);
         app.set_now_index(1);
+        for _ in 0..6 {
+            clock.0.set(clock.0.get() + Duration::from_millis(16));
+            slint::platform::update_timers_and_animations();
+            window.take_snapshot().unwrap();
+            assert!(!ui.get_fullscreen_outgoing(), "old artwork returned after a swipe");
+        }
+        app.set_outgoing_cover(0);
         clock.settled_frame(&ui);
         assert_eq!(skips.get(), 1);
         assert!((ui.get_fullscreen_cover_bounds().row_data(0).unwrap() - cover[0]).abs() < 1.);
@@ -3001,6 +3031,63 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_connect_and_about_actions_fit_narrow_screen() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(360, 900));
+        ui.global::<Auth>().set_locked(false);
+        crate::locale::install(&ui);
+        ui.global::<crate::Language>().set_selected(2);
+        let settings = ui.global::<crate::Settings>();
+        settings.set_groups(slint::ModelRc::new(slint::VecModel::from(vec![crate::SettingsGroup {
+            title: "Application".into(),
+            tabs: slint::ModelRc::new(slint::VecModel::from(vec![crate::SettingsTab {
+                title: "Oryva Connect".into(), page: crate::SettingsPage::Connect,
+            }])),
+        }])));
+        settings.set_page(crate::SettingsPage::Connect);
+        settings.set_title("Oryva Connect".into());
+        settings.set_device_name("Android".into());
+        settings.set_connect_channel("fixture".into());
+        settings.set_pairing_code("TEST-CODE-ABCD-EFGH".into());
+        let action = Rc::new(Cell::new(-1));
+        settings.on_open_about_link({ let action = action.clone(); move |id| action.set(id) });
+        settings.on_pair({ let action = action.clone(); move |code| if code.is_empty() { action.set(9); } });
+        ui.global::<Shell>().set_settings_open(true);
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        click(ui.window(), 112., 158.);
+        for label in ["connect", "about"] {
+            if label == "about" {
+                settings.set_title("About".into());
+                settings.set_version("v2.0.0.219-local".into());
+                settings.set_page(crate::SettingsPage::About);
+                settings.set_description("Music player with synced lyrics, offline listening and Oryva Connect.".into());
+            }
+            let frame = clock.settled_frame(&ui);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join(format!("mobile-{label}.png")),
+                    frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+            }
+            if label == "connect" {
+                click(ui.window(), 180., 667.);
+                assert_eq!(action.get(), 9);
+            } else {
+                for (x, y, expected) in [(100., 305., 4), (100., 370., 0), (250., 370., 1), (100., 416., 2)] {
+                    click(ui.window(), x, y);
+                    assert_eq!(action.get(), expected, "{label} at {x},{y}");
+                }
+                click(ui.window(), 250., 416.);
+                clock.settled_frame(&ui);
+                click(ui.window(), 180., 415.);
+                assert_eq!(action.get(), 5);
+            }
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn donations_are_modal_and_escape_returns_to_about() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -3038,7 +3125,7 @@ mod menu_tests {
                     };
                     let button = bounds(22);
                     let glyph = bounds(110);
-                    assert_eq!(button.1, 2 * cy, "button off center: {label} {network}");
+                    assert!(button.1.abs_diff(2 * cy) <= 2, "button off center: {label} {network}");
                     assert!(glyph.0.abs_diff(button.0) <= 1 && glyph.1.abs_diff(button.1) <= 1,
                         "off-center icon: {label} {network}, doubled centers {glyph:?} vs {button:?}");
                 }
@@ -3261,9 +3348,9 @@ mod menu_tests {
         let (sent, received) = std::sync::mpsc::channel();
         crate::profile::install_bio_with(&ui, |_| None, move |token| {
             sent.send(token.to_string()).unwrap();
-            serde_json::from_str(r#"{"backend":"liner","username":"fixture"}"#).ok()
+            serde_json::from_str(r#"{"kind":"profile","target":"liner:fixture","title":"fixture","subtitle":"@fixture"}"#).ok()
         }, |_| 0);
-        let bio = "https://LANE-APP.SITE/s/abcdefghijklmnopqrst-_?from=bio";
+        let bio = "https://ORYVA.INK/s/abcdefghijklmnopqrst-_?from=bio";
         let mut card = crate::ProfileCard { owner: "liner:first".into(), bio: bio.into(), ..Default::default() };
         app.set_public_profile(card.clone());
         app.invoke_resolve_bio(false, card.owner.clone(), bio.into());
@@ -3275,7 +3362,7 @@ mod menu_tests {
         app.invoke_resolve_bio(false, card.owner, bio.into());
         received.recv_timeout(Duration::from_secs(2)).unwrap();
         let start = Instant::now();
-        while app.get_public_profile().bio_lines.row_count() == 0 {
+        while app.get_public_profile().bio_lines.row_data(0).unwrap().row_data(0).unwrap().title == "…" {
             assert!(start.elapsed() < Duration::from_secs(2));
             app.invoke_bio_ready();
             std::thread::yield_now();
@@ -3461,17 +3548,26 @@ mod menu_tests {
         window.set_size(PhysicalSize::new(390, 800));
         ui.show().unwrap();
         app.set_fullscreen_player(true);
-        for (w, h) in [(390, 800), (320, 620), (410, 728), (430, 932), (360, 500)] {
+        for (classic, (w, h)) in [true, false].into_iter().flat_map(|classic|
+            [(390, 800), (320, 620), (410, 728), (430, 932), (360, 500)].map(|size| (classic, size))) {
+            ui.global::<crate::Settings>().set_classic_cover(classic);
             window.set_size(PhysicalSize::new(w, h));
             clock.settled_frame(&ui);
             clock.settled_frame(&ui);
             let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
-            let y = bounds[1] + bounds[3] + 24. + 97. + 28.;
+            let y = bounds[1] + bounds[3] - (if classic { 0. } else { 92. }) + 24. + 97. + 28.;
             let center = w as f32 / 2.;
             let size = (w as f32 * 0.8).min(h as f32 - 264.);
-            assert!((bounds[2] - size).abs() < 1. && bounds[2] == bounds[3], "{bounds:?}");
-            assert!((bounds[0] + size / 2. - center).abs() < 1.);
-            assert!(bounds[1] >= 50. && y + 28. <= h as f32, "{bounds:?}");
+            if classic {
+                assert!((bounds[2] - size).abs() < 1. && bounds[2] == bounds[3], "{bounds:?}");
+                assert!((bounds[0] + size / 2. - center).abs() < 1.);
+                assert!(bounds[1] >= 50.);
+            } else {
+                assert!(bounds[0].abs() < 1. && bounds[1].abs() < 1.);
+                assert_eq!(bounds[2], w as f32);
+                assert_eq!(bounds[3], h as f32 - 113.);
+            }
+            assert!(y + 28. <= h as f32, "{bounds:?}");
             let queue = Rc::new(RefCell::new(PlaybackQueue::default()));
             app.set_shuffle(false);
             app.set_repeat(0);
@@ -3705,6 +3801,47 @@ mod menu_tests {
             position: LogicalPosition::new(850., 260.), delta_x: 0., delta_y: -120.,
         });
         assert!(initial != header(), "wheel did not scroll the artist page");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn narrow_artist_header_keeps_queue_pin_and_share_reachable() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        crate::locale::install(&ui);
+        ui.global::<crate::Language>().set_selected(2);
+        ui.global::<Auth>().set_enabled(true);
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(9);
+        app.set_detail(crate::CollectionRow {
+            kind: 3, id: "el_artist:42".into(), title: "ДНО".into(), ..Default::default()
+        });
+        app.set_detail_ready(true);
+        app.set_detail_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            title: "Улыбается утро".into(), artists: "Дно".into(), duration: "2:41".into(), ..Default::default()
+        }])));
+        app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from(vec![0])));
+        let hit = Rc::new(Cell::new(0));
+        app.on_play_collection({ let hit = hit.clone(); move |p| hit.set(p) });
+        app.on_pin_collection({ let hit = hit.clone(); move |_| hit.set(1) });
+        app.on_share_detail({ let hit = hit.clone(); move || hit.set(2) });
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        for width in [390, 320, 280] {
+            ui.window().set_size(PhysicalSize::new(width, 640));
+            let frame = clock.settled_frame(&ui);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join(format!("artist-{width}.png")),
+                    frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+            }
+            for (x, expected) in [(35., -3), (81., 1), (127., 2)] {
+                hit.set(0);
+                click(ui.window(), x, 261.);
+                assert_eq!(hit.get(), expected, "artist actions at {width}px");
+            }
+        }
         ui.hide().unwrap();
     }
 

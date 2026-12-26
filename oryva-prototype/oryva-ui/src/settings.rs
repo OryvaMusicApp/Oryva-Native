@@ -191,6 +191,7 @@ pub(super) fn theme_index(preset: &str) -> Option<i32> {
 }
 
 const PLAYBACK: &[Entry] = &[
+    (SettingId::Crossfade, "Crossfade", "Fade out the current track as the next one starts.", "плавный переход кроссфейд затухание"),
     (SettingId::Exclusions, "Hidden from recommendations", "Tracks and artists you asked us not to recommend.", "исключения скрыто"),
     (
         SettingId::Autoplay,
@@ -848,30 +849,22 @@ fn matching_shortcuts<'a>(
     })
 }
 
+const UI_FONT_FAMILY: &str = "SF Pro Display";
+
 struct ShortcutFont {
-    family: String,
-    data: fontique::Blob<u8>,
+    family: &'static str,
+    data: &'static [u8],
     index: u32,
 }
 
-fn shortcut_font() -> Option<&'static ShortcutFont> {
-    static FONT: OnceLock<Option<ShortcutFont>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        let mut collection = fontique::Collection::new(Default::default());
-        // Otherwise use the bundled Inter face.
-        ["SF Pro", ".AppleSystemUIFont"]
-            .into_iter()
-            .find_map(|name| {
-                let family = collection.family_by_name(name)?;
-                let font = family.default_font()?;
-                Some(ShortcutFont {
-                    family: name.into(),
-                    data: font.load(None)?,
-                    index: font.index(),
-                })
-            })
+fn shortcut_font() -> &'static ShortcutFont {
+    static FONT: OnceLock<ShortcutFont> = OnceLock::new();
+    FONT.get_or_init(|| ShortcutFont {
+        family: UI_FONT_FAMILY,
+        // Bundled from Element 26.1 for consistent SF Pro Display rendering.
+        data: include_bytes!("../assets/fonts/SFProDisplay-Medium.otf"),
+        index: 0,
     })
-    .as_ref()
 }
 
 fn volume_keys_match(query: &str) -> bool {
@@ -900,11 +893,9 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
 
     // Measure the labels in the same face used by the cards before wrapping each row.
     let language = settings.get_shortcut_language() as usize;
-    let bundled = include_bytes!("../assets/fonts/Inter-VariableFont.ttf");
-    let mut font = shortcut_font()
-        .and_then(|system| ttf_parser::Face::parse(system.data.as_ref(), system.index).ok())
-        .unwrap_or_else(|| ttf_parser::Face::parse(bundled, 0).expect("bundled Inter font"));
-    font.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 500.0);
+    let face = shortcut_font();
+    let font = ttf_parser::Face::parse(face.data, face.index)
+        .expect("bundled SF Pro Display font");
     let text_width = |text: &str, size: f32, tracking: f32| {
         let advance: u32 = text
             .chars()
@@ -1020,7 +1011,7 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
         SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
         SettingId::CloseToTray | SettingId::Exclusions | SettingId::Output | SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
-        | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
+        | SettingId::Crossfade | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
         | SettingId::Cached | SettingId::CacheLimit | SettingId::LocalFiles | SettingId::AudioCache => {
             matches(query, &[title, description, keywords])
                 || (id == SettingId::LocalFiles && crate::locale::matches("Open folder", query))
@@ -1082,7 +1073,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         SettingsPage::Element => ("Element", "elemsocial.com", "music музыка sign in"),
         SettingsPage::Spotify => (
             "Spotify",
-            "Export your Liked Songs or a playlist in Exportify, then import the CSV here.",
+            "Liked Songs from Spotify",
             "спотифай импорт",
         ),
         SettingsPage::Connect => (
@@ -1111,7 +1102,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::About => (
             "About",
-            "Modern desktop music streaming player with syllable-synced lyrics",
+            "Music player with synced lyrics, offline listening and Oryva Connect.",
             "updates version Telegram support GitHub о приложении обновления поддержка",
         ),
     }
@@ -1235,6 +1226,10 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_autoplay(prefs.autoplay_similar);
     settings.set_resume(prefs.default_playback_context == DefaultPlaybackContext::Resume);
     settings.set_pause_on_device_change(prefs.pause_on_device_change);
+    settings.set_crossfade_index(match prefs.crossfade_seconds {
+        s @ (5 | 10 | 15 | 20) => i32::from(s / 5),
+        _ => 0,
+    });
     settings.set_output_id(prefs.audio_output_id.as_str().into());
     settings.invoke_update_output();
     settings.set_quality(
@@ -1252,6 +1247,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_hide_spotify_imports(prefs.hide_spotify_imports);
     settings.set_remember_category(prefs.remember_library_category);
     settings.set_remember_layout(prefs.remember_library_layout);
+    settings.set_classic_cover(prefs.classic_mobile_cover);
     settings.set_volume_step(match prefs.volume_shortcut_step {
         step @ (1 | 2 | 5 | 10) => i32::from(step),
         _ => 5,
@@ -1671,6 +1667,18 @@ fn publish_exclusions(ui: &MainWindow, state: &Rc<RefCell<State>>, job: &Rc<RefC
 
 fn install_playback(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let settings = ui.global::<Settings>();
+    settings.on_choose_crossfade({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !(0..=4).contains(&index) { return; }
+            let mut state = state.borrow_mut();
+            state.desktop.player.preferences.crossfade_seconds = index as u8 * 5;
+            ui.global::<Settings>().set_crossfade_index(index);
+            state.save_playback_preferences(&ui);
+        }
+    });
     settings.on_open_hidden({
         let weak = ui.as_weak();
         move |item, artist| {
@@ -1888,9 +1896,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.set_macos(cfg!(target_os = "macos"));
     #[cfg(target_os = "linux")]
     install_tray_help(ui);
-    if let Some(font) = shortcut_font() {
-        settings.set_ui_font(font.family.as_str().into());
-    }
+    settings.set_ui_font(shortcut_font().family.into());
     settings.set_shortcut_counts(model(
         ShortcutScope::ALL.map(|scope| visible_shortcuts(scope).count() as i32).to_vec(),
     ));
@@ -1937,13 +1943,17 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             .collect(),
     ));
     settings.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
+    #[cfg(target_os = "android")]
+    if let Some(version) = crate::android_media::app_version() {
+        settings.set_version(format!("v{version}").into());
+    }
     settings.set_device_phone(connect_device().kind == "phone");
     settings.set_account_platform(match std::env::consts::OS {
         "linux" => "Linux", "macos" => "macOS", "android" => "Android", "windows" => "Windows",
         "ios" => "iOS", other => other,
     }.into());
     settings.on_initial(|name| name.trim().chars().next().unwrap_or('O').to_uppercase().to_string().into());
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     {
         settings.set_about_links_available(true);
         settings.on_open_about_link({
@@ -1952,9 +1962,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 let url = match link {
                     0 => "https://t.me/oryvamusic_chat",
                     1 => "https://discord.gg/sMhsNJuvRD",
-                    2 => "https://github.com/OryvaMusicApp/oryvas-app",
+                    2 => "https://github.com/OryvaMusicApp/Oryva-Native",
                     3 => "https://exportify.app/",
                     5 => "https://www.donationalerts.com/r/therikky_",
+                    4 if cfg!(target_os = "android") => "https://github.com/OryvaMusicApp/Oryva-Native/releases",
                     4 => {
                         if let Some(ui) = weak.upgrade() {
                             ui.global::<Settings>().set_about_message("This development build has no automatic update channel.".into());
@@ -2164,6 +2175,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::Local => prefs.show_local_collection != value,
                 crate::SettingsToggle::RememberCategory => prefs.remember_library_category != value,
                 crate::SettingsToggle::RememberLayout => prefs.remember_library_layout != value,
+                crate::SettingsToggle::ClassicCover => prefs.classic_mobile_cover != value,
                 crate::SettingsToggle::OverlayEnabled => prefs.overlay.enabled != value,
                 crate::SettingsToggle::OverlayTopmost => prefs.overlay.topmost != value,
                 crate::SettingsToggle::OverlayAutoShow => prefs.overlay.auto_show != value,
@@ -2179,6 +2191,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     }
                 }
                 crate::SettingsToggle::Liked => prefs.show_liked_collection = value,
+                crate::SettingsToggle::ClassicCover => prefs.classic_mobile_cover = value,
                 crate::SettingsToggle::CloseToTray => prefs.close_to_tray = value,
                 crate::SettingsToggle::Cached => prefs.show_cached_collection = value,
                 crate::SettingsToggle::Local => prefs.show_local_collection = value,

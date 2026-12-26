@@ -6,6 +6,17 @@ mod music_search;
 mod artist_catalog;
 pub use artist_catalog::ArtistCatalog;
 
+pub const MUR_ARTIST: &str = "UCZOPr9ufsJ_KWEdUMXyEE6g";
+
+pub fn canonical_artist_id(id: &str) -> &str {
+    match id {
+        "UCFoLa3BHUvHdiR-zXJfN3RQ" => "UCywwKs0TAZfYL4naYTkjJow",
+        "UCFnY9HTzVloyLXz-3Ak--_Q" => "UCfmezqOwYi6svvnsXJzPoig",
+        "UCj9c2ZnE4zVSjV3HfGIszgQ" => MUR_ARTIST,
+        _ => id,
+    }
+}
+
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -182,19 +193,79 @@ pub fn encode_id(id: &str) -> String {
     url.query().unwrap_or_default().trim_start_matches("id=").replace('+', "%20")
 }
 
+pub const SHARE_PREFIX: &str = "https://oryva.ink/s/";
+
+pub fn share_token(link: &str) -> Option<&str> {
+    let prefix = link.get(..SHARE_PREFIX.len())?;
+    let token = &link[SHARE_PREFIX.len()..];
+    (prefix.eq_ignore_ascii_case(SHARE_PREFIX) && token.len() == 22 && valid_id(token)).then_some(token)
+}
+
 pub fn public_playlist_target(input: &str) -> Option<String> {
     let input = input.trim();
     if let Ok(url) = Url::parse(input) {
-        if !matches!(url.scheme(), "http" | "https") || url.host_str() != Some("lane-app.site") {
+        if url.scheme() != "https" || url.host_str() != Some("oryva.ink")
+            || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
             return None;
         }
-        if let Some(token) = url.path().strip_prefix("/s/").filter(|token| valid_id(token)) {
-            return Some(format!("share:{token}"));
+        if url.path().starts_with("/s/") {
+            return share_token(input.split(['?', '#']).next()?).map(|token| format!("share:{token}"));
         }
         return url.query_pairs().find(|(key, value)| key == "id" && valid_id(value))
             .map(|(_, value)| value.into_owned());
     }
     valid_id(input).then(|| input.to_owned())
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct BioPreview {
+    pub kind: String,
+    pub target: String,
+    pub title: String,
+    pub subtitle: String,
+    pub avatar: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BioShare {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    entity_id: String,
+    profile: Option<PublicProfile>,
+    snapshot: Option<BioSnapshot>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BioSnapshot {
+    title: Option<String>,
+    subtitle: Option<String>,
+    cover_url: Option<String>,
+    artist_avatar_url: Option<String>,
+}
+
+fn bio_preview(token: &str, share: BioShare) -> Option<BioPreview> {
+    if share.id != token { return None; }
+    let kind = share.kind;
+    if kind == "profile" {
+        let p = share.profile?;
+        if !matches!(p.backend.as_str(), "liner" | "hyprr") || p.social.id.is_empty()
+            || !valid_profile_query(&p.social.username, true) || p.social.is_public == Some(false)
+            || p.social.privacy.as_ref().and_then(|v| v.is_public) == Some(false) { return None; }
+        let username = p.social.username;
+        return Some(BioPreview { kind, target: format!("{}:{username}", p.backend),
+            title: p.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&username).into(),
+            subtitle: format!("@{username}"), avatar: p.avatar_url });
+    }
+    if !matches!(kind.as_str(), "track" | "album" | "artist" | "playlist")
+        || !valid_id(&share.entity_id) { return None; }
+    let snapshot = share.snapshot?;
+    Some(BioPreview { kind, target: share.entity_id,
+        title: snapshot.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Oryva".into()),
+        subtitle: snapshot.subtitle.unwrap_or_default(),
+        avatar: snapshot.cover_url.filter(|s| !s.is_empty()).or(snapshot.artist_avatar_url) })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -704,34 +775,28 @@ impl Catalog {
     /// Resolve name-only artist credits without selecting an unrelated artist.
     pub fn artist_id_by_name(&self, name: &str) -> Result<Option<String>, String> {
         let expected = name.trim().to_lowercase();
-        Ok(self.search_catalog(name, "artist")?.into_iter().find_map(|item| match item {
-            catalog::SearchResult::Artist(artist) if artist.name.trim().to_lowercase() == expected => Some(artist.id),
-            _ => None,
-        }))
+        let mut exact = std::collections::BTreeSet::new();
+        let mut aliases = std::collections::BTreeSet::new();
+        for item in self.search_catalog(name, "artist")? {
+            if let catalog::SearchResult::Artist(artist) = item {
+                let id = canonical_artist_id(&artist.id).to_owned();
+                if artist.name.trim().to_lowercase() == expected { exact.insert(id); }
+                else if artist_name_matches(name, &artist.name) { aliases.insert(id); }
+            }
+        }
+        let mut matches = if exact.is_empty() { aliases } else { exact };
+        Ok(if matches.len() == 1 { matches.pop_first() } else { None })
     }
 
-    /// Resolve only canonical public Oryva shares, never a URL supplied by a bio.
-    pub fn shared_profile(&self, token: &str) -> Option<PublicProfile> {
+    /// The public website serves HTML. Resolve IDs via the share service, never a URL from a bio.
+    pub fn bio_preview(&self, token: &str) -> Option<BioPreview> {
         if token.len() != 22 || !valid_id(token) { return None; }
-        #[derive(Deserialize)]
-        struct Share {
-            id: String,
-            #[serde(rename = "type")]
-            kind: String,
-            profile: PublicProfile,
-        }
-        let response = self.client.get(format!("https://lane-app.site/v1/public/shares/{token}"))
+        let response = self.client.get(format!("{}/v1/public/shares/{token}", crate::account::LEGACY_API))
             .send().ok()?.error_for_status().ok()?;
-        let share: Share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024))).ok()?;
-        let mut profile = share.profile;
-        if share.id != token || share.kind != "profile" || !matches!(profile.backend.as_str(), "liner" | "hyprr")
-            || profile.social.id.is_empty() || !valid_profile_query(&profile.social.username, true)
-            || profile.social.is_public == Some(false)
-            || profile.social.privacy.as_ref().and_then(|p| p.is_public) == Some(false) {
-            return None;
-        }
-        profile.avatar_url = profile.avatar_url.map(|url| self.profile_media_url(&url));
-        Some(profile)
+        let share = serde_json::from_reader(std::io::BufReader::new(response.take(2 * 1024 * 1024))).ok()?;
+        let mut preview = bio_preview(token, share)?;
+        preview.avatar = preview.avatar.map(|url| self.profile_media_url(&url));
+        Some(preview)
     }
 
     /// Use the same public username lookup as the original Oryva SearchPage.
@@ -889,7 +954,7 @@ impl Catalog {
     pub fn details(&self, kind: catalog::DetailKind, id: &str) -> Result<catalog::Details, String> {
         if kind == catalog::DetailKind::Artist && self.oryva.as_str().trim_end_matches('/') == ORYVA_API
             && id.starts_with("UC") && valid_id(id) {
-            return self.music_artist(id);
+            return self.music_artist(canonical_artist_id(id));
         }
         if kind == catalog::DetailKind::Album && self.oryva.as_str().trim_end_matches('/') == ORYVA_API
             && let Some(raw) = id.strip_prefix("sc_playlist_").and_then(|s| s.parse::<u64>().ok()) {
@@ -986,13 +1051,20 @@ impl Catalog {
         let mut successful = false;
         let mut last_error = String::new();
         let mut attempted = HashSet::new();
+        let mut fallback = None;
         for (text, kind) in [(query.as_str(), "track"), (query.as_str(), "all"), (title, "track")] {
-            if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
+            if Instant::now() >= deadline {
+                return fallback.map(Some).ok_or_else(|| "Chart lookup timed out".into());
+            }
             if !attempted.insert((text, kind)) { continue; }
             match self.recording_candidates(text, kind, title, artist) {
                 Ok(tracks) => {
                     successful = true;
-                    if let Some(track) = chart_match::select(title, artist, tracks.into_iter().inspect(&mut inspect)) { return Ok(Some(track)); }
+                    if let Some(track) = chart_match::select(title, artist, tracks.into_iter().inspect(&mut inspect)) {
+                        if chart_match::same_recording_label(title, artist, &track) { return Ok(Some(track)); }
+                        // A credit embedded in an upload title is weaker than a catalog credit.
+                        fallback.get_or_insert(track);
+                    }
                 }
                 Err(error) => {
                     if error.contains("429") { return Err(error); }
@@ -1000,6 +1072,7 @@ impl Catalog {
                 }
             }
         }
+        if fallback.is_some() { return Ok(fallback); }
         if Instant::now() >= deadline { return Err("Chart lookup timed out".into()); }
         match self.audius_tracks("search", &[("query", query.as_str()), ("limit", "20")], 20) {
             Ok(tracks) => {
@@ -2265,6 +2338,11 @@ fn liner_audio_suffix(mime_type: &str, codec: Option<&str>) -> Option<&'static s
     }
 }
 
+pub fn soundcloud_track_id(id: &str) -> Option<u64> {
+    let AudioSourceId::SoundCloud(raw) = audio_source_id(id)? else { return None };
+    raw.parse().ok().filter(|n| *n > 0)
+}
+
 pub fn youtube_video_id(id: &str) -> Option<&str> {
     match audio_source_id(id) {
         Some(AudioSourceId::YouTube(video_id)) => Some(video_id),
@@ -3173,6 +3251,39 @@ mod chart_tests {
 
 #[cfg(test)]
 mod public_profile_tests {
+    #[test]
+    fn bio_share_requires_matching_public_identity() {
+        let token = "abcdefghijklmnopqrst-_";
+        let share = |public| serde_json::from_value(serde_json::json!({
+            "id": token, "type": "profile", "entityId": "user",
+            "profile": {"id":"user", "username":"listener", "authBackend":"hyprr",
+                        "displayName":"  Имя ", "privacy":{"isPublic":public}}
+        })).unwrap();
+        let preview = super::bio_preview(token, share(true)).unwrap();
+        assert_eq!(preview.target, "hyprr:listener");
+        assert_eq!(preview.title, "Имя");
+        assert!(super::bio_preview(token, share(false)).is_none());
+        assert!(super::bio_preview("other", share(true)).is_none());
+        assert_eq!(super::public_playlist_target(&format!("https://oryva.ink/s/{token}")),
+            Some(format!("share:{token}")));
+        assert!(super::public_playlist_target(&format!("https://lane-app.site/s/{token}")).is_none());
+    }
+
+    #[test]
+    fn bio_media_uses_snapshot_and_known_types_only() {
+        for kind in ["artist", "playlist", "album", "track", "unknown"] {
+            let share = serde_json::from_value(serde_json::json!({
+                "id":"token", "type":kind, "entityId":"item",
+                "snapshot":{"title":"Title", "artistAvatarUrl":"avatar"}
+            })).unwrap();
+            let preview = super::bio_preview("token", share);
+            if kind == "unknown" { assert!(preview.is_none()); continue; }
+            let preview = preview.unwrap();
+            assert_eq!(preview.target, "item");
+            assert_eq!(preview.avatar.as_deref(), Some("avatar"));
+        }
+    }
+
     #[test]
     fn public_card_keeps_music_and_nullable_statistics() {
         let profile: super::PublicProfile = serde_json::from_value(serde_json::json!({

@@ -1,6 +1,6 @@
 import { Language } from "language.slint";
 import { Shell, Theme } from "chrome.slint";
-import { MenuSurface } from "menu.slint";
+import { LibraryPopup } from "menu.slint";
 
 component ChoiceIcon inherits Rectangle {
     in property <int> index;
@@ -41,8 +41,9 @@ export component AppearancePicker inherits Rectangle {
     private property <int> current;
     width: login ? (root.selected == 17 && !root.theme ? max(136px, caption.preferred-width + 68px) : 136px) : max(130px, caption.preferred-width + 68px); height: 36px;
     border-radius: 10px;
-    border-width: 1px;
-    border-color: trigger.has-focus ? #888892 : transparent;
+    private property <bool> pointer-focus;
+    border-width: trigger.has-focus && !root.pointer-focus && !Shell.mobile ? 1px : 0px;
+    border-color: #888892;
     background: login ? (hit.has-hover ? #28282a : #202022) : Theme.ink.transparentize(0.94);
     accessible-role: button;
     accessible-label: Language.t(root.theme ? "Theme" : "Select language") + ": " + caption.text;
@@ -51,10 +52,6 @@ export component AppearancePicker inherits Rectangle {
     function open() {
         root.current = root.selected;
         choices.show();
-    }
-    function choose(index: int) {
-        choices.close();
-        root.chosen(root.theme ? root.theme-order[index] : index);
     }
     ChoiceIcon { index: root.theme ? root.theme-order[root.selected] : root.selected; theme: root.theme; x: 13px; }
     caption := Text {
@@ -65,11 +62,14 @@ export component AppearancePicker inherits Rectangle {
     }
     Image {
         x: parent.width - 25px; width: 12px; height: 12px;
-        source: choices.is-open ? @image-url("icons/up.svg") : @image-url("icons/down.svg");
+        source: @image-url("icons/down.svg");
+        transform-rotation: choices.is-open ? 180deg : 0deg;
+        animate transform-rotation { duration: Shell.reduced-motion ? 0ms : 150ms; }
         colorize: root.login ? #ffffffb0 : Theme.secondary;
     }
     trigger := FocusScope {
         enabled: root.enabled;
+        changed has-focus => { if !self.has-focus { root.pointer-focus = false; } }
         key-pressed(event) => {
             if event.text == Key.Return || event.text == " " || event.text == Key.DownArrow {
                 root.open();
@@ -80,23 +80,31 @@ export component AppearancePicker inherits Rectangle {
     }
     hit := TouchArea {
         enabled: root.enabled; mouse-cursor: pointer;
-        clicked => { trigger.focus(); root.open(); }
+        clicked => { root.pointer-focus = true; trigger.focus(); root.open(); }
     }
-    choices := PopupWindow {
-        width: max(root.theme ? 150px : 220px, root.width);
-        height: min(360px, Shell.window-height - 32px);
-        x: root.login ? 0px : root.width - self.width;
-        y: min(root.height + 6px, Shell.window-height - root.absolute-position.y - self.height - 16px);
-        close-policy: close-on-click-outside;
-        FocusScope {
+    choices := LibraryPopup {
+        dropdown: true; align-left: root.login; inset: 0px;
+        panel-width: max(root.theme ? 150px : 220px, root.width);
+        origin: root.absolute-position; button: root.absolute-position;
+        trigger-width: root.width; trigger-height: root.height;
+        max-panel-height: min(360px, max(40px, root.absolute-position.y - 12px,
+            Shell.window-height - root.absolute-position.y - root.height - Shell.bottom-inset - 12px));
+        inner-scroll: true;
+        opened => { list-keys.focus(); list-keys.scroll-to-current(); }
+        list-keys := FocusScope {
+            height: choices.max-panel-height;
+            function choose(index: int) {
+                choices.dismiss();
+                root.chosen(root.theme ? root.theme-order[index] : index);
+            }
             function scroll-to-current() {
                 let y = root.current * 43px;
                 menu-list.content-y = clamp(menu-list.content-y, -y, menu-list.height - y - 40px);
             }
             init => { self.focus(); self.scroll-to-current(); }
             key-pressed(event) => {
-                if event.text == Key.Escape { choices.close(); return accept; }
-                if event.text == Key.Return || event.text == " " { root.choose(root.current); return accept; }
+                if event.text == Key.Escape || event.text == Key.Back { choices.dismiss(); return accept; }
+                if event.text == Key.Return || event.text == " " { self.choose(root.current); return accept; }
                 if event.text == Key.UpArrow || event.text == Key.DownArrow {
                     root.current = clamp(root.current + (event.text == Key.UpArrow ? -1 : 1), 0, root.names.length - 1);
                     self.scroll-to-current();
@@ -104,7 +112,8 @@ export component AppearancePicker inherits Rectangle {
                 }
                 return reject;
             }
-            MenuSurface {
+            Rectangle {
+                y: 0px; height: parent.height;
                 accessible-role: list;
                 menu-list := Flickable {
                     x: 9px; y: 9px; width: parent.width - 18px; height: parent.height - 18px;
@@ -115,7 +124,7 @@ export component AppearancePicker inherits Rectangle {
                         background: (root.login && option.has-hover) || root.current == index ? Theme.hover : transparent;
                         accessible-role: list-item; accessible-label: option-text.text;
                         accessible-item-selected: root.selected == index;
-                        accessible-action-default => { root.choose(index); }
+                        accessible-action-default => { list-keys.choose(index); }
                         ChoiceIcon { x: 12px; theme: root.theme; index: root.theme ? root.theme-order[index] : index; }
                         option-text := Text {
                             x: 36px; width: parent.width - (root.selected == index ? 61px : 40px);
@@ -127,7 +136,7 @@ export component AppearancePicker inherits Rectangle {
                             x: parent.width - 24px; width: 12px; height: 12px;
                             source: @image-url("icons/check.svg"); colorize: Theme.foreground;
                         }
-                        option := TouchArea { mouse-cursor: pointer; clicked => { root.choose(index); } }
+                        option := TouchArea { mouse-cursor: pointer; clicked => { list-keys.choose(index); } }
                     }
                 }
             }

@@ -135,6 +135,7 @@ pub struct Preferences {
     pub global_shortcuts: std::collections::BTreeMap<String, ShortcutBinding>,
     pub global_shortcuts_enabled: bool,
     pub pause_on_device_change: bool,
+    pub crossfade_seconds: u8,
     pub audio_output_id: String,
     pub audio_quality: AudioQuality,
     /// Fullscreen artwork: all effects, balanced, lite, or static blur.
@@ -178,6 +179,8 @@ pub struct Preferences {
     pub hide_spotify_imports: bool,
     pub remember_library_category: bool,
     pub remember_library_layout: bool,
+    #[serde(default)]
+    pub classic_mobile_cover: bool,
     pub library_category: i32,
     pub library_list_layout: bool,
     /// Logical pixels, four categories in grid order followed by list order.
@@ -203,6 +206,7 @@ impl Default for Preferences {
             global_shortcuts: Default::default(),
             global_shortcuts_enabled: false,
             pause_on_device_change: true,
+            crossfade_seconds: 0,
             audio_output_id: String::new(),
             audio_quality: AudioQuality::High,
             fullscreen_visual_quality: 0,
@@ -254,6 +258,7 @@ impl Default for Preferences {
             download_limit_gb: 5,
             remember_library_category: false,
             remember_library_layout: false,
+            classic_mobile_cover: false,
             library_category: 0,
             library_list_layout: false,
             library_scroll: [0; 8],
@@ -669,13 +674,15 @@ mod transport_tests {
             "volume": 0.4, "playbackRate": 1.25, "pitchSemitones": -3.0,
             "isEqEnabled": true, "eqGains": [1.0, -2.0],
             "eqCustomPresets": [{"id":"custom", "name":"Test","gains":[1.0]}],
-            "isReverbEnabled": true, "reverbLevel": 0.2
+            "isReverbEnabled": true, "reverbLevel": 0.2, "crossfadeSeconds": 15
         })).unwrap();
         let value = serde_json::to_value(&saved.preferences).unwrap();
         assert_eq!(value["isEqEnabled"], true);
         assert_eq!(value["eqCustomPresets"][0]["id"], "custom");
         assert_eq!(value["playbackRate"], 1.25);
         assert_eq!(value["reverbLevel"], 0.2);
+        assert_eq!(value["crossfadeSeconds"], 15);
+        assert_eq!(serde_json::from_str::<Preferences>("{}").unwrap().crossfade_seconds, 0);
     }
 
     #[test]

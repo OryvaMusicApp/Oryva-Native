@@ -36,6 +36,8 @@ mod provider_window;
 mod profile_media;
 mod effects;
 mod lyrics;
+#[cfg(all(test, not(target_os = "android")))]
+mod touch_scroll;
 mod home;
 mod history;
 mod home_snapshot;
@@ -300,6 +302,29 @@ fn missing_artwork(id: &str, known: Option<&Track>) -> Option<String> {
         .map(|video| format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"))
 }
 
+// Connect intentionally discards peer URLs. Resolve artwork using only a
+// validated provider ID, without writing a synthetic URL into saved tracks.
+fn queue_artwork(id: &str) -> Option<String> {
+    if oryva_platform::element::track_link(id).is_some() {
+        return Some(format!("element:song/{id}"));
+    }
+    if let Some(n) = oryva_platform::catalog::soundcloud_track_id(id) {
+        return Some(format!("soundcloud-art:{n}"));
+    }
+    missing_artwork(id, None)
+}
+
+#[test]
+fn queue_covers_use_canonical_provider_ids() {
+    assert_eq!(queue_artwork("abcdefghijk").as_deref(), Some("https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"));
+    assert_eq!(queue_artwork("el:42").as_deref(), Some("element:song/el:42"));
+    assert_eq!(queue_artwork("sc:17").as_deref(), Some("soundcloud-art:17"));
+    assert_eq!(queue_artwork("soundcloud:tracks:17"), queue_artwork("sc:17"));
+    for bad in ["local:123", "el:00", "sc:1/2", "https://example.invalid", "sc:0"] {
+        assert!(queue_artwork(bad).is_none());
+    }
+}
+
 #[test]
 fn missing_chart_art_prefers_known_cover_and_only_builds_youtube_thumbnails_for_video_ids() {
     let track = Track { cover_url: "https://example.invalid/album.jpg".into(), ..Default::default() };
@@ -319,6 +344,8 @@ impl State {
                 let Some(root) = local_media::root() else { return slint::Image::default() };
                 self.covers.get_or_request(key, || CoverSource::Local(root, id.to_owned()))
             } else if let Some(url) = url.strip_prefix("profile-banner:") {
+                // Preserve the full width of a panorama before the viewport crops it.
+                let key = CoverKey { size: if url.starts_with("apple-artist:") { 1600 } else { 1920 }, ..key };
                 self.covers.get_or_request(key, || CoverSource::Banner(url.into()))
             } else {
                 self.covers.get_or_request(key, || CoverSource::Remote(url.clone()))
@@ -554,6 +581,8 @@ impl State {
         app.set_return_home_offset(0.0);
         app.set_vibe_language_picker_open(false);
         app.set_now_index(-1);
+        app.set_outgoing_cover(0);
+        app.set_crossfade_progress(1.);
         app.set_now_title("".into());
         app.set_now_artists("".into());
         app.set_now_credits(Default::default());
@@ -662,6 +691,13 @@ impl State {
         if let Some(url) = missing_artwork(&track.id, self.index_of(&track.id).and_then(|i| self.track(i))) {
             track.cover_url = url;
         }
+    }
+
+    fn fill_queue_artwork(&mut self, index: usize) {
+        if self.track_cover_slots.row_data(index) != Some(0) { return; }
+        let Some(url) = self.track(index).and_then(|track| queue_artwork(&track.id)) else { return };
+        let slot = self.register_cover(&url);
+        self.track_cover_slots.set_row_data(index, slot);
     }
 
     fn register_tracks(&mut self, tracks: Vec<Track>) -> Vec<usize> {
@@ -1105,7 +1141,8 @@ fn rebuild_grid(ui: &MainWindow, state: &mut State) {
     let width = ui.window().size().width as f32 / scale;
     let height = ui.window().size().height as f32 / scale;
     let content = ui.get_liked_grid_width();
-    let columns = (((content + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
+    let columns = (((content + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize)
+        .max(if ui.get_mobile() { 2 } else { 1 });
     let card_width = (content + CARD_GAP) / columns as f32 - CARD_GAP;
     state.window_width = width;
     state.window_height = height;
@@ -1391,6 +1428,33 @@ fn audio_smoke(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>>
 #[cfg(target_os = "android")]
 static ANDROID_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+#[cfg(any(test, target_os = "android"))]
+fn mobile_scale(size: slint::PhysicalSize, density: f32) -> f32 {
+    let w = size.width as f32;
+    let h = size.height as f32;
+    if w == 0. || h == 0. { return density; }
+    // Keep portrait phones on one layout grid. Wider tablet windows retain
+    // their space, and the IME is an inset, not a change in display size.
+    if w >= 600. * density && h < w * 1.75 { return density; }
+    (w / 390.).min(h / 600.).max(w / 600.)
+}
+
+#[test]
+fn phone_layout_is_independent_of_pixel_density() {
+    for (w, h, density) in [(480, 854, 0.75), (720, 1280, 2.5), (918, 2000, 2.55),
+        (1080, 2400, 2.), (1440, 3200, 4.)] {
+        let scale = mobile_scale(slint::PhysicalSize::new(w, h), density);
+        assert!((w as f32 / scale - 390.).abs() < 0.01);
+    }
+    assert_eq!(mobile_scale(slint::PhysicalSize::new(1600, 2400), 2.), 2.);
+    assert_eq!(mobile_scale(slint::PhysicalSize::new(480, 600), 2.), 1.);
+}
+
+#[cfg(target_os = "android")]
+thread_local! {
+    static MOBILE_WINDOW: std::cell::RefCell<slint::Weak<MainWindow>> = Default::default();
+}
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: slint::android::AndroidApp) {
@@ -1413,7 +1477,22 @@ fn android_main(app: slint::android::AndroidApp) {
             return;
         }
     }
-    if let Err(error) = slint::android::init(app.clone()) {
+    use slint::android::android_activity::{MainEvent, PollEvent};
+    let display = app.clone();
+    if let Err(error) = slint::android::init_with_event_listener(app.clone(), move |event| {
+        if !matches!(event, PollEvent::Main(MainEvent::InitWindow { .. }
+            | MainEvent::ConfigChanged { .. } | MainEvent::WindowResized { .. })) { return; }
+        let Some(ui) = MOBILE_WINDOW.with_borrow(|weak| weak.upgrade()) else { return };
+        let window = ui.window();
+        let density = display.config().density().unwrap_or(160) as f32 / 160.;
+        let scale_factor = mobile_scale(window.size(), density);
+        if scale_factor > 0. && (window.scale_factor() - scale_factor).abs() > 0.001 {
+            window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+            // Re-sync the native surface geometry AND system bar insets at this scale.
+            if let Err(error) = window.show() { eprintln!("Oryva: Android resize: {error}"); }
+            window.request_redraw();
+        }
+    }) {
         eprintln!("Oryva: Android initialization failed: {error}");
         return;
     }
@@ -1498,6 +1577,8 @@ fn run_ui(
     let ui = MainWindow::new()?;
     ui.set_native_window_clip(cfg!(windows));
     ui.set_mobile(cfg!(target_os = "android"));
+    #[cfg(target_os = "android")]
+    MOBILE_WINDOW.replace(ui.as_weak());
     #[cfg(target_os = "android")]
     let _controls = activity.as_ref().and_then(|app| android_media::install(app, &ui));
     #[cfg(target_os = "android")]
@@ -2053,9 +2134,14 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         || state.queue_model.row_count() != state.desktop.player.queue().entries().len()) {
         let missing: Vec<_> = state.desktop.player.queue().entries().iter()
             .filter(|track| state.index_of(&track.id).and_then(|i| state.track(i))
-                .is_none_or(|old| old.music_video_type.is_none() && track.music_video_type.is_some()))
+                .is_none_or(|old| old.music_video_type.is_none() && track.music_video_type.is_some()
+                    || old.cover_url.is_empty() && !track.cover_url.is_empty()))
             .map(|track| (**track).clone()).collect();
         if !missing.is_empty() { state.register_tracks(missing); }
+        let missing_slots: Vec<_> = state.desktop.player.queue().entries().iter()
+            .filter_map(|t| state.index_of(&t.id))
+            .filter(|&i| state.track_cover_slots.row_data(i) == Some(0)).collect();
+        for index in missing_slots { state.fill_queue_artwork(index); }
     }
     #[cfg(target_os = "android")]
     android_media::publish(ui, state);
@@ -2069,6 +2155,13 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         && current.is_some_and(|track| oryva_platform::account::comments::supported(&track.id)));
     let index = current.and_then(|track| state.index_of(&track.id));
     let artwork_changed = index != state.shown_index;
+    let fade = state.desktop.crossfade_progress().filter(|_| remote.is_none() && index.is_some());
+    if artwork_changed {
+        let slot = state.shown_index.filter(|_| index.is_some() && player.fullscreen)
+            .and_then(|i| state.track_cover_slots.row_data(i));
+        app.set_outgoing_cover(slot.unwrap_or(0));
+    }
+    app.set_crossfade_progress(fade.unwrap_or(1.));
     if artwork_changed {
         state.shown_index = index;
         app.set_now_index(index.map_or(-1, |index| index as i32));

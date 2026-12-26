@@ -2803,8 +2803,6 @@ dependencies = [
 [[package]]
 name = "i-slint-core"
 version = "1.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8764dedbc051cd5813c320dfe91e0c5be99169f171e1385c6fc183ae7e1b90ba"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -4644,6 +4642,7 @@ dependencies = [
  "futures-lite",
  "glib",
  "global-hotkey",
+ "i-slint-core",
  "icu_locale_core",
  "icu_normalizer",
  "icu_plurals",

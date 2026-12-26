@@ -209,6 +209,8 @@ pub struct Collections {
     last_artist: Option<(std::time::Instant, String, Collection)>,
     discography: Option<ArtistCatalog>,
     artist_sources: Option<(u64, Receiver<Vec<(String, Vec<Track>)>>)>,
+    release_tracks: Option<Receiver<Vec<Track>>>,
+    releases_started: bool,
     cache_job: Option<CacheJob>,
     tab_queries: [SharedString; 4],
     cached_count: Option<i32>,
@@ -598,7 +600,9 @@ fn release_rows(state: &mut State, mut releases: Vec<ArtistRelease>, seen: &mut 
             Some("single") => Some(crate::locale::lookup(language, "Single").to_owned()),
             _ => None,
         };
-        let subtitle = [kind, year].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let count = r.total_tracks.or(r.track_count).filter(|n| *n > 1.)
+            .map(|n| crate::locale::media_count(language, n as i32, true).to_string());
+        let subtitle = [kind, year, count].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let mut tile = row(ALBUM, &r.id, &r.title, &subtitle, "");
         tile.explicit = r.explicit.unwrap_or(false);
         if let Some(cover) = r.cover {
@@ -766,7 +770,7 @@ fn artist_match(track: &Track, target: &CollectionRow) -> bool {
     let id = target.id.as_str();
     let matches = |credit: Option<&str>, name: &str| {
         match credit.filter(|s| !s.is_empty() && *s != "unknown") {
-            Some(key) if !id.is_empty() && id != "unknown" => key == id
+            Some(key) if !id.is_empty() && id != "unknown" => oryva_platform::catalog::canonical_artist_id(key) == oryva_platform::catalog::canonical_artist_id(id)
                 || key == target.element_artist_id.as_str(),
             _ => !target.title.is_empty() && name.trim().to_lowercase() == target.title.trim().to_lowercase(),
         }
@@ -836,6 +840,9 @@ pub(crate) fn open_home_release(ui: &MainWindow, state: &mut State, target: Coll
 
 fn load(ui: &MainWindow, state: &mut State, mut target: CollectionRow) {
     let app = ui.global::<App>();
+    if target.kind == ARTIST {
+        target.id = oryva_platform::catalog::canonical_artist_id(&target.id).into();
+    }
     // A name match on a search card is only a candidate. Keep a direct
     // Element selection on its original ID, and verify any secondary ID
     // against recordings before using it for saved tracks or sharing.
@@ -845,6 +852,8 @@ fn load(ui: &MainWindow, state: &mut State, mut target: CollectionRow) {
     let collections = &mut state.collections;
     collections.pending = None;
     collections.artist_sources = None;
+    collections.release_tracks = None;
+    collections.releases_started = false;
     collections.discography = None;
     collections.country = None;
     collections.youtube_request = None;
@@ -877,6 +886,7 @@ fn load(ui: &MainWindow, state: &mut State, mut target: CollectionRow) {
     app.set_artist_plays(ModelRc::default());
     app.set_artist_verified(false);
     app.set_artist_banner(0);
+    app.set_artist_photo(0);
     app.set_artist_loading(target.kind == ARTIST);
     app.set_collection_loading(matches!(target.kind, COUNTRY | ALBUM));
     app.set_detail_status("Loading…".into());
@@ -1015,7 +1025,7 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
         .and_then(|owner| crate::desktop::profile_dir().ok().map(|dir|
             oryva_platform::artwork_cache::ArtworkCache::library(&dir, owner)));
     std::thread::spawn(move || {
-        let key = if target_kind == ARTIST { format!("artist-v4:{target_id}:{title}") }
+        let key = if target_kind == ARTIST { format!("artist-v6:{target_id}:{title}") }
             else { format!("collection:{target_kind}:{target_id}") };
         if let Some(bytes) = cache.as_ref().and_then(|disk| disk.read(&key, std::time::Duration::from_secs(180)))
             && let Ok(collection) = serde_json::from_slice::<Collection>(&bytes)
@@ -1038,6 +1048,11 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
         let mut result = if let Some((access, request)) = youtube {
             access.tracks_until(&target_id, || request.upgrade().is_none()).map_err(str::to_owned)
                 .map(|tracks| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related: Vec::new(), artist: ArtistInfo::default() })
+        } else if target_kind == ALBUM && target_id.starts_with("apple-release:") {
+            catalog.apple_release_tracks(&target_id, true).filter(|rows| !rows.is_empty())
+                .map(|tracks| Collection { title, subtitle, cover_url, tracks, playlist_id: None,
+                    description: String::new(), related: Vec::new(), artist: ArtistInfo::default() })
+                .ok_or_else(|| "No matching tracks found".to_owned())
         } else if target_kind == ARTIST && target_id.starts_with("el_artist:") {
             catalog.element.artist_page(&title, &target_id, element_epoch).map(|(portrait, tracks)| Collection {
                 title, subtitle: String::new(),
@@ -1060,7 +1075,8 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
                         artist: ArtistInfo { releases, warning, ..Default::default() } })
                 }
             }
-        } else if target_kind == ARTIST && target_id.is_empty() {
+        } else if target_kind == ARTIST && (target_id.is_empty() || target_id == "unknown"
+            || oryva_platform::catalog::artist_name_matches(&target_id, &title)) {
             let element = origin.as_ref().is_some_and(|song| song.id.starts_with("el:"))
                 .then(|| catalog.element.search_artists(&title, catalog.element.revision()).ok())
                 .flatten().and_then(|rows| {
@@ -1084,6 +1100,24 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
                     collection
                 })
             }) }
+        } else if target_kind == ARTIST && target_id.starts_with("UC") {
+            let mut page = catalog.details(DetailKind::Artist, &target_id).map(|d| from_details(&catalog, d));
+            let needs_recovery = page.as_ref().is_ok_and(|p| {
+                (p.tracks.is_empty() && p.artist.releases.iter().all(Vec::is_empty))
+                    || (!title.is_empty() && !oryva_platform::catalog::artist_name_matches(&title, &p.title)
+                        && !origin.as_ref().is_some_and(|song| p.tracks.iter().any(|t| t.id == song.id)))
+            }) || page.as_ref().is_err_and(|e| !oryva_platform::catalog::is_rate_limited(e));
+            if needs_recovery && !title.is_empty()
+                && let Ok(Some(id)) = catalog.artist_id_by_name(&title)
+                && id != target_id
+                && let Ok(Details::Artist(recovered)) = catalog.details(DetailKind::Artist, &id)
+                && oryva_platform::catalog::artist_name_matches(&title, &recovered.artist.name)
+                && !(recovered.tracks.is_empty() && recovered.albums.is_empty() && recovered.singles.is_empty()) {
+                let mut collection = from_details(&catalog, Details::Artist(recovered));
+                collection.playlist_id = Some(id);
+                page = Ok(collection);
+            }
+            page
         } else if target_id.starts_with("au_user_") || target_id.starts_with("au_playlist_") {
             catalog.audius_collection(kind(target_kind), &target_id)
                 .map(|(tracks, related)| Collection { playlist_id: None, title, subtitle, description: String::new(), cover_url, tracks, related, artist: ArtistInfo::default() })
@@ -1123,7 +1157,13 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
                 candidates.extend(rows);
             }
             let reference = if apple.is_some() { candidates.pop() }
-                else { ArtistCatalog::select_for_track(&name, &page.tracks, candidates, origin.as_ref()) };
+                else { ArtistCatalog::select_for_track(&name, &page.tracks, candidates, origin.as_ref())
+                    .filter(|reference| {
+                        // A partial external catalog must not reduce an established
+                        // artist's full discography to a single matching recording.
+                        !reference.mixed || !page.artist.verified || page.tracks.len() < 5
+                            || page.tracks.iter().filter(|t| reference.rank(t).is_some()).take(2).count() == 2
+                    }) };
             if apple.is_some() && reference.is_none() {
                 let _ = sender.send(Err("Artist unavailable".into()));
                 return;
@@ -1263,6 +1303,47 @@ fn cache_playlist(state: &mut State, target: &CollectionRow, offline: bool) -> O
         let _ = send.send((saved, if offline { total } else { seen.len() }));
     }).ok()?;
     Some(CacheJob { offline, _youtube: guard, cancel, result })
+}
+
+fn expand_discography(ui: &MainWindow, state: &mut State) {
+    let app = ui.global::<App>();
+    let target = app.get_detail();
+    if target.kind != ARTIST || !target.id.starts_with("UC") || state.collections.releases_started { return; }
+    let Some(catalog) = state.catalog.clone() else { return };
+    let ids: Vec<_> = app.get_detail_related().iter().chain(app.get_artist_singles().iter())
+        .filter(|r| ["MPRE", "MPL", "OLAK", "apple-release:"].iter().any(|prefix| r.id.starts_with(prefix)))
+        .map(|r| r.id.to_string()).collect();
+    if ids.is_empty() { return; }
+    let (send, receive) = mpsc::sync_channel(1);
+    state.collections.release_tracks = Some(receive);
+    state.collections.releases_started = true;
+    let name = target.title.to_string();
+    let artist = target.id.to_string();
+    std::thread::spawn(move || {
+        for batch in ids.chunks(4) {
+            let rows = std::thread::scope(|scope| {
+                let jobs = batch.iter().map(|id| {
+                    let catalog = &catalog;
+                    let name = &name;
+                    let artist = &artist;
+                    scope.spawn(move || {
+                        if id.starts_with("apple-release:") {
+                            return catalog.apple_release_tracks(id, false).unwrap_or_default().into_iter()
+                                .filter(|t| t.artist_list.iter().flatten().any(|a|
+                                    oryva_platform::catalog::artist_name_matches(&a.name, name))).collect::<Vec<_>>();
+                        }
+                        catalog.album_with_editions(id, false).into_iter().flat_map(|(album, _)| album.tracks)
+                            .filter(|t| t.track.catalog_unavailable != Some(true) && t.track.artists.iter().any(|a|
+                                oryva_platform::catalog::canonical_artist_id(&a.id) == artist.as_str()
+                                || oryva_platform::catalog::artist_name_matches(&a.name, name)))
+                            .map(|t| catalog.oryva_track(t.track)).collect()
+                    })
+                }).collect::<Vec<_>>();
+                jobs.into_iter().filter_map(|job| job.join().ok()).flatten().collect()
+            });
+            if send.send(rows).is_err() { break; }
+        }
+    });
 }
 
 pub fn poll(ui: &MainWindow, state: &mut State) {
@@ -1438,6 +1519,23 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
         }
         return;
     }
+    if let Some(rx) = &state.collections.release_tracks {
+        let app = ui.global::<App>();
+        if app.get_page() != 9 || app.get_detail().kind != ARTIST {
+            state.collections.release_tracks = None;
+        } else {
+            match rx.try_recv() {
+                Ok(mut rows) => {
+                    if let Some(reference) = state.collections.discography.as_ref().filter(|r| r.mixed) {
+                        rows.retain(|t| reference.rank(t).is_some());
+                    }
+                    append_artist_tracks(ui, state, rows);
+                }
+                Err(TryRecvError::Disconnected) => state.collections.release_tracks = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
     // Merge after the base page is shown; never cache account-specific rows
     // in the artist snapshot or hold up a cached page for a cold connection.
     if state.collections.pending.is_none()
@@ -1460,41 +1558,20 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
             state.collections.artist_sources = None;
             return;
         }
-        let mut indices = state.collections.indices.clone();
-        let base = indices.iter().filter_map(|&i| state.track(i)).collect::<Vec<_>>();
+        let base = state.collections.indices.iter().filter_map(|&i| state.track(i)).collect::<Vec<_>>();
         let (element_id, mut rows) = verified_artist_tracks(&app.get_detail().title, &base, sources, state.collections.discography.as_ref());
         if !element_id.is_empty() && let Some(target) = state.collections.current.as_mut()
             && target.element_artist_id.is_empty() {
             target.element_artist_id = element_id.into();
             app.set_detail(target.clone());
             refresh_artist_saved(ui, state);
-            if let Some(reference) = &state.collections.discography {
+            if let Some(reference) = state.collections.discography.as_ref().filter(|r| r.mixed) {
                 rows.extend(app.get_artist_saved().iter().filter_map(|row| state.track(row.index as usize))
                     .filter(|t| t.catalog_unavailable != Some(true) && t.only_on_device.is_none()
                         && reference.rank(t).is_some()).cloned());
             }
         }
-        let extra = unique_artist_tracks(indices.iter().filter_map(|&i| state.track(i)), rows);
-        if extra.is_empty() { return; }
-        let mut titles = app.get_detail_tracks().iter().map(|r| r.title).collect::<Vec<_>>();
-        titles.extend(extra.iter().map(|t| SharedString::from(t.title.as_str())));
-        let mut plays = app.get_artist_plays().iter().collect::<Vec<_>>();
-        let language = ui.global::<crate::Language>().get_selected() as usize;
-        plays.extend(extra.iter().map(|track| artist_play_label(track, language)));
-        indices.extend(state.register_tracks(extra));
-        if let Some(reference) = &state.collections.discography
-            && app.get_selection_scope() != 9 && plays.len() == indices.len() && titles.len() == indices.len() {
-            let mut order: Vec<_> = (0..indices.len()).collect();
-            order.sort_by_cached_key(|&i| state.track(indices[i]).and_then(|t| reference.rank(t)).unwrap_or(usize::MAX));
-            indices = order.iter().map(|&i| indices[i]).collect();
-            titles = order.iter().map(|&i| titles[i].clone()).collect();
-            plays = order.iter().map(|&i| plays[i].clone()).collect();
-        }
-        app.set_artist_plays(model(plays));
-        app.set_detail_ready(true);
-        app.set_detail_status("".into());
-        set_tracks(ui, state, indices, &titles);
-        supplement_singles(ui, state);
+        append_artist_tracks(ui, state, rows);
         return;
     }
     let Some(receiver) = &state.collections.pending else { return };
@@ -1506,6 +1583,33 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
     state.collections.pending = None;
     state.collections.youtube_request = None;
     finish(ui, state, result);
+}
+
+fn append_artist_tracks(ui: &MainWindow, state: &mut State, rows: Vec<Track>) {
+    if rows.is_empty() { return; }
+    let app = ui.global::<App>();
+    let mut indices = state.collections.indices.clone();
+    let extra = unique_artist_tracks(indices.iter().filter_map(|&i| state.track(i)), rows);
+    if extra.is_empty() { return; }
+    let mut titles = app.get_detail_tracks().iter().map(|r| r.title).collect::<Vec<_>>();
+    titles.extend(extra.iter().map(|t| SharedString::from(t.title.as_str())));
+    let mut plays = app.get_artist_plays().iter().collect::<Vec<_>>();
+    let language = ui.global::<crate::Language>().get_selected() as usize;
+    plays.extend(extra.iter().map(|track| artist_play_label(track, language)));
+    indices.extend(state.register_tracks(extra));
+    if let Some(reference) = state.collections.discography.as_ref().filter(|r| r.mixed)
+        && app.get_selection_scope() != 9 && plays.len() == indices.len() && titles.len() == indices.len() {
+        let mut order: Vec<_> = (0..indices.len()).collect();
+        order.sort_by_cached_key(|&i| state.track(indices[i]).and_then(|t| reference.rank(t)).unwrap_or(usize::MAX));
+        indices = order.iter().map(|&i| indices[i]).collect();
+        titles = order.iter().map(|&i| titles[i].clone()).collect();
+        plays = order.iter().map(|&i| plays[i].clone()).collect();
+    }
+    app.set_artist_plays(model(plays));
+    app.set_detail_ready(true);
+    app.set_detail_status("".into());
+    set_tracks(ui, state, indices, &titles);
+    supplement_singles(ui, state);
 }
 
 pub(super) fn duration(state: &State, indices: &[usize]) -> i32 {
@@ -1703,7 +1807,9 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
                 let mut identity = target.clone();
                 if let Some(id) = &collection.playlist_id { identity.id = id.as_str().into(); }
                 identity.title = collection.title.as_str().into();
-                collection.tracks.retain(|track| artist_match(track, &identity));
+                collection.tracks.retain(|track| artist_match(track, &identity)
+                    || (identity.id.starts_with("UC") && track.artist_list.iter().flatten()
+                        .any(|a| oryva_platform::catalog::artist_name_matches(&identity.title, &a.name))));
                 if let Some(reference) = &collection.artist.discography {
                     if reference.mixed {
                         if !collection.artist.fallback.is_empty() {
@@ -1756,6 +1862,9 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
                     let name = primary.map(|a| a.name.as_str()).unwrap_or_else(|| t.artists.split(',').next().unwrap_or_default());
                     let guest = !oryva_platform::catalog::artist_name_matches(&identity.title, name);
                     let on_release = t.album.as_ref().is_some_and(|a| releases.contains(a.id.as_str()));
+                    if identity.id.starts_with("UC") && !collection.artist.discography.as_ref().is_some_and(|r| r.mixed) {
+                        return (0, false, false);
+                    }
                     let rank = collection.artist.discography.as_ref().and_then(|r| r.rank(t)).unwrap_or(usize::MAX);
                     (rank, guest, !on_release)
                 });
@@ -1771,7 +1880,7 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
             }
             // Merge only after caching the public page. Never put personal
             // recordings into the reusable snapshot.
-            if target.kind == ARTIST && let Some(reference) = &collection.artist.discography {
+            if target.kind == ARTIST && let Some(reference) = collection.artist.discography.as_ref().filter(|r| r.mixed) {
                 let saved = state.liked_rows().filter_map(|i| state.track(i))
                     .filter(|t| t.catalog_unavailable != Some(true) && t.only_on_device.is_none()
                         && reference.rank(t).is_some() && artist_match(t, &target)).cloned().collect();
@@ -1809,6 +1918,9 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
                     target.cover_slot = state.register_cover(&target.cover_url);
                 }
                 app.set_artist_banner(banner_slot(state, &target.cover_url));
+                if let Some(page) = collection.artist.discography.as_ref().and_then(|d| d.apple_page.as_deref()) {
+                    app.set_artist_photo(banner_slot(state, &format!("apple-artist:{page}")));
+                }
             }
             app.set_detail(target.clone());
             state.collections.current = Some(target.clone());
@@ -1832,7 +1944,10 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
                 if !collection.artist.warning.is_empty() { app.set_detail_status(collection.artist.warning.into()); }
             }
             app.set_detail_related(model(rows));
-            if target.kind == ARTIST { supplement_singles(ui, state); }
+            if target.kind == ARTIST {
+                supplement_singles(ui, state);
+                if state.collections.indices.len() < 30 { expand_discography(ui, state); }
+            }
         }
         Err(error) => local_detail(ui, state, &target, &error),
     }
@@ -2056,6 +2171,11 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     crate::profile::install(ui, &state);
     let app = ui.global::<App>();
     app.on_collection_matches(matching_positions);
+    app.on_expand_discography({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move || if let Some(ui) = weak.upgrade() { expand_discography(&ui, &mut state.borrow_mut()); }
+    });
     let action_handler = |action| {
         let weak = ui.as_weak();
         let state = state.clone();
@@ -2277,6 +2397,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             } else {
                 state.collections.pending = None;
                 state.collections.artist_sources = None;
+                state.collections.release_tracks = None;
                 state.collections.country = None;
                 state.collections.youtube_request = None;
                 state.collections.pending_profile = None;

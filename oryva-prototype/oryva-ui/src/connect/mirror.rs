@@ -52,7 +52,9 @@ impl Mirror {
 
     pub(crate) fn position(&self) -> f64 {
         let elapsed = if self.playing { now().saturating_sub(self.at) as f64 * self.rate as f64 } else { 0. };
-        (self.position_ms + elapsed).min(self.queue[0].duration_ms)
+        let duration = self.queue[0].duration_ms;
+        if duration > 0. { (self.position_ms + elapsed).min(duration) }
+        else { self.position_ms + elapsed }
     }
 
     /// The remote device's authoritative transport for integrations such as
@@ -70,9 +72,9 @@ impl Mirror {
         let position = self.position();
         let duration = self.queue[0].duration_ms;
         app.set_elapsed(time_text(position).into());
-        app.set_duration_text(time_text(duration).into());
+        app.set_duration_text(if duration > 0. { time_text(duration).into() } else { "–:––".into() });
         app.set_duration_seconds((duration / 1000.) as f32);
-        app.set_progress((position / duration.max(1.)) as f32);
+        app.set_progress(if duration > 0. { (position / duration) as f32 } else { 0. });
         app.set_playing(self.playing);
         app.set_player_loading(self.loading);
         app.set_volume(self.volume);
@@ -113,6 +115,7 @@ impl Mirror {
     }
 
     pub(crate) fn seek(&mut self, fraction: f32) {
+        if self.queue[0].duration_ms <= 0. { return; }
         if !self.reserve("seek") { return; }
         self.position_ms = fraction.clamp(0., 1.) as f64 * self.queue[0].duration_ms;
         self.at = now();
@@ -171,6 +174,17 @@ impl Mirror {
         self.dirty.set(true);
         self.commands.push(json!({"type":"reorder","fromIndex":from-1,"toIndex":to-1}));
     }
+}
+
+#[test]
+fn missing_catalog_duration_does_not_freeze_remote_time() {
+    let data = json!({"track":{"id":"phone:1","title":"Remote","artists":"Artist","durationMs":0},
+        "positionMs":3000,"status":"playing","at":now()-1000});
+    let mut mirror = Mirror::snapshot("phone", 1, &data).unwrap();
+    assert!(mirror.position() >= 4000.);
+    mirror.seek(0.5);
+    assert!(mirror.commands.is_empty());
+    assert_eq!(super::playing_wire(&mirror.queue[0], 123000.).unwrap()["durationMs"], 123000.);
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::sync::mpsc;
 mod desktop_output;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -58,6 +58,7 @@ struct Shared {
     last_output: AtomicU64,
     playing: AtomicBool,
     volume: AtomicU32,
+    fade_ms: AtomicI32,
     vibe_window: Mutex<crate::vibe_spectrum::Window>,
     spectrum: Mutex<crate::vibe_spectrum::Spectrum>,
     effects: Mutex<PcmEffectsConfig>,
@@ -99,6 +100,7 @@ impl Shared {
             last_output: AtomicU64::new(0),
             playing: AtomicBool::new(true),
             volume: AtomicU32::new(0.8f32.to_bits()),
+            fade_ms: AtomicI32::new(0),
             vibe_window: Mutex::default(),
             spectrum: Mutex::default(),
             effects: Mutex::new(PcmEffectsConfig::default()),
@@ -569,6 +571,11 @@ impl StreamingPlayer {
         crate::catalog::playback_debug(format_args!("stage=seek_request position_ms={target}"));
     }
 
+    /// Positive duration fades in, negative fades out, zero restores normal gain.
+    pub fn set_fade_ms(&self, duration: i32) {
+        self.shared.fade_ms.store(duration, Ordering::Relaxed);
+    }
+
     pub fn set_volume(&self, volume: f32) {
         self.shared
             .volume
@@ -853,6 +860,60 @@ fn pace_output(shared: &Shared, started: std::time::Instant, target_ms: u64) {
     }
 }
 
+// Count output frames so pauses freeze the envelope and both channels share
+// the same gain. Apply after effects and time stretching, including their tail.
+#[derive(Default)]
+struct Fade {
+    command: i32,
+    elapsed: u64,
+}
+
+impl Fade {
+    fn apply(&mut self, shared: &Shared, samples: &mut [i16], channels: usize, rate: u64) {
+        let volume = f32::from_bits(shared.volume.load(Ordering::SeqCst));
+        let command = shared.fade_ms.load(Ordering::Relaxed);
+        if self.command != command {
+            self.command = command;
+            self.elapsed = 0;
+        }
+        let length = u64::from(command.unsigned_abs()) * rate / 1000;
+        if self.elapsed >= length {
+            if command < 0 {
+                samples.fill(0);
+            } else if (volume - 1.0).abs() > f32::EPSILON {
+                for sample in samples { *sample = (*sample as f32 * volume) as i16; }
+            }
+            return;
+        }
+        for frame in samples.chunks_exact_mut(channels) {
+            let t = self.elapsed.min(length) as f32 / length as f32;
+            let gain = volume * if command < 0 { 1.0 - t } else { t };
+            for sample in frame { *sample = (*sample as f32 * gain) as i16; }
+            self.elapsed += 1;
+        }
+    }
+}
+
+#[test]
+fn complementary_fades_span_packets_and_preserve_master_volume() {
+    let shared = Shared::new();
+    shared.volume.store(0.5f32.to_bits(), Ordering::Relaxed);
+    for (duration, expected) in [(5000, [0, 100, 200, 300, 400, 500]), (-5000, [500, 400, 300, 200, 100, 0])] {
+        let mut fade = Fade::default();
+        shared.fade_ms.store(duration, Ordering::Relaxed);
+        let mut pcm = [1000; 12];
+        for packet in pcm.chunks_mut(4) { fade.apply(&shared, packet, 2, 1); }
+        for (frame, value) in pcm.chunks_exact(2).zip(expected) {
+            assert_eq!(frame[0], frame[1]);
+            assert!((frame[0] - value).abs() <= 1);
+        }
+        shared.fade_ms.store(0, Ordering::Relaxed);
+        pcm.fill(1000);
+        fade.apply(&shared, &mut pcm, 2, 1);
+        assert_eq!(pcm, [500; 12]);
+    }
+}
+
 fn decode_loop(
     mut format: Box<dyn FormatReader>,
     mut decoder: Box<dyn Decoder>,
@@ -879,6 +940,7 @@ fn decode_loop(
     let mut stretched = Vec::new();
     let mut pause_started: Option<std::time::Instant> = None;
     let mut effects = PcmEffects::new(sample_rate.max(1) as f32);
+    let mut fade = Fade::default();
 
     loop {
         if shared.stop.load(Ordering::SeqCst) {
@@ -973,7 +1035,6 @@ fn decode_loop(
         if let Some(paused) = pause_started.take() {
             started += paused.elapsed();
         }
-        let volume = f32::from_bits(shared.volume.load(Ordering::SeqCst));
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::IoError(error))
@@ -983,7 +1044,7 @@ fn decode_loop(
                     stretched.clear();
                     processor.flush(&mut stretched);
                     effects.process(&mut stretched, *channels);
-                    for sample in &mut stretched { *sample = (*sample as f32 * volume) as i16; }
+                    fade.apply(shared, &mut stretched, *channels, sample_rate);
                     if !stretched.is_empty() {
                         output_started = true;
                         if !output.write(&stretched, shared)? { continue; }
@@ -1043,11 +1104,7 @@ fn decode_loop(
                     continue;
                 }
                 effects.process(samples, channels);
-                if (volume - 1.0).abs() > f32::EPSILON {
-                    for sample in samples.iter_mut() {
-                        *sample = (*sample as f32 * volume) as i16;
-                    }
-                }
+                fade.apply(shared, samples, channels, sample_rate);
                 if shared.seek_ms.load(Ordering::SeqCst) != SEEK_NONE { continue; }
                 output_started = true;
                 if !output.write(samples, shared)? { continue; }
@@ -1084,7 +1141,7 @@ fn decode_loop(
                     stretched.clear();
                     processor.flush(&mut stretched);
                     effects.process(&mut stretched, *channels);
-                    for sample in &mut stretched { *sample = (*sample as f32 * volume) as i16; }
+                    fade.apply(shared, &mut stretched, *channels, sample_rate);
                     if !stretched.is_empty() {
                         output_started = true;
                         if !output.write(&stretched, shared)? { continue; }

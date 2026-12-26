@@ -9,6 +9,8 @@ pub struct ArtistCatalog {
     name: String,
     #[serde(default)]
     apple: bool,
+    #[serde(default)]
+    pub apple_page: Option<String>,
     songs: Vec<(String, f64)>,
     index: HashMap<String, Vec<usize>>,
     pub mixed: bool,
@@ -133,6 +135,9 @@ impl ArtistCatalog {
                 }
                 best.mixed = true;
             } else if found.intersection(&hits).count() >= 2 {
+                if best.apple_page.is_none() {
+                    best.apple_page = other.apple_page;
+                }
                 for (title, duration) in other.songs {
                     best.add(&title, duration);
                 }
@@ -205,6 +210,7 @@ impl Catalog {
         let mut reference = ArtistCatalog {
             name: artist["artistName"].as_str()?.to_owned(),
             apple: true,
+            apple_page: Some(canonical.clone()),
             mixed: true,
             ..Default::default()
         };
@@ -380,6 +386,65 @@ impl Catalog {
         tracks
     }
 
+    pub fn apple_artist_photo(&self, page: &str) -> Option<String> {
+        use std::io::Read;
+        let url = ArtistCatalog::apple_link(page)?;
+        let response = self.client.get(url).timeout(Duration::from_secs(5))
+            .send().ok()?.error_for_status().ok()?;
+        let mut bytes = Vec::new();
+        response.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+        apple_photo_url(&String::from_utf8_lossy(&bytes))
+    }
+
+    pub(super) fn supplemental_albums(&self, name: &str) -> Vec<oryva_core::catalog::ArtistRelease> {
+        use oryva_core::catalog::{ArtistRelease, Cover};
+        let Some(data) = self.artist_json("https://itunes.apple.com/search", &[
+            ("term", name), ("entity", "album"), ("attribute", "artistTerm"),
+            ("country", "US"), ("limit", "35"),
+        ]) else { return Vec::new() };
+        let matches = |row: &Value| row["artistName"].as_str().is_some_and(|s| super::artist_name_matches(name, s));
+        let ids: HashSet<_> = data["results"].as_array().into_iter().flatten()
+            .filter(|row| matches(row)).filter_map(|row| row["artistId"].as_u64()).collect();
+        // Search is relevance-ranked, so even the first page can contain
+        // just one release. Expand only an unambiguous provider identity.
+        if ids.len() != 1 { return Vec::new(); }
+        let id = ids.into_iter().next().unwrap();
+        let lookup = self.artist_json("https://itunes.apple.com/lookup", &[
+            ("id", &id.to_string()), ("entity", "album"), ("country", "US"), ("limit", "100"),
+        ]).unwrap_or_default();
+        [&lookup, &data].into_iter().flat_map(|body| body["results"].as_array().into_iter().flatten())
+            .filter(|row| row["artistId"] == id && matches(row)).filter_map(|row| {
+            let title = row["collectionName"].as_str()?.trim();
+            let lower = title.to_lowercase();
+            let count = row["trackCount"].as_u64()?;
+            if row["wrapperType"] != "collection" || count < 2 || title.is_empty()
+                || lower.ends_with(" - ep") || lower.ends_with(" - single") { return None; }
+            let cover = row["artworkUrl100"].as_str().and_then(|url| {
+                let parsed = reqwest::Url::parse(url).ok()?;
+                (parsed.scheme() == "https" && parsed.host_str()?.ends_with(".mzstatic.com")).then(|| Cover {
+                    url: url.replace("/100x100bb.", "/600x600bb."), width: 600., height: 600., fallback_url: None,
+                })
+            });
+            Some(ArtistRelease {
+                id: format!("apple-release:{}", row["collectionId"].as_u64()?),
+                title: title.into(), cover, track_count: Some(count as f64), total_tracks: None,
+                release_date: row["releaseDate"].as_str().and_then(|s| s.get(..10)).map(str::to_owned),
+                year: None, explicit: Some(row["collectionExplicitness"] == "explicit"),
+                release_type: Some("album".into()),
+            })
+        }).collect()
+    }
+
+    pub fn apple_release_tracks(&self, id: &str, resolve_missing: bool) -> Option<Vec<Track>> {
+        use crate::integrations::{playlist, yandex_import};
+        let id = id.strip_prefix("apple-release:")?.parse::<u64>().ok()?;
+        let link = playlist::parse(&format!("https://music.apple.com/us/album/{id}"))?;
+        let album = link.apple_album(self, || false, &mut playlist::Artwork::default())?;
+        if !resolve_missing { return Some(album.recordings.into_iter().flatten().collect()); }
+        let tracks = yandex_import::match_saved_album(self, &album, &Default::default(), |_, _| true, |_, _| {}).ok()?;
+        Some(tracks.into_iter().filter(|m| m.proposal.is_none()).map(|m| m.track).collect())
+    }
+
     fn artist_json(&self, url: &str, query: &[(&str, &str)]) -> Option<Value> {
         let req = self
             .client
@@ -455,6 +520,7 @@ impl Catalog {
                 let mut catalog = ArtistCatalog {
                     name,
                     apple: true,
+                    apple_page: Some(format!("https://music.apple.com/ru/artist/{id}")),
                     ..Default::default()
                 };
                 for row in data["results"].as_array().into_iter().flatten() {
@@ -533,6 +599,28 @@ impl Catalog {
             jobs.into_iter().filter_map(|job| job.join().ok()).collect()
         })
     }
+}
+
+fn apple_photo_url(html: &str) -> Option<String> {
+    let (_, tag) = html.split_once("<meta property=\"og:image\" content=\"")?;
+    let mut image = reqwest::Url::parse(tag.split('"').next()?).ok()?;
+    if image.scheme() != "https" || !image.host_str()?.ends_with(".mzstatic.com")
+        || !image.path().starts_with("/image/thumb/AMCArtistImages")
+        || !image.username().is_empty() || image.password().is_some() || image.port().is_some() {
+        return None;
+    }
+    image.set_query(None);
+    image.set_fragment(None);
+    image.path_segments_mut().ok()?.pop().push("1600x1600bb.jpg");
+    Some(image.into())
+}
+
+#[test]
+fn apple_photo_requires_artist_artwork_on_apple_cdn() {
+    let tag = r#"<meta property="og:image" content="https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/a.png/1200x630cw.png">"#;
+    assert!(apple_photo_url(tag).unwrap().ends_with("/a.png/1600x1600bb.jpg"));
+    assert!(apple_photo_url(&tag.replace("AMCArtistImages", "Music")).is_none());
+    assert!(apple_photo_url(&tag.replace("mzstatic.com", "mzstatic.com.invalid")).is_none());
 }
 
 #[cfg(test)]

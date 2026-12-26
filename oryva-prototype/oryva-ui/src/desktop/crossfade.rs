@@ -1,0 +1,200 @@
+use super::*;
+use oryva_core::player_state::AudioQuality;
+
+pub(super) struct Preparation {
+    id: String,
+    quality: AudioQuality,
+    stage: Stage,
+}
+
+enum Stage {
+    Fetch(AudioDownload),
+    Open(AudioOpening),
+    Failed,
+}
+
+// Keep at least half of short tracks outside the outgoing fade.
+fn window(seconds: u8, duration: f64, position: f64, rate: f64) -> Option<(f64, f64)> {
+    if !matches!(seconds, 5 | 10 | 15 | 20) || rate <= 0.0 { return None; }
+    let remaining = (duration - position) / rate;
+    let length = (seconds as f64 * 1000.).min(duration / rate / 2.);
+    (remaining >= 100. && remaining <= length + 3000.).then_some((remaining, length))
+}
+
+impl Desktop {
+    // The incoming source starts at zero. Its media clock also stops on pause.
+    pub(crate) fn crossfade_progress(&self) -> Option<f32> {
+        self.outgoing.as_ref()?;
+        let elapsed = self.audio.as_ref()?.position().as_secs_f64() * 1000.;
+        Some((elapsed / self.crossfade_media_ms).clamp(0., 1.) as f32)
+    }
+
+    fn cancel_preparation(&mut self) {
+        if let Some(prep) = self.transition.take() {
+            match prep.stage {
+                Stage::Fetch(download) => self.audio_downloads.retire(download),
+                Stage::Open(pending) => self.audio_lifecycle.cancel(pending),
+                Stage::Failed => {}
+            }
+        }
+    }
+
+    pub(super) fn cancel_transition(&mut self) {
+        self.cancel_preparation();
+        if let Some(old) = self.outgoing.take() {
+            self.audio_lifecycle.retire(old);
+            if let Some(audio) = &self.audio { audio.set_fade_ms(0); }
+        }
+    }
+
+    fn prepare_next(&mut self, track: &Track) -> Stage {
+        let id = Path::new(&track.id);
+        let path = if track.id.starts_with("local:") {
+            crate::local_media::root().and_then(|root| oryva_platform::local_media::audio_path(&root, &track.id))
+        } else {
+            self.audio_dir.as_ref().filter(|_| id.file_name() == Some(id.as_os_str()))
+                .map(|dir| dir.join(id).with_extension("m4a")).filter(|p| p.is_file())
+                .or_else(|| self.audio_fixture.clone().filter(|_| self.indices.contains_key(&track.id)))
+        };
+        if let Some(path) = path {
+            return Stage::Open(self.audio_lifecycle.open(AudioSource { path, file: None },
+                &self.player.preferences, self.player.queue().session(), 0., true));
+        }
+        if let Some(p) = self.prefetch.take() {
+            if p.id == track.id && p.quality == self.player.preferences.audio_quality && !self.skip_public_prefetch(&track.id) {
+                return Stage::Fetch(p.download);
+            }
+            self.audio_downloads.retire(p.download);
+        }
+        self.fetch_next(track)
+    }
+
+    fn fetch_next(&mut self, track: &Track) -> Stage {
+        if track.id.starts_with("local:") || !self.audio_downloads.can_start() { return Stage::Failed; }
+        self.spawn_audio_download(self.player.queue().session(), track.clone(), Arc::new(AtomicU8::new(3)))
+            .map_or(Stage::Failed, Stage::Fetch)
+    }
+
+    pub(super) fn crossfade(&mut self, advance: bool) -> bool {
+        if let Some(old) = &self.outgoing {
+            if old.audio.finished() || old.audio.failed() || self.player.status == Status::Error {
+                self.cancel_transition();
+            }
+            return false;
+        }
+        let prefs = &self.player.preferences;
+        let queue = self.player.queue();
+        if !advance || prefs.crossfade_seconds == 0 || self.reopen_output || queue.repeat() == RepeatMode::One {
+            self.cancel_preparation();
+            return false;
+        }
+        if self.player.status != Status::Playing { return false; }
+        let Some(audio) = self.audio.as_ref().filter(|a| !a.failed() && !a.finished() && !a.is_seeking()) else { return false };
+        let Some((remaining, length)) = window(prefs.crossfade_seconds, self.player.duration_ms,
+            audio.position().as_millis() as f64, prefs.playback_rate) else {
+            self.cancel_preparation();
+            return false;
+        };
+        let Some(next) = queue.next_index(true).and_then(|i| queue.entries().get(i as usize))
+            .filter(|t| queue.current().is_some_and(|c| c.id != t.id)).cloned() else {
+            self.cancel_preparation();
+            return false;
+        };
+        let quality = prefs.audio_quality;
+        if self.transition.as_ref().is_none_or(|p| p.id != next.id || p.quality != quality) {
+            self.cancel_preparation();
+            self.transition = Some(Preparation { id: next.id.clone(), quality, stage: self.prepare_next(&next) });
+        }
+        let mut prep = self.transition.take().unwrap();
+        if let Stage::Fetch(download) = &prep.stage {
+            let result = download.result.try_recv();
+            if !matches!(result, Err(TryRecvError::Empty)) {
+                let speculative = download.session == 0;
+                let Stage::Fetch(done) = prep.stage else { unreachable!() };
+                self.audio_downloads.retired.push(done);
+                prep.stage = match result {
+                    Ok(Ok(file)) => Stage::Open(self.audio_lifecycle.open(
+                        AudioSource { path: file.path().to_owned(), file: Some(file) },
+                        &self.player.preferences, self.player.queue().session(), 0., true)),
+                    Ok(Err(error)) if speculative && !rate_limited(&error) => self.fetch_next(&next),
+                    _ => Stage::Failed,
+                };
+            }
+        }
+        if remaining <= length && let Stage::Open(pending) = &prep.stage
+            && let Some(result) = pending.take_ready() {
+            // Do not change the queue or attenuate the old track on a failed open.
+            if let Ok(ready) = result {
+                if ready.audio.output_id == self.player.preferences.audio_output_id && !ready.audio.failed() {
+                    let Stage::Open(pending) = prep.stage else { unreachable!() };
+                    self.checkpoint_history(true, true, true);
+                    let effect = self.advance_queue(true, true);
+                    if !matches!(effect, PlayerEffect::Load { .. }) || self.player.queue().current().is_none_or(|t| t.id != next.id) {
+                        self.audio_lifecycle.retire(ready);
+                        self.apply(effect);
+                        return true;
+                    }
+                    let old = self.audio.take().unwrap();
+                    old.set_fade_ms(-(remaining as i32));
+                    ready.audio.set_fade_ms(remaining as i32);
+                    self.crossfade_media_ms = remaining * self.player.preferences.playback_rate;
+                    self.outgoing = Some(AudioReady { audio: old, file: self.remote_file.take() });
+                    self.source_retry_new_history = None;
+                    self.output_retried = false;
+                    self.failed_load = None;
+                    self.accept_opened(pending, Ok(ready));
+                    return true;
+                }
+                self.audio_lifecycle.retire(ready);
+            }
+            prep.stage = Stage::Failed;
+        }
+        self.transition = Some(prep);
+        false
+    }
+}
+
+#[test]
+#[ignore = "requires a configured output device (CI uses ALSA null)"]
+fn actual_output_transport_crossfade() {
+    let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+    desktop.audio_fixture = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/data/oryva-fixture.wav"));
+    desktop.audio_dir = None;
+    desktop.player.preferences.crossfade_seconds = 5;
+    desktop.player.preferences.autoplay_similar = false;
+    let tracks = ["first", "next"].into_iter().enumerate().map(|(i, id)| {
+        desktop.indices.insert(id.into(), i);
+        Track { id: id.into(), duration_ms: 15000., ..Default::default() }
+    }).collect();
+    desktop.play_tracks_at(tracks, 0, "test", 9000.);
+    let start = Instant::now();
+    loop {
+        desktop.tick(true);
+        assert_ne!(desktop.player.status, Status::Error, "{:?}", desktop.player.error);
+        if desktop.outgoing.is_some() && desktop.player.status == Status::Playing { break; }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(desktop.player.queue().current().unwrap().id, "next");
+    assert!(desktop.crossfade_progress().is_some_and(|p| (0.0..1.0).contains(&p)));
+    let position = desktop.outgoing.as_ref().unwrap().audio.position().as_millis();
+    assert!((10000..12000).contains(&position), "{position}");
+    desktop.toggle();
+    assert!(!desktop.outgoing.as_ref().unwrap().audio.is_playing());
+    desktop.toggle();
+    assert!(desktop.outgoing.as_ref().unwrap().audio.is_playing());
+    desktop.seek(0.1);
+    assert!(desktop.outgoing.is_none());
+    assert_eq!(desktop.crossfade_progress(), None);
+}
+
+#[test]
+fn timing_respects_speed_and_short_tracks() {
+    assert_eq!(window(0, 60000., 59000., 1.), None);
+    for s in [5, 10, 15, 20] {
+        let ms = s as f64 * 1000.;
+        assert_eq!(window(s, 120000., 120000. - ms * 2., 2.), Some((ms, ms)));
+    }
+    assert_eq!(window(20, 8000., 4000., 1.), Some((4000., 4000.)));
+    assert_eq!(window(20, 0., 0., 1.), None);
+}

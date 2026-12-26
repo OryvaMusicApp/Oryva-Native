@@ -10,6 +10,32 @@ use std::time::Duration;
 
 type Shelves = [Vec<ArtistRelease>; 2];
 
+// Same regional omissions as Electron's verifiedArtistAlbumIds.
+const MUR_ALBUMS: [&str; 4] = [
+    "MPREb_EcjgDBnP6g2", "MPREb_2LjSNdCBqcd", "MPREb_s2NHbPlCMzt", "MPREb_8SljicktkFd",
+];
+
+#[test]
+fn artist_alias_and_continuation() {
+    use crate::catalog::{canonical_artist_id, MUR_ARTIST};
+    assert_eq!(canonical_artist_id("UCj9c2ZnE4zVSjV3HfGIszgQ"), MUR_ARTIST);
+    assert_eq!(canonical_artist_id("sc_user_42"), "sc_user_42");
+    let shelf = json!({"continuations":[{"nextContinuationData":{"continuation":"page2"}}]});
+    assert_eq!(continuation(&shelf).as_deref(), Some("page2"));
+}
+
+fn continuation(shelf: &Value) -> Option<String> {
+    let mut next = None;
+    walk(shelf, &mut |node| {
+        if next.is_none() {
+            next = node.pointer("/nextContinuationData/continuation")
+                .or_else(|| node.pointer("/continuationEndpoint/continuationCommand/token"))
+                .and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        }
+    });
+    next
+}
+
 fn sc_release(raw: &Value) -> Option<ArtistRelease> {
     let id = raw["id"].as_u64()?;
     let title = raw["title"].as_str()?.trim();
@@ -240,7 +266,7 @@ fn compact_count(label: &str) -> Option<f64> {
 
 fn artist_tracks(shelf: &Value, artist: &Artist) -> Vec<ApiTrack> {
     let mut seen = std::collections::HashSet::new();
-    values(&shelf["contents"])
+    values(shelf.get("contents").unwrap_or(&shelf["continuationItems"]))
         .iter()
         .filter_map(|item| {
             let row = item.get("musicResponsiveListItemRenderer")?;
@@ -556,6 +582,34 @@ impl Catalog {
         Some(self.media_url(&page.artist.cover?.url))
     }
 
+    fn next_music_page(&self, token: &str) -> Result<Value, String> {
+        self.release_request("browse", json!({
+            "continuation": token, "context":{"client":{"clientName":"WEB_REMIX",
+            "clientVersion":"1.20260911.08.00","hl":"en","gl":"US"}}
+        }))
+    }
+
+    fn release_grid(&self, id: &str, params: Option<&str>, index: usize) -> Vec<ArtistRelease> {
+        let mut cards = Vec::new();
+        let mut tokens = std::collections::HashSet::new();
+        let Ok(mut body) = self.browse_music(id, params) else { return cards };
+        for page in 0..8 {
+            let mut next = None;
+            walk(&body, &mut |node| {
+                if let Some(grid) = node.get("gridRenderer").or_else(|| node.get("gridContinuation"))
+                    .or_else(|| node.get("appendContinuationItemsAction")) {
+                    let items = grid.get("items").unwrap_or(&grid["continuationItems"]);
+                    cards.extend(release_cards(items, index));
+                    next = continuation(grid);
+                }
+            });
+            let Some(token) = next.filter(|s| page < 7 && tokens.insert(s.clone())) else { break };
+            let Ok(more) = self.next_music_page(&token) else { break };
+            body = more;
+        }
+        cards
+    }
+
     pub(in crate::catalog) fn music_artist(&self, id: &str) -> Result<Details, String> {
         let body = self.browse_release(id)?;
         let (mut page, more) = artist_page(id, &body).ok_or("Music: artist unavailable")?;
@@ -580,23 +634,26 @@ impl Catalog {
         });
         std::thread::scope(|scope| {
             let discs = endpoints.into_iter().enumerate().filter_map(|(index, endpoint)| {
-            let (id, params) = endpoint?;
-            Some((index, scope.spawn(move || {
-                let body = self.browse_music(&id, params.as_deref()).ok()?;
-                let items = body.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/gridRenderer/items")?;
-                Some(release_cards(items, index))
-            })))
-        }).collect::<Vec<_>>();
+                let (id, params) = endpoint?;
+                Some((index, scope.spawn(move || self.release_grid(&id, params.as_deref(), index))))
+            }).collect::<Vec<_>>();
+            let search = scope.spawn(|| self.search_catalog(&page.artist.name, "track"));
+            let apple = scope.spawn(|| self.supplemental_albums(&page.artist.name));
+            let verified = MUR_ALBUMS.into_iter().filter(|_| id == crate::catalog::MUR_ARTIST)
+                .map(|album| scope.spawn(move || self.album_with_editions(album, false)))
+                .collect::<Vec<_>>();
             // The linked playlist has durations and the full playback order. A
             // broken playlist must not discard the artist or the original songs.
             if let Some(endpoint) = more
                 && let Some(list) = endpoint["browseId"].as_str()
                 && let Ok(body) = self.browse_music(list, endpoint["params"].as_str())
             {
+                let mut next = None;
                 walk(&body["contents"], &mut |node| {
                     if let Some(shelf) = node.get("musicPlaylistShelfRenderer") {
+                        next = continuation(shelf);
                         let mut tracks = artist_tracks(shelf, &page.artist);
-                        if tracks.len() >= page.tracks.len() {
+                        if !tracks.is_empty() {
                             // The expanded playlist supplies durations, but its
                             // English titles can differ from the artist shelf.
                             for item in &mut tracks {
@@ -605,10 +662,21 @@ impl Catalog {
                                     item.track.plays = item.track.plays.or(original.track.plays);
                                 }
                             }
+                            tracks.append(&mut page.tracks);
                             page.tracks = tracks;
                         }
                     }
                 });
+                let mut tokens = std::collections::HashSet::new();
+                for _ in 1..12 {
+                    let Some(token) = next.take().filter(|s| tokens.insert(s.clone())) else { break };
+                    let Ok(body) = self.next_music_page(&token) else { break };
+                    let Some(shelf) = body.pointer("/continuationContents/musicPlaylistShelfContinuation")
+                        .or_else(|| body.pointer("/continuationContents/musicShelfContinuation"))
+                        .or_else(|| body.pointer("/onResponseReceivedActions/0/appendContinuationItemsAction")) else { break };
+                    page.tracks.extend(artist_tracks(shelf, &page.artist));
+                    next = continuation(shelf);
+                }
             }
             for (index, task) in discs {
                 let shelf = if index == 0 {
@@ -616,12 +684,49 @@ impl Catalog {
                 } else {
                     &mut page.singles
                 };
-                if let Ok(Some(items)) = task.join()
-                    && items.len() > shelf.len()
-                {
-                    *shelf = items;
+                if let Ok(items) = task.join() {
+                    let mut seen: std::collections::HashSet<_> = shelf.iter().map(|r| r.id.clone()).collect();
+                    shelf.extend(items.into_iter().filter(|r| seen.insert(r.id.clone())));
                 }
             }
+            let credited = |a: &ArtistCredit| crate::catalog::canonical_artist_id(&a.id) == id
+                || crate::catalog::artist_name_matches(&page.artist.name, &a.name);
+            for job in verified {
+                let Ok(Some((details, _))) = job.join() else { continue };
+                let album = details.album;
+                if !album.artists.iter().any(credited) { continue; }
+                let card = ArtistRelease {
+                    id: album.id, title: album.title, cover: album.cover, year: album.year,
+                    release_date: details.release_date, track_count: details.track_count,
+                    total_tracks: None, explicit: Some(details.tracks.iter().any(|t| t.track.explicit == Some(true))),
+                    release_type: Some("album".into()),
+                };
+                if let Some(old) = page.albums.iter_mut().find(|r| r.id == card.id) {
+                    old.track_count = card.track_count;
+                } else { page.albums.push(card); }
+                page.tracks.extend(details.tracks);
+            }
+            if let Ok(albums) = apple.join() {
+                let mut titles: std::collections::HashSet<_> = page.albums.iter()
+                    .map(|r| crate::chart_match::normalize(&r.title)).collect();
+                if page.verified || albums.iter().any(|r| titles.contains(&crate::chart_match::normalize(&r.title))) {
+                    page.albums.extend(albums.into_iter().filter(|r| titles.insert(crate::chart_match::normalize(&r.title))));
+                }
+            }
+            if let Ok(Ok(items)) = search.join() {
+                for item in items {
+                    if let SearchResult::Track { track, .. } = item
+                        && track.artists.iter().any(|a| {
+                            if a.id.is_empty() || a.id == "unknown" {
+                                page.artist.name.chars().count() >= (if page.verified { 3 } else { 4 }) && credited(a)
+                            } else { crate::catalog::canonical_artist_id(&a.id) == id }
+                        }) {
+                        page.tracks.push(ApiTrack { track, kind: None, viewer: None });
+                    }
+                }
+            }
+            let mut ids = std::collections::HashSet::new();
+            page.tracks.retain(|t| t.track.catalog_unavailable != Some(true) && ids.insert(t.track.id.clone()));
         });
         Ok(Details::Artist(page))
     }
@@ -630,7 +735,7 @@ impl Catalog {
         self.album_with_editions(id, false).map(|(album, _)| Details::Album(album))
     }
 
-    pub(crate) fn album_with_editions(&self, id: &str, include_editions: bool) -> Option<(AlbumDetails, Vec<ArtistRelease>)> {
+    pub fn album_with_editions(&self, id: &str, include_editions: bool) -> Option<(AlbumDetails, Vec<ArtistRelease>)> {
         if self.oryva.as_str().trim_end_matches('/') != ORYVA_API
             || !valid_id(id)
             || !["MPRE", "MPL", "OLAK"]
@@ -796,6 +901,34 @@ mod tests {
         assert!(!page.verified);
         assert!(more.is_none() && page.tracks.is_empty());
         assert!(artist_page("UC123", &json!({"error":{}})).is_none());
+    }
+
+    #[test]
+    #[ignore = "public Music metadata; requires network"]
+    fn live_general_artist_discographies() {
+        let catalog = Catalog::new().unwrap();
+        for id in ["UCOmHUn--16B90oW2L6FRR3A", "UChTBSId6VeDfiIEuRvqTO6A"] {
+            let Details::Artist(page) = catalog.details(DetailKind::Artist, id).unwrap() else { panic!() };
+            println!("{}: {} songs, {} albums, {} singles", page.artist.name,
+                page.tracks.len(), page.albums.len(), page.singles.len());
+            assert!(page.tracks.len() > 5 && !page.albums.is_empty());
+            let unique: std::collections::HashSet<_> = page.tracks.iter().map(|t| &t.track.id).collect();
+            assert_eq!(unique.len(), page.tracks.len());
+        }
+    }
+
+    #[test]
+    #[ignore = "public Music metadata; requires network"]
+    fn live_mur_discography() {
+        let catalog = Catalog::new().unwrap();
+        let Details::Artist(page) = catalog.details(DetailKind::Artist, "UCj9c2ZnE4zVSjV3HfGIszgQ").unwrap()
+            else { panic!() };
+        println!("{}: {} songs, {} albums, {} singles", page.artist.name,
+            page.tracks.len(), page.albums.len(), page.singles.len());
+        for album in &page.albums { println!("{} {:?}", album.title, album.track_count); }
+        assert_eq!(page.artist.id, crate::catalog::MUR_ARTIST);
+        assert!(page.tracks.len() > 5);
+        assert!(MUR_ALBUMS.iter().all(|id| page.albums.iter().any(|a| a.id == *id)));
     }
 
     #[test]

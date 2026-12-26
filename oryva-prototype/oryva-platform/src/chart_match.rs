@@ -126,6 +126,9 @@ pub fn artist_name_matches(left: &str, right: &str) -> bool {
         &["tatu","t a t u","тату"], &["macan","макан"], &["kizaru","кизару"],
         &["big baby tape","биг бейби тейп","bbtape"], &["егор крид","egor kreed"],
         &["morgenshtern","моргенштерн"], &["mc doni","doni","дони"],
+        &["billie eilish","билли айлиш","билли эйлиш"],
+        &["даня милохин","danya milohin"], &["христина соловій","khrystyna soloviy"],
+        &["тоня матвієнко","тоня матвиенко","tonya matvienko","tonya matviienko","антонина петровна матвиенко"],
     ];
     if ALIASES.iter().any(|names| names.contains(&a.as_str()) && names.contains(&b.as_str())) { return true; }
     let a = romanized(left);

@@ -7,14 +7,41 @@ const LOGIN: &str = "Sign in to Spotify";
 type Songs = Vec<(String, String)>;
 
 impl Attempt {
+    /// Electron signs in through the Spotify web player session by default.
+    /// An explicit OAuth client id selects the PKCE browser flow instead.
     pub fn spotify_configured() -> bool {
-        !super::Registration::spotify().client_id.is_empty()
+        std::env::var("ORYVA_SPOTIFY_CLIENT_ID").is_ok_and(|s| !s.trim().is_empty())
     }
 
     pub fn spotify_collection(
         &self,
         page: &str,
         cancelled: impl Fn() -> bool,
+    ) -> Result<(String, Songs), &'static str> {
+        self.read_spotify(page, cancelled, None)
+    }
+
+    pub fn spotify_likes_csv(
+        &self,
+        cancelled: impl Fn() -> bool,
+        progress: impl Fn(usize, usize),
+    ) -> Result<String, &'static str> {
+        let mut csv = String::from("Track URI,Track Name,Artist Name(s),Album Name,Track Duration (ms)\r\n");
+        self.read_spotify("https://open.spotify.com/collection/tracks", cancelled,
+            Some(&mut |items, done, total| {
+                append_likes(&mut csv, items);
+                if csv.len() > 16 * 1024 * 1024 { return Err("CSV is too large"); }
+                progress(done, total);
+                Ok(())
+            }))?;
+        Ok(csv)
+    }
+
+    fn read_spotify(
+        &self,
+        page: &str,
+        cancelled: impl Fn() -> bool,
+        export: Option<&mut PageSink<'_>>,
     ) -> Result<(String, Songs), &'static str> {
         if self.provider != Provider::Spotify || cancelled() {
             return Err("");
@@ -131,7 +158,7 @@ impl Attempt {
                 result => return result,
             }
         }
-        spotify_pages(kind, id, fetch)
+        spotify_pages(kind, id, fetch, export)
     }
 }
 
@@ -220,10 +247,37 @@ fn pathfinder_counts_unavailable_slots_and_rejects_truncation() {
     assert!(pathfinder(|offset| Ok(page(offset, 102))).is_err());
 }
 
+type PageSink<'a> = dyn FnMut(&[Value], usize, usize) -> Result<(), &'static str> + 'a;
+
+fn append_likes(csv: &mut String, items: &[Value]) {
+    for item in items {
+        let track = item.get("track").or_else(|| item.get("item")).unwrap_or(item);
+        if track["type"] == "episode" || track["is_local"] == true { continue; }
+        let Some(id) = track["uri"].as_str().and_then(|u| u.strip_prefix("spotify:track:"))
+            .or_else(|| track["id"].as_str()) else { continue };
+        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric()) { continue; }
+        let artists = track["artists"].as_array().into_iter().flatten()
+            .filter_map(|a| a["name"].as_str()).map(|s| s.replace(',', "\\,"))
+            .collect::<Vec<_>>().join(",");
+        csv.push_str("spotify:track:");
+        csv.push_str(id);
+        for field in [track["name"].as_str().unwrap_or_default(), &artists,
+                      track["album"]["name"].as_str().unwrap_or_default()] {
+            csv.push_str(",\"");
+            csv.push_str(&field.replace('"', "\"\""));
+            csv.push('"');
+        }
+        csv.push(',');
+        if let Some(ms) = track["duration_ms"].as_u64() { csv.push_str(&ms.to_string()); }
+        csv.push_str("\r\n");
+    }
+}
+
 fn spotify_pages(
     kind: &str,
     id: &str,
     mut fetch: impl FnMut(&str) -> Result<Value, &'static str>,
+    mut export: Option<&mut PageSink<'_>>,
 ) -> Result<(String, Songs), &'static str> {
     let mut path = match kind {
         "collection" => "me/tracks".to_owned(),
@@ -258,7 +312,14 @@ fn spotify_pages(
         if data["offset"].as_u64().is_some_and(|n| n != offset as u64) {
             return Err(FAILED);
         }
-        for item in items {
+        let rows = if let Some(sink) = &mut export {
+            let done = offset + items.len();
+            sink(items, done, data["total"].as_u64().unwrap_or(0) as usize)?;
+            &[][..]
+        } else {
+            items.as_slice()
+        };
+        for item in rows {
             let t = item
                 .get("track")
                 .or_else(|| item.get("item"))
@@ -288,7 +349,7 @@ fn spotify_pages(
             return Err(FAILED);
         }
     }
-    if songs.is_empty() {
+    if songs.is_empty() && export.is_none() {
         return Err(FAILED);
     }
     Ok((title, songs))
@@ -306,8 +367,28 @@ fn liked_offsets_count_unavailable_items_and_ignore_foreign_next_urls() {
             "me/tracks?limit=50&offset=2" => Ok(json!({"items":[{"item":t}],"total":3})),
             _ => panic!("unexpected request"),
         }
-    })
+    }, None)
     .unwrap();
     assert_eq!(songs.len(), 2);
     assert!(songs[1].0.ends_with("offset=2"));
+}
+
+#[test]
+fn liked_export_preserves_metadata_and_counts_unavailable_slots() {
+    use serde_json::json;
+    let mut csv = String::new();
+    let mut pages = Vec::new();
+    spotify_pages("collection", "tracks", |path| match path {
+        "me/tracks?limit=50&offset=0" => Ok(json!({"total":3,"items":[null,{"track":{
+            "uri":"spotify:track:abc","name":"One \"X\"\nTwo","album":{"name":"A,B"},
+            "duration_ms":123000,"artists":[{"name":"A, B"},{"name":"C"}]}}]})),
+        "me/tracks?limit=50&offset=2" => Ok(json!({"total":3,"items":[{"item":{"type":"episode","id":"x"}}]})),
+        _ => panic!("unexpected page"),
+    }, Some(&mut |items, done, total| {
+        append_likes(&mut csv, items);
+        pages.push((done, total));
+        Ok(())
+    })).unwrap();
+    assert_eq!(pages, [(2, 3), (3, 3)]);
+    assert_eq!(csv, "spotify:track:abc,\"One \"\"X\"\"\nTwo\",\"A\\, B,C\",\"A,B\",123000\r\n");
 }

@@ -15,6 +15,8 @@ use custom::{MAX_OFFSET_MS, SavedLyrics};
 // by 150 ms. Keeping the same order makes the finished line dim before the
 // next one starts to light instead of lingering as the current line.
 const LINE_LEAD_MS: f32 = 115.;
+// Compensation for playback presentation, independent of the saved track offset.
+const PRESENTATION_DELAY_MS: f32 = 450.;
 
 struct Pending {
     id: String,
@@ -134,7 +136,7 @@ pub(crate) fn flow_frame(row: LyricRow, elapsed: f32) -> FlowFrame {
 }
 
 pub(crate) fn active_line_at(lines: ModelRc<LyricRow>, progress_ms: f32, offset_ms: f32) -> i32 {
-    let time = progress_ms - offset_ms + LINE_LEAD_MS;
+    let time = progress_ms - offset_ms + LINE_LEAD_MS - PRESENTATION_DELAY_MS;
     let mut active = -1;
     for (index, line) in lines.iter().enumerate() {
         if line.timestamp_ms < 0. { continue; }
@@ -157,6 +159,7 @@ pub(crate) struct View {
     target: Option<String>,
     sources: Vec<(&'static str, Lyrics)>,
     selected: usize,
+    manual_source: bool,
     cache: VecDeque<(String, Lyrics)>,
     storage: Option<SqliteStorage>,
     editor: Option<Rc<EditorTarget>>,
@@ -176,6 +179,8 @@ impl View {
         self.target = target;
         self.sources.clear();
         self.selected = 0;
+        self.manual_source = false;
+        app.set_lyrics_flow(true);
         app.set_lyrics_providers(Default::default());
         app.set_lyrics_flow_index(-1);
         app.set_lyrics_provider_index(0);
@@ -231,8 +236,14 @@ impl View {
         ui.global::<App>().set_lyrics_providers(ModelRc::new(VecModel::from(
             self.sources.iter().map(|(name, _)| slint::SharedString::from(*name)).collect::<Vec<_>>()
         )));
-        // A late catalogue result must not replace the user's custom text.
-        if self.sources.len() == 1 { self.select(ui, 0); }
+        // Providers race. Prefer timed lines once available, unless the
+        // listener has chosen a source or supplied their own text.
+        if self.sources.len() == 1 || (!self.manual_source
+            && self.sources[self.selected].0 != "My lyrics"
+            && !self.sources[self.selected].1.synced
+            && self.sources.last().is_some_and(|(_, lyrics)| lyrics.synced)) {
+            self.select(ui, self.sources.len() - 1);
+        }
     }
 
     fn select(&mut self, ui: &MainWindow, index: usize) {
@@ -321,7 +332,7 @@ impl View {
         app.set_lyrics_pending(self.sources.is_empty() && self.target.is_some() && (self.needs_provider || self.extra.is_some() || self.pending.as_ref()
             .is_some_and(|request| !request.cancelled.load(Ordering::Relaxed))));
         let active = self.sources.get(self.selected).filter(|(_, lyrics)| lyrics.synced).map_or(-1, |(_, lyrics)| {
-            let time = position - f64::from(self.offset_ms) + f64::from(LINE_LEAD_MS);
+            let time = position - f64::from(self.offset_ms) + f64::from(LINE_LEAD_MS - PRESENTATION_DELAY_MS);
             lyrics.lines.partition_point(|line| line.at_ms.is_some_and(|at| at as f64 <= time)) as i32 - 1
         });
         if app.get_lyrics_current() != active { app.set_lyrics_current(active); }
@@ -494,8 +505,9 @@ fn change_offset(ui: &MainWindow, state: &mut State, offset: f32, relative: bool
 pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let app = ui.global::<App>();
     app.on_flow_frame(flow_frame);
+    app.set_lyrics_delay(PRESENTATION_DELAY_MS);
     app.on_lyrics_active_line(active_line_at);
-    app.set_lyrics_editor_font("Geist Mono".into());
+    app.set_lyrics_editor_font("SF Pro Display".into());
     let weak = ui.as_weak();
     let with_state = move |action: &dyn Fn(&MainWindow, &mut State)| {
         if let Some(ui) = weak.upgrade() && let Ok(mut state) = state.try_borrow_mut() {
@@ -512,6 +524,8 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let current = state.mirror.as_ref().map(|r| &r.queue[0]).or_else(|| state.desktop.player.queue().current());
             if current.map(|t| t.id.as_str()) != state.lyrics_view.target.as_deref()
                 || state.desktop.account_owner() != state.lyrics_view.owner.as_deref() { return; }
+            if (index as usize) >= state.lyrics_view.sources.len() { return; }
+            state.lyrics_view.manual_source = true;
             state.lyrics_view.select(ui, index as usize);
             publish(ui, state);
         })
@@ -621,17 +635,19 @@ mod tests {
     }
 
     #[test]
-    fn active_line_advances_before_the_sweep_and_honors_offset() {
+    fn active_line_is_delayed_450ms_and_honors_offset() {
         let lines = ModelRc::new(VecModel::from(vec![
             LyricRow { timestamp_ms: 0., ..Default::default() },
             LyricRow { timestamp_ms: 2000., ..Default::default() },
             LyricRow { timestamp_ms: 5000., ..Default::default() },
         ]));
-        assert_eq!(active_line_at(lines.clone(), 0., 0.), 0);
-        assert_eq!(active_line_at(lines.clone(), 1884., 0.), 0);
-        assert_eq!(active_line_at(lines.clone(), 1885., 0.), 1);
-        assert_eq!(active_line_at(lines.clone(), 2885., 1000.), 1);
-        assert_eq!(active_line_at(lines.clone(), 4885., 0.), 2);
+        assert_eq!(active_line_at(lines.clone(), 334., 0.), -1);
+        assert_eq!(active_line_at(lines.clone(), 335., 0.), 0);
+        assert_eq!(active_line_at(lines.clone(), 2334., 0.), 0);
+        assert_eq!(active_line_at(lines.clone(), 2335., 0.), 1);
+        assert_eq!(active_line_at(lines.clone(), 3335., 1000.), 1);
+        assert_eq!(active_line_at(lines.clone(), 1885., -450.), 1);
+        assert_eq!(active_line_at(lines.clone(), 5335., 0.), 2);
         let plain = ModelRc::new(VecModel::from(vec![
             LyricRow { timestamp_ms: -1., ..Default::default() },
         ]));
@@ -690,6 +706,15 @@ mod tests {
         assert_eq!(app.get_lyrics_providers().row_count(), 0);
         assert_eq!(app.get_lyrics_flow_index(), -1);
         assert!(app.get_lyrics_provider().is_empty());
+        view.offer(&ui, Lyrics::from_text("Plain"), "YouTube Music");
+        view.offer(&ui, Lyrics::from_text("[00:01] Timed"), "LRCLIB");
+        assert_eq!(app.get_lyrics_provider(), "LRCLIB");
+        assert!(app.get_lyrics_flow() && app.get_lyrics_synced());
+        view.clear(&ui, Some("third".into()));
+        view.offer(&ui, Lyrics::from_text("Plain"), "YouTube Music");
+        view.manual_source = true;
+        view.offer(&ui, Lyrics::from_text("[00:01] Timed"), "LRCLIB");
+        assert_eq!(app.get_lyrics_provider(), "YouTube Music");
     }
 
     #[test]

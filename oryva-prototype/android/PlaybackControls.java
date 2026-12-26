@@ -29,6 +29,10 @@ final class PlaybackControls extends MediaSession.Callback {
     // Use a separate ID so that removal cannot also erase the paused session.
     private static final int SESSION_ID = 1004;
     private final Context context;
+
+    String appVersion() throws android.content.pm.PackageManager.NameNotFoundException {
+        return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+    }
     private final AudioManager audio;
     private final MediaSession session;
     private final AudioFocusRequest focus;
@@ -36,6 +40,8 @@ final class PlaybackControls extends MediaSession.Callback {
     private VolumeProvider remoteVolume;
     private final Handler main = new Handler(Looper.getMainLooper());
     private boolean listening, closed;
+    private boolean foregroundReady;
+    private int pendingKey;
     private final NotificationManager notifications;
     private final PendingIntent open;
     private final int icon;
@@ -52,6 +58,14 @@ final class PlaybackControls extends MediaSession.Callback {
     private int repeatMode = -1, rate = 100;
     private boolean expanded;
     private PlaybackState transport;
+    private final Runnable expirePause = () -> {
+        synchronized (PlaybackControls.this) {
+            if (!closed && transport != null && !lastRemote && lastState == PlaybackState.STATE_PAUSED) {
+                stopService();
+                show(false, false);
+            }
+        }
+    };
     private final Runnable collapse = () -> {
         synchronized (PlaybackControls.this) {
             if (!closed && expanded && transport != null) {
@@ -185,10 +199,43 @@ final class PlaybackControls extends MediaSession.Callback {
     }
 
     private void stopService() {
-        if (PlaybackService.current != null) {
+        main.removeCallbacks(expirePause);
+        pendingKey = 0;
+        foregroundReady = false;
+        if (PlaybackService.owner == this) {
+            PlaybackService.owner = null;
             PlaybackService.current = null;
             context.stopService(new Intent(context, PlaybackService.class));
         }
+    }
+
+    synchronized void serviceReady() {
+        if (closed || PlaybackService.owner != this) return;
+        foregroundReady = true;
+        int key = pendingKey;
+        pendingKey = 0;
+        if (key != 0 && !lastRemote && transport != null) command(key, 0);
+    }
+
+    synchronized void serviceDenied() {
+        if (PlaybackService.owner != this) return;
+        stopService();
+        if (!closed && transport != null) {
+            if (listening) onPause();
+            else show(false, lastRemote);
+        }
+    }
+
+    // Android 15 requires a foreground service before a background app can
+    // acquire audio focus. Starting the service is asynchronous.
+    private void transportKey(int key) {
+        if (closed || transport == null) return;
+        if (lastRemote || foregroundReady || Build.VERSION.SDK_INT < 35) {
+            command(key, 0);
+            return;
+        }
+        pendingKey = key;
+        show(false, false);
     }
 
     private void show(boolean playing, boolean remote) {
@@ -206,23 +253,29 @@ final class PlaybackControls extends MediaSession.Callback {
         if (artwork != null) builder.setLargeIcon(artwork).setColorized(true);
         extras(null, builder);
         Notification notification = builder.build();
-        boolean foreground = playing && !remote;
+        // Avoid removing and recreating the media card on rapid pause/resume.
+        boolean foreground = !remote && (playing || pendingKey != 0 || PlaybackService.owner == this);
         if (foreground) {
-            notifications.cancel(SESSION_ID);
-            boolean start = PlaybackService.current == null;
+            boolean start = PlaybackService.owner != this;
+            PlaybackService.owner = this;
             PlaybackService.current = notification;
+            main.removeCallbacks(expirePause);
+            if (!playing) main.postDelayed(expirePause, 60000);
             if (start) {
                 try {
                     context.startForegroundService(new Intent(context, PlaybackService.class));
-                } catch (IllegalStateException unavailable) {
-                    PlaybackService.current = null;
+                } catch (IllegalStateException | SecurityException unavailable) {
+                    serviceDenied();
+                    return;
                 }
             }
+            notifications.notify(PlaybackService.ID, notification);
+            notifications.cancel(SESSION_ID);
         } else {
             stopService();
+            notifications.notify(SESSION_ID, notification);
             notifications.cancel(PlaybackService.ID);
         }
-        notifications.notify(foreground ? PlaybackService.ID : SESSION_ID, notification);
     }
 
     synchronized void clear() {
@@ -340,11 +393,14 @@ final class PlaybackControls extends MediaSession.Callback {
             main.postDelayed(collapse, 8000);
         }
     }
-    @Override public synchronized void onPlay() { if (!closed) command(KeyEvent.KEYCODE_MEDIA_PLAY, 0); }
-    @Override public synchronized void onPause() { if (!closed) command(KeyEvent.KEYCODE_MEDIA_PAUSE, 0); }
+    @Override public synchronized void onPlay() { transportKey(KeyEvent.KEYCODE_MEDIA_PLAY); }
+    @Override public synchronized void onPause() {
+        pendingKey = 0;
+        if (!closed) command(KeyEvent.KEYCODE_MEDIA_PAUSE, 0);
+    }
     @Override public void onStop() { onPause(); }
-    @Override public synchronized void onSkipToNext() { if (!closed) command(KeyEvent.KEYCODE_MEDIA_NEXT, 0); }
-    @Override public synchronized void onSkipToPrevious() { if (!closed) command(KeyEvent.KEYCODE_MEDIA_PREVIOUS, 0); }
+    @Override public synchronized void onSkipToNext() { transportKey(KeyEvent.KEYCODE_MEDIA_NEXT); }
+    @Override public synchronized void onSkipToPrevious() { transportKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS); }
     @Override public synchronized void onSeekTo(long ms) { if (!closed) command(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, ms); }
 
     synchronized void close() {

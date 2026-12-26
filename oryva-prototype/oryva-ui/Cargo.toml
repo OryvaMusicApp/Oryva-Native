@@ -60,6 +60,9 @@ path = "../oryva-audio"
 [dependencies.oryva-platform]
 path = "../oryva-platform"
 
+[dev-dependencies]
+i-slint-core = { version = "=1.19.1", default-features = false }
+
 [dev-dependencies.oryva-platform]
 path = "../oryva-platform"
 features = ["audio-test-fixtures"]

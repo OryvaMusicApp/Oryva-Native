@@ -68,6 +68,14 @@ fn wire(track: &Track) -> Option<Value> {
     )
 }
 
+fn playing_wire(track: &Track, duration_ms: f64) -> Option<Value> {
+    let mut value = wire(track)?;
+    if duration_ms > 0. && duration_ms <= 86_400_000. {
+        value["durationMs"] = json!(duration_ms);
+    }
+    Some(value)
+}
+
 fn remote_track(value: &Value) -> Option<Track> {
     let id = value["id"].as_str()?;
     if id.is_empty()
@@ -217,7 +225,7 @@ impl Session {
             return;
         }
         let p = &state.desktop.player;
-        let track = p.queue().current().and_then(wire);
+        let track = p.queue().current().and_then(|t| playing_wire(t, p.duration_ms));
         let status = if track.is_none() {
             "idle"
         } else {
@@ -233,7 +241,8 @@ impl Session {
             .iter()
             .skip(p.queue().cursor().max(0) as usize)
             .take(8)
-            .filter_map(|t| wire(t))
+            .enumerate()
+            .filter_map(|(i,t)| if i == 0 { track.clone() } else { wire(t) })
             .collect();
         let mut snapshot = json!({"track":track,"queue":queue,"status":status,
             "positionMs":p.position_ms,"at":time,"volume":p.preferences.volume,
@@ -281,7 +290,8 @@ impl Session {
             .iter()
             .skip(p.queue().cursor().max(0) as usize)
             .take(8)
-            .filter_map(|t| wire(t))
+            .enumerate()
+            .filter_map(|(i,t)| if i == 0 { playing_wire(t, p.duration_ms) } else { wire(t) })
             .collect();
         if !queue.is_empty()
             && self.send(
@@ -444,6 +454,13 @@ impl Session {
                         state.desktop.toggle();
                     }
                     self.was_active = false;
+                    if remote.queue[0].duration_ms == 0. {
+                        let key = &remote.queue[0].id;
+                        let known = state.mirror.as_ref().map(|m| &m.queue[0])
+                            .filter(|t| t.id == *key && t.duration_ms > 0.)
+                            .or_else(|| state.index_of(key).and_then(|i| state.track(i)));
+                        if let Some(t) = known { remote.queue[0].duration_ms = t.duration_ms; }
+                    }
                     if let Some(old) = &mut state.mirror
                         && old.id == id
                     {
@@ -458,6 +475,9 @@ impl Session {
                         .cloned()
                         .collect();
                     state.register_tracks(missing);
+                    for track in &remote.queue {
+                        if let Some(index) = state.index_of(&track.id) { state.fill_queue_artwork(index); }
+                    }
                     state.mirror = Some(remote);
                     if confirmed {
                         settings.set_pairing_status("Playback transferred.".into());
@@ -522,7 +542,7 @@ impl Session {
                     "prev" => state.desktop.skip(false, false),
                     "seek" => {
                         if let Some(ms) = action["positionMs"].as_f64() {
-                            let fraction = ms / state.desktop.player.duration_ms.max(1.);
+                            let fraction = ms / state.desktop.player.timeline_duration_ms().max(1.);
                             state.desktop.seek(fraction.clamp(0., 1.) as f32);
                         }
                     }
@@ -865,6 +885,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
     let timer = Timer::default();
     let weak = ui.as_weak();
     let mut retry_at = 0;
+    let refresh = Rc::new(std::cell::Cell::new(false));
+    settings.on_refresh_connect({
+        let refresh = refresh.clone();
+        move || refresh.set(true)
+    });
     timer.start(TimerMode::Repeated, Duration::from_millis(180), move || {
         let mut active = active.borrow_mut();
         let Some(ui) = weak.upgrade() else { return };
@@ -876,6 +901,22 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             // Like Electron, use the signed-in account unless a manual
             // session is active. Never join during restore or while locked.
             let auto = allow_account && owner.is_some() && !locked;
+            if refresh.replace(false) && !locked {
+                retry_at = 0;
+                if let Some(session) = active.as_mut() {
+                    session.restart_at = Some(Instant::now());
+                    session.health = Health::Connecting;
+                    session.pending = None;
+                    session.peers.clear();
+                    session.outbox.get_mut().clear();
+                    session.last_state = None;
+                    detach(&ui, &mut state);
+                    settings.set_connect_linked(false);
+                    settings.set_peers(ModelRc::default());
+                    settings.set_peer_phones(ModelRc::default());
+                    settings.set_pairing_status("Connecting…".into());
+                }
+            }
             // Drop old event queues before draining anything for a new owner.
             if active.as_ref().is_some_and(|s| locked || s.owner != owner || (s.automatic && !auto)) {
                 active.take();

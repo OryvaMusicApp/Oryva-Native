@@ -66,7 +66,7 @@ pub(super) fn matches(source: &str, query: &str) -> bool {
 
 // common.{songs,tracks}_{one,few,many,other}, including number-last locales.
 const COUNTS: &str = include_str!("../assets/song-counts.tsv");
-fn media_count(language: usize, count: i32, tracks: bool) -> SharedString {
+pub(super) fn media_count(language: usize, count: i32, tracks: bool) -> SharedString {
     media_label(COUNTS, language, count, tracks)
 }
 

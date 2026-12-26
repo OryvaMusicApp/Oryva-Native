@@ -17,6 +17,10 @@ use zeroize::Zeroizing;
 const HOME: &str = "https://open.spotify.com/";
 const TOKEN: &str = "https://open.spotify.com/api/token";
 const SERVER_TIME: &str = "https://open.spotify.com/api/server-time";
+// Electron fetches the web player in its browser session, which receives the
+// desktop bundle and tokens. Keep a desktop browser identity instead of
+// reqwest's missing User-Agent (which Spotify answers with the mobile build).
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SCRIPT: &str = concat!(
     r#"src="(https://open\.spotifycdn\.com/cdn/build/(?:mobile-)?web-player/"#,
     r#"(?:mobile-)?web-player\.[a-f0-9]+\.js)""#,
@@ -35,6 +39,7 @@ fn client() -> Result<Client, Error> {
         .https_only(true)
         .redirect(Policy::limited(3))
         .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
         .build()
         .map_err(|_| Error::Network)
 }
@@ -46,40 +51,132 @@ fn millis() -> u64 {
         .unwrap_or_default()
 }
 
-/// A cookie header value, never a cookie string with separators.
-pub(super) fn valid_cookie(cookie: &str) -> bool {
-    !cookie.is_empty()
-        && cookie.len() <= 4096
-        && cookie.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'%' | b'+' | b'/' | b'=')
+const MAX_COOKIE: usize = 4096;
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                        | b'_' | b'`' | b'|' | b'~'
+                )
         })
 }
 
-/// Signed-in web player token, refreshed from the stored cookie.
-pub(super) fn token(cookie: &str) -> Result<WebToken, Error> {
-    if !valid_cookie(cookie) {
-        return Err(Error::Expired);
+fn valid_value(value: &str) -> bool {
+    value.len() <= 2048
+        && value.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b',' | b';' | b'\\')
+        })
+}
+
+/// The browser attaches every Spotify cookie (`sp_dc`, `sp_key`, `sp_t`, …)
+/// when it fetches the web player token. Older stored sessions contain only
+/// the bare `sp_dc` value, so normalize both forms to a Cookie header.
+pub(super) fn cookie_header(stored: &str) -> Option<Zeroizing<String>> {
+    let header = if stored.contains(';') || stored.starts_with("sp_dc=") {
+        stored.to_owned()
+    } else {
+        format!("sp_dc={stored}")
+    };
+    if header.is_empty() || header.len() > MAX_COOKIE {
+        return None;
     }
+    let mut has_dc = false;
+    for part in header.split(';') {
+        let part = part.trim();
+        let (name, value) = part.split_once('=')?;
+        if !valid_name(name) || !valid_value(value) {
+            return None;
+        }
+        if name == "sp_dc" {
+            if value.is_empty() {
+                return None;
+            }
+            has_dc = true;
+        }
+    }
+    has_dc.then(|| Zeroizing::new(header))
+}
+
+/// How long a Spotify 429 asked us to wait. A header above one minute is not
+/// waited out inline; the caller shows a rate-limit message instead.
+pub(super) fn retry_delay(value: Option<&str>) -> Option<Duration> {
+    const MAX_RETRY: u64 = 60;
+    let seconds = value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    (seconds <= MAX_RETRY).then(|| Duration::from_secs(seconds))
+}
+
+fn sleep_cancellable(wait: Duration, cancelled: &impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if cancelled() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return cancelled();
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+/// Signed-in web player token, refreshed from the stored browser cookies.
+pub(super) fn token(
+    cookie: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<WebToken, Error> {
+    let header = cookie_header(cookie).ok_or(Error::Expired)?;
     let client = client()?;
     let (secret, version) = secret(&client)?;
-    let now_ms = millis();
-    let totp_now = totp(&secret, now_ms);
-    let server = server_time(&client).unwrap_or(now_ms / 1000);
-    let totp_server = totp(&secret, server * 1000);
     let version = version.to_string();
-    let reply = client
-        .get(TOKEN)
-        .query(&[
-            ("reason", "init"),
-            ("productType", "web-player"),
-            ("totp", totp_now.as_str()),
-            ("totpServer", totp_server.as_str()),
-            ("totpVer", version.as_str()),
-        ])
-        .header("accept", "application/json")
-        .header("cookie", format!("sp_dc={cookie}"))
-        .send()
-        .map_err(|_| Error::Network)?;
+    let mut retried = false;
+    let reply = loop {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // Recompute the client TOTP for every attempt so a Retry-After wait
+        // does not leave a stale time step in the query.
+        let now_ms = millis();
+        let totp_now = totp(&secret, now_ms);
+        let server = server_time(&client).unwrap_or(now_ms / 1000);
+        let totp_server = totp(&secret, server * 1000);
+        let reply = client
+            .get(TOKEN)
+            .query(&[
+                ("reason", "init"),
+                ("productType", "web-player"),
+                ("totp", totp_now.as_str()),
+                ("totpServer", totp_server.as_str()),
+                ("totpVer", version.as_str()),
+            ])
+            .header("accept", "application/json")
+            .header("cookie", header.as_str())
+            .send()
+            .map_err(|_| Error::Network)?;
+        if reply.status() == StatusCode::TOO_MANY_REQUESTS && !retried {
+            let Some(wait) = retry_delay(
+                reply
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok()),
+            ) else {
+                return Err(Error::RateLimited);
+            };
+            retried = true;
+            if sleep_cancellable(wait, &cancelled) {
+                return Err(Error::Cancelled);
+            }
+            continue;
+        }
+        break reply;
+    };
     match reply.status() {
         StatusCode::OK => {}
         // The cookie is gone or the account changed: sign in again.
@@ -113,6 +210,9 @@ fn text(client: &Client, url: &str) -> Result<String, Error> {
         .header("accept", "text/html,application/javascript")
         .send()
         .map_err(|_| Error::Network)?;
+    if reply.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Err(Error::RateLimited);
+    }
     if !reply.status().is_success() {
         return Err(Error::Failed);
     }
@@ -209,17 +309,19 @@ fn quoted(text: &str) -> Option<(String, usize)> {
 
 /// The web player's six digit TOTP for a 30 second step.
 pub(super) fn totp(secret: &str, millis: u64) -> String {
-    let key: Vec<u8> = secret
-        .chars()
-        .enumerate()
-        .map(|(index, c)| {
-            // The player XORs each code unit with (index % 33) + 9.
-            let mixed = (c as u32) ^ ((index % 33) as u32 + 9);
-            char::from_u32(mixed).unwrap_or('\u{fffd}')
-        })
-        .collect::<String>()
-        .into_bytes();
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key);
+    use std::fmt::Write;
+
+    // The player XORs each UTF-16 code unit with (index % 33) + 9, joins the
+    // resulting decimal integers into one string, then UTF-8 encodes it.
+    let mut mixed = Zeroizing::new(String::new());
+    for (index, unit) in secret.encode_utf16().enumerate() {
+        let value = unit ^ (((index % 33) as u16) + 9);
+        let _ = write!(&mut *mixed, "{value}");
+    }
+    let key = ring::hmac::Key::new(
+        ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        mixed.as_bytes(),
+    );
     let tag = ring::hmac::sign(&key, &(millis / 1000 / 30).to_be_bytes());
     let bytes = tag.as_ref();
     let offset = usize::from(bytes[bytes.len() - 1] & 0xf);
@@ -232,7 +334,7 @@ pub(super) fn totp(secret: &str, millis: u64) -> String {
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::{Error, valid_cookie};
+    use super::{Error, cookie_header};
     use jni::objects::{JObject, JString, JValue};
     use zeroize::Zeroizing;
 
@@ -265,7 +367,7 @@ mod android {
     /// Cookie from the in-app sign-in, or `None` when it was dismissed.
     pub fn login() -> Result<Option<Zeroizing<String>>, Error> {
         match call("spotifyLogin", "()Ljava/lang/String;", &[])? {
-            Some(cookie) if valid_cookie(&cookie) => Ok(Some(Zeroizing::new(cookie))),
+            Some(cookie) if cookie_header(&cookie).is_some() => Ok(Some(Zeroizing::new(cookie))),
             Some(_) => Err(Error::Failed),
             None => Ok(None),
         }
@@ -301,16 +403,34 @@ fn newest_secret_wins_and_escapes_are_unescaped() {
 #[test]
 fn totp_matches_the_web_player_algorithm() {
     let secret = "6f4e2a9b1c";
-    assert_eq!(totp(secret, 1_700_000_000_000), "798695");
-    assert_eq!(totp(secret, 1_700_000_029_999), "337672");
-    assert_ne!(totp(secret, 1_700_000_040_000), "337672");
+    assert_eq!(totp(secret, 1_700_000_000_000), "628832");
+    assert_eq!(totp(secret, 1_700_000_029_999), "767339");
+    assert_eq!(totp(secret, 1_700_000_040_000), "066217");
+    // The live bundle's version 61 secret (same value Electron extracts).
+    let live = r#",7/*F("rLJ2oxaKL^f+E1xvP@N"#;
+    assert_eq!(totp(live, 1_700_000_000_000), "371599");
+    assert_eq!(totp(live, 1_700_000_029_999), "947302");
 }
 
 #[test]
-fn only_plain_cookie_values_are_accepted() {
-    assert!(valid_cookie("AQCz1-_.~%"));
-    assert!(!valid_cookie(""));
-    assert!(!valid_cookie("a; b"));
-    assert!(!valid_cookie("a=b c"));
-    assert!(!valid_cookie(&"a".repeat(4097)));
+fn spotify_cookie_headers_require_sp_dc_and_stay_valid() {
+    assert!(cookie_header("AQCz1-_.~%").is_some());
+    assert!(cookie_header("sp_dc=AQCz1").is_some());
+    assert!(cookie_header("sp_t=tracking; sp_dc=AQCz1; sp_key=key").is_some());
+    assert!(cookie_header("").is_none());
+    assert!(cookie_header("sp_t=tracking; sp_key=key").is_none());
+    assert!(cookie_header("sp_dc=").is_none());
+    assert!(cookie_header("sp_dc=a=b").is_some());
+    assert!(cookie_header("sp_dc=a b").is_none());
+    assert!(cookie_header("sp_dc=a; sp_t=a\rb").is_none());
+    assert!(cookie_header(&format!("sp_dc={}", "a".repeat(4097))).is_none());
+}
+
+#[test]
+fn rate_limit_waits_are_bounded_and_parse_seconds() {
+    assert_eq!(retry_delay(Some("46")), Some(Duration::from_secs(46)));
+    assert_eq!(retry_delay(Some("0")), Some(Duration::from_secs(1)));
+    assert_eq!(retry_delay(None), Some(Duration::from_secs(1)));
+    assert_eq!(retry_delay(Some("61")), None);
+    assert_eq!(retry_delay(Some("nonsense")), Some(Duration::from_secs(1)));
 }

@@ -61,8 +61,24 @@ public final class SpotifyLogin extends Activity {
     }
 
     static void clear() {
+        clearCookies();
+    }
+
+    // Expire only Spotify cookies, as Electron's Android login plugin does.
+    // The next sign-in also starts clean, so switching Oryva accounts cannot
+    // reuse the previous owner's Spotify session.
+    private static void clearCookies() {
         CookieManager cookies = CookieManager.getInstance();
-        cookies.removeAllCookies(null);
+        for (String url : new String[] {"https://open.spotify.com", "https://accounts.spotify.com", "https://www.spotify.com"}) {
+            String header = cookies.getCookie(url);
+            if (header == null) continue;
+            for (String part : header.split(";")) {
+                String name = part.split("=")[0].trim();
+                if (name.isEmpty()) continue;
+                cookies.setCookie(url, name + "=; Max-Age=0; Path=/; Domain=.spotify.com");
+                cookies.setCookie(url, name + "=; Max-Age=0; Path=/");
+            }
+        }
         cookies.flush();
     }
 
@@ -84,6 +100,7 @@ public final class SpotifyLogin extends Activity {
         cookies.setAcceptThirdPartyCookies(web, true);
         setContentView(web, new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        clearCookies();
         web.loadUrl(LOGIN);
     }
 
@@ -99,7 +116,7 @@ public final class SpotifyLogin extends Activity {
         if (header == null) return null;
         for (String part : header.split(";")) {
             String entry = part.trim();
-            if (entry.startsWith("sp_dc=") && entry.length() > 6) return entry.substring(6);
+            if (entry.startsWith("sp_dc=") && entry.length() > 6) return header;
         }
         return null;
     }
@@ -115,15 +132,20 @@ public final class SpotifyLogin extends Activity {
     }
 
     @Override public void onBackPressed() {
+        check();
         complete(null);
     }
 
     @Override protected void onDestroy() {
         if (shown.get() == this) shown = new WeakReference<>(null);
+        // Match Electron's plugin: dismissing the WebView still returns a
+        // session cookie stored by the final page.
+        String cookie = cookie(WEB);
+        if (cookie == null) cookie = cookie(ACCOUNTS);
         WebView view = web;
         web = null;
         if (view != null) view.destroy();
-        complete(null);
+        complete(cookie);
         super.onDestroy();
     }
 }

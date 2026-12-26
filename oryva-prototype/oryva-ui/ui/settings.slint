@@ -1,7 +1,7 @@
 import { ScrollView, ListView } from "std-widgets.slint";
 import { ChromeButton, MobileGlass, Shell, Theme } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption, LoginField } from "login.slint";
-import { OryvaMenu, MenuItem } from "menu.slint";
+import { LibraryPopup, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
 import { AppearancePicker } from "appearance-picker.slint";
 
@@ -14,10 +14,10 @@ export struct HiddenItem {
     album-id: string, album-title: string, cover-slot: int, cover-url: string,
 }
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
-export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports, ClassicCover }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
-export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray }
+export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray, Crossfade }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
@@ -62,7 +62,7 @@ export global Settings {
     in property <[ShortcutRow]> shortcut-rows;
     in property <[ShortcutAction]> global-failed;
     in property <[int]> shortcut-counts;
-    in property <string> ui-font: "Inter";
+    in property <string> ui-font: "SF Pro Display";
     out property <string> shortcut-font: ui-font;
     out property <int> shortcut-language: Language.selected;
     in-out property <length> shortcut-width: 598px;
@@ -114,6 +114,8 @@ export global Settings {
     callback refresh-outputs();
     callback update-output();
     callback choose-output(int);
+    in property <int> crossfade-index;
+    callback choose-crossfade(int);
     callback manage-hidden(string, bool);
     in property <bool> pause-on-device-change;
     in property <bool> show-liked;
@@ -124,6 +126,7 @@ export global Settings {
     in property <bool> hide-spotify-imports;
     in property <bool> remember-category;
     in property <bool> remember-layout;
+    in property <bool> classic-cover;
     in property <[string]> themes;
     in property <[int]> theme-order;
     in property <int> theme-row;
@@ -229,6 +232,7 @@ export global Settings {
     callback set-discord-format(int);
     callback rename-device(string);
     callback pair(string);
+    callback refresh-connect();
     callback transfer(int);
     callback import-tracks(bool, string);
     callback youtube-restore();
@@ -574,6 +578,7 @@ export component SettingSelect inherits Rectangle {
     border-radius: 10px; background: Theme.ink.transparentize(0.94);
     SettingButton {
         enabled: root.enabled;
+        border-width: !Shell.mobile && self.focused && !self.hovered ? 1px : 0px;
         label: root.selected >= 0 && root.options.length > root.selected ?
             (root.audio-output && root.selected > 0 ? root.options[root.selected] : Language.t(root.options[root.selected])) :
             root.audio-output && Settings.output-id == "" ? Language.t("Default") : "—";
@@ -585,15 +590,16 @@ export component SettingSelect inherits Rectangle {
         height: parent.height;
         clicked => { choices.show(); }
     }
-    choices := OryvaMenu {
-        scrollable: root.audio-output;
-        width: root.audio-output ? min(340px, Shell.window-width - 16px) : root.width;
-        origin: root.absolute-position; anchor-x: 0px;
-        anchor-y: root.height + 5px; trigger-height: root.height;
+    choices := LibraryPopup {
+        dropdown: true; inset: 6px;
+        panel-width: root.audio-output ? min(340px, Shell.window-width - 16px) : root.width;
+        max-panel-height: Shell.window-height * 0.7;
+        origin: root.absolute-position; button: root.absolute-position;
+        trigger-width: root.width; trigger-height: root.height;
         for label[index] in root.options: MenuItem {
             text: root.audio-output && index > 0 ? label : Language.t(label);
             icon: index == root.selected ? @image-url("icons/check.svg") : root.empty-icon;
-            clicked => { root.chosen(index); choices.close(); }
+            clicked => { root.chosen(index); choices.dismiss(); }
         }
     }
 }
@@ -648,7 +654,7 @@ component ServiceCard inherits Rectangle {
         }
     }
     actions := HorizontalLayout {
-        width: root.stacked && (root.yandex || root.link) ? parent.width - 28px : self.preferred-width;
+        width: root.stacked && (root.yandex || root.link || Shell.mobile) ? parent.width - 28px : self.preferred-width;
         height: self.preferred-height;
         x: parent.width - self.width - 14px;
         y: root.stacked ? 94px : (92px - self.height) / 2;
@@ -763,7 +769,7 @@ export component ImportReview inherits VerticalLayout {
 component YandexAction inherits ActionButton {
     in property <bool> secondary;
     in property <length> column-width;
-    font-weight: 500; font-family: "Inter";
+    font-weight: 500; font-family: "SF Pro Display";
     wrap-label: column-width > 0px;
     width: self.wrap-label ? column-width : measure.preferred-width + 34px;
     height: self.wrap-label ? max(42px, self.label-height + 20px) : 42px;
@@ -908,13 +914,13 @@ component ProviderSettings inherits VerticalLayout {
         HorizontalLayout {
             spacing: 8px;
             if root.spotify && root.account.connected: ActionButton {
-                width: 110px; label: Language.t("Import");
+                preferred-width: 110px; horizontal-stretch: 1; label: Language.t("Import");
                 enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
                 clicked => { Settings.import-tracks(false, "spotify-likes"); }
             }
             ActionButton {
                 background: Theme.foreground.with-alpha(self.hovered ? 0.88 : 1);
-                width: !root.account.connected ? 176px : 100px;
+                preferred-width: !root.account.connected ? 176px : 110px; horizontal-stretch: 1;
                 label: Language.t(root.account.connected ? "Sign out" : "Sign in to Spotify");
                 enabled: Settings.provider-ready && !Auth.locked && !Auth.busy && !root.account.busy && !Settings.import-busy && !Settings.import-ready;
                 clicked => { Settings.spotify-link(); }
@@ -924,19 +930,14 @@ component ProviderSettings inherits VerticalLayout {
     if root.spotify && root.account.message != "": Text {
         text: Language.t(root.account.message); color: #ef4444; font-size: 13px; wrap: word-wrap;
     }
-    if root.spotify: ServiceCard {
-        logo: @image-url("icons/spotify.svg"); tint: #1ed760;
-        title: "Exportify CSV"; subtitle: "exportify.app ↗"; link: true;
-        ActionButton {
-            horizontal-stretch: 1; preferred-width: 132px; height: 42px; label: Language.t("Import") + " CSV";
-            enabled: !Settings.import-busy && !Settings.import-ready;
-            clicked => { Settings.import-tracks(false, ""); }
-        }
-    }
     if !Settings.import-from-link && !root.youtube && root.yandex == Settings.import-yandex && Settings.import-choices.length > 0: ImportReview {
         height: 320px;
     }
     if !Settings.import-from-link && root.spotify && !Settings.import-yandex && !Settings.import-element && (Settings.import-message != "" || Settings.import-busy): SettingCard {
+        if Settings.import-busy && Settings.import-fraction >= 0: Rectangle {
+            height: 4px; background: Theme.hover;
+            Rectangle { x: 0px; width: parent.width * Settings.import-fraction; background: Theme.foreground; }
+        }
         SettingRow {
             title: Language.t(Settings.import-message);
             HorizontalLayout {
@@ -951,6 +952,15 @@ component ProviderSettings inherits VerticalLayout {
                     primary: true; width: 160px; height: 34px; label: Language.t("Open playlist"); clicked => { Settings.open-import(); }
                 }
             }
+        }
+    }
+    if root.spotify: ServiceCard {
+        logo: @image-url("icons/spotify.svg"); tint: #1ed760;
+        title: "Exportify CSV"; subtitle: "exportify.app ↗"; link: true;
+        ActionButton {
+            horizontal-stretch: 1; preferred-width: 132px; height: 42px; label: Language.t("Import") + " CSV";
+            enabled: !Settings.import-busy && !Settings.import-ready;
+            clicked => { Settings.import-tracks(false, ""); }
         }
     }
     if root.youtube && Settings.youtube-rows.length > 0: VerticalLayout {
@@ -1034,8 +1044,7 @@ component ConnectDeviceRow inherits Rectangle {
     private property <bool> local: peer-index < 0;
     private property <bool> active: Settings.connect-linked && peer-index == Settings.playing-peer;
     height: 48px; border-radius: 10px;
-    background: active ? Theme.ink.transparentize(0.93) : hit.has-hover || keys.has-focus ? Theme.hover : transparent;
-    animate background { duration: 150ms; }
+    background: transparent;
     accessible-role: button;
     accessible-checkable: true;
     accessible-checked: root.active;
@@ -1046,7 +1055,7 @@ component ConnectDeviceRow inherits Rectangle {
     }
     Rectangle {
         x: 8px; width: 32px; height: 32px; border-radius: 9px;
-        background: Theme.ink.transparentize(root.active ? 0.91 : 0.95);
+        background: transparent;
         Image {
             width: 15px; height: 15px;
             source: root.phone ? @image-url("icons/phone.svg") : @image-url("icons/monitor.svg");
@@ -1095,7 +1104,7 @@ component ConnectSettings inherits VerticalLayout {
             title: Language.t("Device name"); description: Language.t("How this device shows up on your other devices.");
             font-family: Settings.shortcut-font;
             Rectangle {
-                width: 220px; height: 36px; border-radius: 10px; background: Theme.hover;
+                width: Shell.mobile ? min(190px, Shell.window-width * 0.44) : 220px; height: 36px; border-radius: 10px; background: Theme.hover;
                 TextInput {
                     x: 12px; width: parent.width - 24px; height: parent.height;
                     text: Settings.device-name; font-size: 14px; color: Theme.foreground;
@@ -1110,7 +1119,13 @@ component ConnectSettings inherits VerticalLayout {
     }
     VerticalLayout {
         spacing: 8px;
-        SectionHeading { text: Language.t("Online now"); }
+        HorizontalLayout {
+            SectionHeading { text: Language.t("Online now"); }
+            SettingButton {
+                width: 120px; height: 34px; label: Language.t("Refresh"); text-color: Theme.tertiary;
+                clicked => { Settings.refresh-connect(); }
+            }
+        }
         SettingCard {
             VerticalLayout {
                 padding: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 3px;
@@ -1171,14 +1186,13 @@ component ConnectSettings inherits VerticalLayout {
                         clicked => { Settings.pair(code.text); }
                     }
                 }
-                if Settings.pairing-code != "": HorizontalLayout {
+                if Settings.pairing-code != "": VerticalLayout {
                     spacing: 8px;
-                    saved := TextInput { text: Settings.pairing-code; read-only: true; color: Theme.foreground; horizontal-stretch: 1; font-size: 14px; vertical-alignment: center; }
-                    SettingButton { width: 86px; background: Theme.hover; label: Language.t("Copy"); clicked => { saved.select-all(); saved.copy(); } }
+                    saved := TextInput { text: Settings.pairing-code; read-only: true; color: Theme.foreground; min-width: 0px; height: 30px; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+                    SettingButton { background: Theme.hover; label: Language.t("Copy"); clicked => { saved.select-all(); saved.copy(); } }
                     SettingButton {
-                        width: min(250px, measure.preferred-width + 24px); background: Theme.hover;
+                        background: Theme.hover; wrap-label: true; height: max(34px, self.label-height + 12px);
                         label: Language.t("Use the account instead");
-                        measure := Text { visible: false; text: parent.label; font-size: 13px; }
                         clicked => { Settings.pair(""); }
                     }
                 }
@@ -1243,6 +1257,17 @@ component UsageSummary inherits VerticalLayout {
             Text { text: Language.t(label) + " " + (index == 0 ? Settings.local-size : Settings.cache-size); color: Theme.tertiary; font-size: 12px; }
         }
     }
+}
+
+component AboutLink inherits SettingButton {
+    in property <int> action;
+    label: Language.t(["Channel", "Support", "GitHub", "Donate"][root.action]);
+    icon: root.action == 0 ? @image-url("icons/telegram.svg")
+        : root.action == 1 ? @image-url("icons/discord.svg")
+        : root.action == 2 ? @image-url("icons/github.svg") : @image-url("icons/heart.svg");
+    height: 38px; horizontal-stretch: 1; corner-radius: 12px;
+    background: Theme.hover; centered-icon: true; icon-size: Shell.mobile ? 14px : 16px;
+    text-color: Theme.foreground;
 }
 
 component DonationAddress inherits Rectangle {
@@ -1317,10 +1342,13 @@ export component DonationDialog inherits Rectangle {
             return accept;
         }
         Rectangle {
-            width: min(512px, root.width - 32px); height: content.preferred-height + 48px;
+            width: min(512px, root.width - 32px); height: min(root.height - 24px, content.preferred-height + 48px);
             background: Theme.surface; border-radius: 20px;
             border-width: 1px; border-color: Theme.ink.transparentize(0.90);
             TouchArea { scroll-event => { return accept; } }
+            Flickable {
+            content-width: self.width; content-height: content.preferred-height + 48px;
+            interactive: self.content-height > self.height;
             content := VerticalLayout {
                 x: 24px; y: 24px; width: parent.width - 48px; height: self.preferred-height;
                 spacing: 9px;
@@ -1334,7 +1362,7 @@ export component DonationDialog inherits Rectangle {
                     Text {
                         text: root.crypto ? Language.t("Cryptocurrency") : Language.t("Support Oryva");
                         font-weight: 650; font-size: 19px; color: Theme.foreground;
-                        vertical-alignment: center; horizontal-stretch: 1;
+                        vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap;
                     }
                     SettingButton {
                         width: 30px; height: 30px; icon: @image-url("icons/close.svg");
@@ -1384,6 +1412,7 @@ export component DonationDialog inherits Rectangle {
                     }
                 }
             }
+            }
         }
     }
 }
@@ -1411,10 +1440,39 @@ component StorageAction inherits SettingButton {
     }
 }
 
-component MobileQuota inherits Flickable {
+component QuotaChoice inherits SettingButton {
     in property <bool> downloads;
-    height: 27px; content-height: self.height; content-width: max(self.width, quota.width);
-    quota := Quota { x: 0px; downloads: root.downloads; }
+    in property <int> gb;
+    in property <int> limit;
+    height: 31px; horizontal-stretch: 1;
+    preferred-width: max(38px, measure.preferred-width + 12px);
+    measure := Text { visible: false; text: root.label; font-size: 11px; font-weight: 500; }
+    label: gb == 255 ? Language.t("No limit") : gb == 0 ? Language.t("Off") : gb + " GB";
+    selected: gb == limit; draw-selection: false;
+    background: self.selected ? Theme.foreground : Theme.hover;
+    text-color: self.selected ? Theme.surface : Theme.secondary;
+    font-size: 11px; enabled: Settings.cache-available && !Settings.cache-busy;
+    clicked => {
+        if root.downloads { Settings.set-download-limit(root.gb); }
+        else { Settings.set-cache-limit(root.gb); }
+    }
+}
+
+component MobileQuota inherits Rectangle {
+    in property <bool> downloads;
+    private property <int> limit: root.downloads ? Settings.download-limit : Settings.cache-limit;
+    private property <[int]> sizes: root.downloads ? [2, 5, 20] : [1, 3, 10];
+    private property <bool> split: self.width < 144px + unlimited.preferred-width + (root.downloads ? 0px : off.preferred-width + 16px);
+    height: root.split ? 67px : 31px;
+    HorizontalLayout {
+        x: 0px; y: 0px; width: parent.width; height: 31px; spacing: 4px;
+        if !root.downloads: QuotaChoice { gb: 0; limit: root.limit; }
+        for size in root.sizes: QuotaChoice { gb: size; limit: root.limit; downloads: root.downloads; }
+        if !root.split: QuotaChoice { gb: 255; limit: root.limit; downloads: root.downloads; }
+    }
+    if root.split: QuotaChoice { x: 0px; y: 36px; width: parent.width; gb: 255; limit: root.limit; downloads: root.downloads; }
+    off := Text { visible: false; text: Language.t("Off"); font-size: 11px; font-weight: 500; }
+    unlimited := Text { visible: false; text: Language.t("No limit"); font-size: 11px; font-weight: 500; }
 }
 
 component DownloadSettings inherits VerticalLayout {
@@ -1446,7 +1504,7 @@ component DownloadSettings inherits VerticalLayout {
                 glyph: @image-url("icons/music.svg"); font-family: Settings.shortcut-font;
                 HorizontalLayout {
                     spacing: 6px;
-                    SettingButton { width: 36px; height: 28px; icon: @image-url("icons/history-folder.svg"); description: Language.t("Open folder"); clicked => { Settings.open-local-folder(); } }
+                    if !Shell.mobile: SettingButton { width: 36px; height: 28px; icon: @image-url("icons/history-folder.svg"); description: Language.t("Open folder"); clicked => { Settings.open-local-folder(); } }
                     SettingButton { width: 88px; height: 28px; background: Theme.hover; label: Language.t("Open"); clicked => { root.open-files(); } }
                 }
             }
@@ -1480,10 +1538,6 @@ component DownloadSettings inherits VerticalLayout {
 
 component AudioQualitySelect inherits Rectangle {
     private property <int> keyboard-option: -1;
-    function choose(index: int) {
-        Settings.set-quality(index);
-        choices.close();
-    }
     height: 36px;
     border-radius: 10px; border-width: 1px; border-color: Theme.ink.transparentize(0.96);
     background: Theme.ink.transparentize(0.94);
@@ -1497,14 +1551,19 @@ component AudioQualitySelect inherits Rectangle {
         trailing-icon: true; left-aligned: true;
         clicked => { root.keyboard-option = -1; choices.show(); }
     }
-    choices := PopupWindow {
-        width: root.width;
-        height: 231.5px;
-        x: 0px; y: root.absolute-position.y + root.height + 6px + self.height > Shell.window-height - 18px
-            ? -self.height - 6px : root.height + 6px;
-        close-policy: close-on-click-outside;
+    choices := LibraryPopup {
+        dropdown: true; inset: 0px;
+        panel-width: root.width;
+        origin: root.absolute-position; button: root.absolute-position;
+        trigger-width: root.width; trigger-height: root.height;
+        opened => { option-keys.focus(); }
         option-keys := FocusScope {
+            height: 231.5px;
             init => { self.focus(); }
+            function choose(index: int) {
+                Settings.set-quality(index);
+                choices.dismiss();
+            }
             key-pressed(event) => {
                 if event.text == Key.Escape {
                     choices.close();
@@ -1519,15 +1578,12 @@ component AudioQualitySelect inherits Rectangle {
                     return accept;
                 }
                 if event.text == Key.Return || event.text == " " {
-                    root.choose(root.keyboard-option < 0 ? Settings.quality : root.keyboard-option);
+                    self.choose(root.keyboard-option < 0 ? Settings.quality : root.keyboard-option);
                     return accept;
                 }
                 return reject;
             }
             Rectangle {
-                border-radius: 12px; border-width: 1px; border-color: Theme.hover;
-                background: Theme.surface.with-alpha(0.82);
-                backdrop-blur: 24px;
                 accessible-role: list;
                 VerticalLayout {
                     padding: 9px; spacing: 4px;
@@ -1542,7 +1598,7 @@ component AudioQualitySelect inherits Rectangle {
                         trailing-icon: true; icon-size: 12px;
                         icon: self.selected ? @image-url("icons/check.svg") : @image-url("");
                         accessible-role: list-item; accessible-item-selected: self.selected;
-                        clicked => { root.choose(index); }
+                        clicked => { option-keys.choose(index); }
                     }
                 }
             }
@@ -1566,7 +1622,7 @@ component ColorScale inherits VerticalLayout {
         Text { text: root.label; font-size: 13px; color: Theme.secondary; }
         Text {
             text: round(root.value) + root.unit; horizontal-alignment: right;
-            font-size: 12px; font-family: "Geist Mono"; color: Theme.secondary;
+            font-size: 12px; font-family: "SF Pro Display"; color: Theme.secondary;
         }
     }
     keys := FocusScope {
@@ -1623,7 +1679,7 @@ component ThemeColorPicker inherits Rectangle {
         if Settings.set-custom-color(hex.text) { root.dismiss(); }
     }
     init => { hex.text = Settings.custom-color; root.sync-sliders(); hex.focus(); }
-    width: 410px; background: Theme.surface; border-radius: 12px;
+    background: Theme.surface; border-radius: 12px;
     border-color: root.outline; border-width: 1px;
     accessible-role: groupbox; accessible-label: Language.t("Theme color");
     FocusScope {
@@ -1692,7 +1748,7 @@ component ThemeColorPicker inherits Rectangle {
                     background: Theme.ink.with-alpha(0.04);
                     hex := TextInput {
                         x: 13px; width: parent.width - 26px; single-line: true;
-                        font-family: "Geist Mono"; font-size: 14px; color: Theme.foreground;
+                        font-family: "SF Pro Display"; font-size: 14px; color: Theme.foreground;
                         vertical-alignment: center; accessible-label: "HEX";
                         edited => { root.sync-sliders(); }
                         accepted => { root.save(); }
@@ -1707,7 +1763,7 @@ component ThemeColorPicker inherits Rectangle {
                     text-color: Theme.foreground; clicked => { root.dismiss(); }
                 }
                 SettingButton {
-                    width: 186px; height: 36px; label: Language.t("Save changes");
+                    width: min(186px, root.width - 150px); height: 36px; label: Language.t("Save changes");
                     background: self.hovered ? root.accent.brighter(0.1) : root.accent;
                     text-color: #111216; font-weight: 600;
                     enabled: root.parsed.alpha > 0; clicked => { root.save(); }
@@ -2346,8 +2402,8 @@ export component AccountSettings inherits VerticalLayout {
                 width: 128px; height: 30px; font-weight: 500;
                 label: Language.t(root.revoke == "revoke-others" ? "Sure?" : "Close all");
                 description: Language.t("Sign out other devices") + " · " + self.label;
-                text-color: Theme.light ? #916100 : #ffda36;
-                background: self.hovered ? Theme.hover : transparent;
+                text-color: Theme.tertiary;
+                background: transparent;
                 enabled: !Auth.busy && !Auth.loading-sessions;
                 clicked => { root.confirm-revoke("revoke-others"); }
             }
@@ -2376,7 +2432,7 @@ export component AccountSettings inherits VerticalLayout {
         if Auth.session-error != "": HorizontalLayout {
             spacing: 8px; cross-axis-alignment: center;
             Text { text: Language.t(Auth.session-error); color: Theme.tertiary; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
-            AccountAction { label: Language.t("Retry"); clicked => { Auth.manage-sessions(""); } }
+            AccountAction { background: transparent; text-color: Theme.tertiary; label: Language.t("Retry"); clicked => { Auth.manage-sessions(""); } }
         }
         HorizontalLayout {
             alignment: center; padding-top: 6px;
@@ -2602,7 +2658,7 @@ export component SettingsDialog inherits Rectangle {
                 label: Language.t("Back"); clicked => { root.outside-click(); }
             }
             Text {
-                text: Language.t(root.detail ? Settings.title : "Settings"); font-size: 21px; font-weight: 700;
+                text: Language.t(root.detail ? Settings.title : "Settings"); font-size: root.detail && Settings.page == SettingsPage.About ? 18px : 21px; font-weight: 700;
                 color: Theme.foreground; vertical-alignment: center; overflow: elide;
             }
         }
@@ -2763,9 +2819,12 @@ export component SettingsDialog inherits Rectangle {
                     rows := VerticalLayout {
                         spacing: 16px; alignment: start; padding-bottom: 16px + root.scroll-end-inset;
                         padding-top: Shell.mobile ? root.toolbar-bottom + 8px : 0px;
-                        if Shell.mobile && Settings.page != SettingsPage.Account && Settings.page != SettingsPage.Profile && Settings.description != "": Text {
-                            text: Language.t(Settings.description); color: Theme.tertiary; font-size: 13px;
-                            wrap: word-wrap; font-family: Settings.shortcut-font;
+                        if Shell.mobile && Settings.page != SettingsPage.Account && Settings.page != SettingsPage.Profile && Settings.description != "": HorizontalLayout {
+                            padding-left: Settings.page == SettingsPage.About ? 42px : 0px;
+                            Text {
+                                text: Language.t(Settings.description); color: Theme.tertiary; font-size: Settings.page == SettingsPage.About ? 12px : 13px;
+                                wrap: word-wrap; font-family: Settings.shortcut-font;
+                            }
                         }
                         if Settings.page == SettingsPage.Playback && root.managing: VerticalLayout {
                             spacing: 12px;
@@ -2828,6 +2887,12 @@ export component SettingsDialog inherits Rectangle {
                                     height: 34px; width: 118px; label: Language.t("Manage");
                                     clicked => { Settings.manage-hidden("", false); root.managing = true; }
                                 }
+                                if entry.id == SettingId.Crossfade: SettingSelect {
+                                    label: Language.t(entry.title);
+                                    options: ["Off", "5 s", "10 s", "15 s", "20 s"];
+                                    selected: Settings.crossfade-index;
+                                    chosen(index) => { Settings.choose-crossfade(index); }
+                                }
                                 if entry.id == SettingId.Output: SettingSelect {
                                     audio-output: true;
                                     label: Language.t(entry.title); width: 206px;
@@ -2882,6 +2947,17 @@ export component SettingsDialog inherits Rectangle {
                         }
                         if Settings.page == SettingsPage.Appearance: VerticalLayout {
                             spacing: 28px;
+                            if Settings.device-phone: SettingCard {
+                                SettingRow {
+                                    title: Language.t("Full-bleed player artwork");
+                                    description: Language.t("Turn off to use the classic square cover.");
+                                    SettingSwitch {
+                                        label: Language.t("Full-bleed player artwork");
+                                        checked: !Settings.classic-cover;
+                                        toggled(value) => { Settings.set-toggle(SettingsToggle.ClassicCover, !value); }
+                                    }
+                                }
+                            }
                             if Settings.theme-entries.length > 0 || (Settings.show-custom-color && Settings.theme == 10): SettingCard {
                                 for entry in Settings.theme-entries: SettingRow {
                                     title: Language.t(entry.title); description: Language.t(entry.description);
@@ -2946,7 +3022,7 @@ export component SettingsDialog inherits Rectangle {
                             spacing: 8px;
                             HorizontalLayout {
                                 SectionHeading { text: Language.t("Cache"); horizontal-stretch: 1; }
-                                if Settings.cache-available: SettingButton {
+                                if !Shell.mobile && Settings.cache-available: SettingButton {
                                     width: 36px; height: 22px; icon: @image-url("icons/history-folder.svg");
                                     description: Language.t("Open Cache Folder"); clicked => { Settings.open-cache-folder(); }
                                 }
@@ -3127,9 +3203,9 @@ export component SettingsDialog inherits Rectangle {
                         if Settings.page == SettingsPage.About: VerticalLayout {
                             padding-top: 8px;
                             Rectangle {
-                                height: 340px; border-radius: 20px; background: Theme.hover;
+                                height: Shell.mobile ? 340px + (Settings.about-message == "" ? 0px : 54px) : 340px; border-radius: 20px; background: Theme.hover;
                                 VerticalLayout {
-                                    padding: 28px; spacing: 12px;
+                                    padding: Shell.mobile ? min(28px, root.width * 0.065) : 28px; spacing: 12px;
                                     VerticalLayout {
                                         alignment: start; spacing: 2px;
                                         Image {
@@ -3137,11 +3213,37 @@ export component SettingsDialog inherits Rectangle {
                                             colorize: Theme.foreground; accessible-label: "Oryva";
                                         }
                                         Text {
-                                            text: "Oryva"; color: Theme.foreground; font-size: 22px; font-weight: 600;
+                                            text: "Oryva Native"; color: Theme.foreground; font-size: 22px; font-weight: 600;
                                         }
+                                        if Shell.mobile: Text { text: "Android Preview"; color: Theme.tertiary; font-size: 13px; }
                                     }
                                     Rectangle { vertical-stretch: 1; }
-                                    HorizontalLayout {
+                                    if Shell.mobile: VerticalLayout {
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            ActionButton {
+                                                width: min(Shell.window-width - 96px, mobile-measure.preferred-width + 62px);
+                                                label: Language.t("Check for updates");
+                                                icon: @image-url("icons/reset.svg"); centered-icon: true;
+                                                clicked => { Settings.open-about-link(4); }
+                                            }
+                                            mobile-measure := Text { visible: false; text: Language.t("Check for updates"); font-size: 14px; }
+                                        }
+                                        if Settings.about-message != "": Text { text: Settings.about-message; font-size: 13px; wrap: word-wrap; color: Theme.secondary; }
+                                        Rectangle { height: 10px; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            AboutLink { action: 0; clicked => { Settings.open-about-link(0); } }
+                                            AboutLink { action: 1; clicked => { Settings.open-about-link(1); } }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            AboutLink { action: 2; clicked => { Settings.open-about-link(2); } }
+                                            AboutLink { action: 3; clicked => { root.show-donations(); } }
+                                        }
+                                    }
+                                    if !Shell.mobile: HorizontalLayout {
                                         spacing: 12px;
                                         update-button := ActionButton {
                                             width: max(188px, update-measure.preferred-width + 62px);
@@ -3155,21 +3257,13 @@ export component SettingsDialog inherits Rectangle {
                                         }
                                         Text { text: Settings.about-message; font-size: 13px; wrap: word-wrap; color: Theme.secondary; vertical-alignment: center; horizontal-stretch: 1; }
                                     }
-                                    if Settings.about-links-available: HorizontalLayout {
+                                    if !Shell.mobile && Settings.about-links-available: HorizontalLayout {
                                         spacing: 8px;
-                                        for label[index] in ["Channel", "Support", "GitHub"]: SettingButton {
-                                            label: Language.t(label); height: 38px; horizontal-stretch: 1;
-                                            corner-radius: 12px;
-                                            background: Theme.hover; centered-icon: true; text-color: Theme.foreground;
-                                            icon-size: 16px; icon: index == 0 ? @image-url("icons/telegram.svg") : index == 1 ? @image-url("icons/discord.svg") : @image-url("icons/github.svg");
+                                        for index in 3: AboutLink {
+                                            action: index;
                                             clicked => { Settings.open-about-link(index); }
                                         }
-                                        SettingButton {
-                                            label: Language.t("Donate"); icon: @image-url("icons/heart.svg");
-                                            clicked => { root.show-donations(); }
-                                            height: 38px; horizontal-stretch: 1; corner-radius: 12px;
-                                            background: Theme.hover; centered-icon: true; icon-size: 16px; text-color: Theme.foreground;
-                                        }
+                                        AboutLink { action: 3; clicked => { root.show-donations(); } }
                                     }
                                 }
                                 Rectangle {
@@ -3372,8 +3466,17 @@ export component SettingsDialog inherits Rectangle {
 
     color-dialog := PopupWindow {
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
-        width: 410px; height: 564px; close-policy: close-on-click-outside;
-        ThemeColorPicker { dismiss => { color-dialog.close(); scope.focus(); } }
+        width: min(410px, root.width - 16px); height: min(564px, max(1px, root.height - 16px));
+        close-policy: close-on-click-outside;
+        Flickable {
+            mouse-drag-pan-enabled: Shell.mobile;
+            content-width: self.width; content-height: picker.height;
+            picker := ThemeColorPicker {
+                x: 0px; y: 0px; width: color-dialog.width;
+                height: Shell.mobile ? max(564px, self.preferred-height) : 564px;
+                dismiss => { color-dialog.close(); scope.focus(); }
+            }
+        }
     }
 
     function shortcut-icon(action: ShortcutAction) -> image {

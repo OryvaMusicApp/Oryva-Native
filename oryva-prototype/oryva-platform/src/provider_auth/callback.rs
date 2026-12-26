@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn spotify_uses_public_pkce_and_registered_loopback() {
         let registration = super::super::Registration::spotify();
-        assert!(Attempt::spotify_configured());
+        assert!(!registration.client_id.is_empty());
         assert!(registration.client_secret.is_empty());
         let attempt = Attempt::new(Provider::Spotify, "fixture");
         let grant = authorize(&attempt, &registration.client_id, |url| {

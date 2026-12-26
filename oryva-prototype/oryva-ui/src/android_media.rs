@@ -155,6 +155,14 @@ fn with_controls<T>(f: impl FnOnce(&mut JNIEnv, &GlobalRef) -> jni::errors::Resu
     })
 }
 
+pub fn app_version() -> Option<String> {
+    with_controls(|env, controls| env.with_local_frame(4, |env| {
+        let version = jni::objects::JString::from(env.call_method(controls, "appVersion", "()Ljava/lang/String;", &[])?.l()?);
+        let text = env.get_string(&version)?.into();
+        Ok(text)
+    }))
+}
+
 pub fn clear() {
     with_controls(|env, controls| env.call_method(controls, "clear", "()V", &[]).map(|_| ()));
     SESSION.with_borrow_mut(|slot| {

@@ -215,7 +215,8 @@ struct Link {
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 fn spotify_account(owner: &str, action: Action, alive: &Weak<()>) -> Result<Option<ProviderProfile>, &'static str> {
     use oryva_platform::provider_auth::{Attempt, Provider, Registration, Error};
-    // Both desktop and Android ship with the public Spotify PKCE registration.
+    // Electron signs in through the Spotify web player window. Only an
+    // explicit OAuth client id selects the PKCE browser flow.
     if !Attempt::spotify_configured() {
         return spotify_web_account(owner, action, alive);
     }
@@ -804,10 +805,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             }
             let spotify_likes = link == "spotify-likes";
             let element_likes = link == "element-likes";
-            let playlist = oryva_platform::integrations::playlist::parse(if spotify_likes {
-                "https://open.spotify.com/collection/tracks"
-            } else { &link });
-            if !link.is_empty() && playlist.is_none() && !element_likes {
+            let playlist = oryva_platform::integrations::playlist::parse(&link);
+            if !link.is_empty() && playlist.is_none() && !element_likes && !spotify_likes {
                 settings.set_import_message("Unrecognized or unsupported link".into());
                 return;
             }
@@ -837,7 +836,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 return;
             }
             settings.set_import_message(
-                if playlist.is_some() || element_likes {
+                if spotify_likes {
+                    "Liked Songs from Spotify"
+                } else if playlist.is_some() || element_likes {
                     "Importing…"
                 } else if yandex {
                     "Reading liked tracks from Yandex Music…"
@@ -847,11 +848,16 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 .into(),
             );
             let locale = ui.global::<crate::Language>().get_selected() as usize;
+            let saved = if !element_likes && state.liked_indices.is_some() {
+                state.liked_rows().filter_map(|i| state.track(i)).cloned().collect::<Vec<_>>()
+            } else { Vec::new() };
             #[cfg(target_os = "android")]
             let activity = crate::profile_media::PICKER_ACTIVITY.with_borrow(Clone::clone);
             let _ = std::thread::Builder::new()
                 .name("oryva-match-import".into())
                 .spawn(move || {
+                    use oryva_platform::integrations::yandex_import as matching;
+                    let saved = matching::SavedRecordings::new(saved);
                     let result = (|| {
                         let source = playlist.as_ref().map(|p| p.source)
                             .unwrap_or(if yandex { "yandex" } else { "spotify" });
@@ -897,8 +903,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             if !likes {
                                 show(&title, songs.iter().take(3).map(|s| s.preview()).collect(), &art);
                             }
-                            let tracks = oryva_platform::integrations::yandex_import::match_songs_with_preview(
-                                catalog, &songs, progress, cover)?;
+                            let tracks = matching::match_saved_songs(catalog, &songs, &saved, progress, cover)?;
                             if tracks.is_empty() { return Err("No matching tracks found"); }
                             let mut review = Review::matched(title, total, if likes { "yandex" } else { "yandex-playlist" }, likes, tracks);
                             review.progress.cover = art.cover;
@@ -917,8 +922,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             }
                             if source == "apple" && let Some(album) = playlist.apple_album(catalog, cancelled, &mut art) {
                                 show(&album.title, album.songs.iter().take(3).cloned().collect(), &art);
-                                let tracks = oryva_platform::integrations::yandex_import::match_album(
-                                    catalog, &album, progress, cover)?;
+                                let tracks = matching::match_saved_album(catalog, &album, &saved, progress, cover)?;
                                 if tracks.is_empty() { return Err("No matching tracks found"); }
                                 let mut review = Review::matched(album.title, album.songs.len(), source, false, tracks);
                                 review.progress.cover = art.cover;
@@ -970,14 +974,32 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             let (total, songs) = access.yandex_likes(cancelled)?;
                             return match_yandex("Music from Yandex".into(), total, songs, true, art);
                         } else {
-                            let Some((title, text)) = pick(#[cfg(target_os = "android")] activity)? else {
-                                return Err("");
+                            let (title, text) = if spotify_likes {
+                                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+                                {
+                                    use oryva_platform::provider_auth::{Attempt, Provider};
+                                    let (_, owner) = account.ok_or("Account unavailable")?;
+                                    let title = crate::locale::lookup(locale, "Liked Songs from Spotify").to_string();
+                                    let text = Attempt::new(Provider::Spotify, &owner)
+                                        .spotify_likes_csv(cancelled, |done, total| {
+                                            if total > 0 {
+                                                let label = format!("{title} · {done}/{total}");
+                                                let _ = send.try_send(ResultState::Progress(label, done, total.max(done)));
+                                            }
+                                        })?;
+                                    (title, text)
+                                }
+                                #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
+                                return Err("Spotify sign-in is not available on this platform.");
+                            } else {
+                                pick(#[cfg(target_os = "android")] activity)?.ok_or("")?
                             };
                             if cancelled() { return Err(""); }
-                            let songs = parse(&text)?;
+                            let songs = parse(&text).map_err(|e| if spotify_likes { "No results found" } else { e })?;
+                            drop(text);
                             show(&title, songs.iter().take(3).map(|s| s.preview()).collect(), &art);
-                            let tracks = oryva_platform::integrations::yandex_import::match_exportify(
-                                catalog.as_ref().ok_or("Could not reach the Oryva catalog")?, &songs, progress, cover)?;
+                            let tracks = matching::match_saved_exportify(
+                                catalog.as_ref().ok_or("Could not reach the Oryva catalog")?, &songs, &saved, progress, cover)?;
                             if tracks.is_empty() { return Err("No matching tracks found"); }
                             let mut review = Review::matched(title, songs.len(), "spotify", false, tracks);
                             review.progress.csv = true;
@@ -988,10 +1010,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         let total = songs.len();
                         show(&title, songs.iter().take(3).cloned().collect(), &art);
                         let tracks = if let Some(album) = art.resolve_album(&catalog, &title, &songs, cancelled) {
-                            oryva_platform::integrations::yandex_import::match_album(&catalog, &album, progress, cover)?
+                            matching::match_saved_album(&catalog, &album, &saved, progress, cover)?
                         } else {
-                            oryva_platform::integrations::yandex_import::match_playlist_with_preview(
-                                &catalog, &songs, progress, cover)?
+                            matching::match_saved_playlist(&catalog, &songs, &saved, progress, cover)?
                         };
                         if tracks.is_empty() {
                             return Err("No matching tracks found");

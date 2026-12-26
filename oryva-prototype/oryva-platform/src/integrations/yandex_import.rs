@@ -108,6 +108,52 @@ fn track_key(track: &Track) -> Key {
     }
 }
 
+/// Snapshot for one import only. Never share saved recordings between accounts.
+#[derive(Default)]
+pub struct SavedRecordings(HashMap<Key, Vec<Track>>);
+
+impl SavedRecordings {
+    pub fn new(tracks: impl IntoIterator<Item = Track>) -> Self {
+        let mut saved = Self::default();
+        for track in tracks {
+            if !track.id.starts_with("local:") && crate::chart_match::is_playable(&track) {
+                saved.0.entry(track_key(&track)).or_default().push(track);
+            }
+        }
+        saved
+    }
+
+    fn find(&self, title: &str, artists: &[String], duration: Option<f64>) -> Option<Track> {
+        let expected = key(title, artists.iter().map(String::as_str));
+        if expected.0.is_empty() || expected.1.is_empty() { return None; }
+        let tracks = self.0.get(&expected)?;
+        let artist = artists.join(", ");
+        let mut matches = tracks.iter().filter(|t| {
+            duration.is_none_or(|ms| (ms - t.duration_ms).abs() <= 2000.)
+                && crate::chart_match::same_recording_label(title, &artist, t)
+        });
+        let first = matches.next()?;
+        if matches.any(|t| (first.duration_ms - t.duration_ms).abs() > 2000.) { return None; }
+        Some(first.clone())
+    }
+}
+
+#[test]
+fn saved_recordings_require_matching_credits_version_and_timing() {
+    let cat = Track { id: "el:cat".into(), title: "Культурный кот".into(),
+        artists: "Нежное Это".into(), duration_ms: 150000., ..Default::default() };
+    let saved = SavedRecordings::new([
+        Track { id: "local:cat".into(), ..cat.clone() },
+        Track { id: "sc:cat".into(), artists: "Mr. Puzzles, Нежное Это".into(), ..cat.clone() },
+        cat,
+    ]);
+    let artist = ["нежное это".into()];
+    assert_eq!(saved.find("Культурный кот", &artist, None).unwrap().id, "el:cat");
+    assert!(saved.find("Культурный кот (Live)", &artist, None).is_none());
+    assert!(saved.find("Культурный кот", &artist, Some(160000.)).is_none());
+    assert!(saved.find("Культурный кот", &["Другой".into()], None).is_none());
+}
+
 #[derive(Default)]
 pub struct RecordingIndex {
     ids: HashSet<String>,
@@ -346,11 +392,21 @@ pub fn match_songs_with_preview(
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
+    match_saved_songs(catalog, songs, &SavedRecordings::default(), progress, preview)
+}
+
+pub fn match_saved_songs(
+    catalog: &Catalog, songs: &[Song], saved: &SavedRecordings,
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
     let matched = grouped_recordings(catalog, songs, &progress)?;
     ordered(
         songs.len(),
         |i, cancel| {
-            if let Some(track) = matched.get(&i).and_then(|t| songs[i].approve(std::iter::once(t.clone()))) {
+            let song = &songs[i];
+            if let Some(track) = matched.get(&i).and_then(|t| song.approve(std::iter::once(t.clone())))
+                .or_else(|| saved.find(&song.title, &song.artists, song.duration)) {
                 if i < 3 { preview(i, &track); }
                 return Ok(Some(Matched { track, proposal: None }));
             }
@@ -372,12 +428,20 @@ pub fn match_exportify(
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
+    match_saved_exportify(catalog, songs, &SavedRecordings::default(), progress, preview)
+}
+
+pub fn match_saved_exportify(
+    catalog: &Catalog, songs: &[Song], saved: &SavedRecordings,
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
     let mut album = super::playlist::ImportAlbum::new(String::new(), String::new(),
         songs.iter().map(Song::preview).collect(), songs.iter().map(|s| s.duration.unwrap_or_default()).collect());
     for (i, track) in grouped_recordings(catalog, songs, &progress)? {
         album.recordings[i] = Some(track);
     }
-    match_album(catalog, &album, progress, preview)
+    match_saved_album(catalog, &album, saved, progress, preview)
 }
 
 pub fn match_playlist(
@@ -393,7 +457,7 @@ pub fn match_playlist_with_preview(
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
-    match_with_recordings(catalog, songs, None, progress, preview)
+    match_saved_playlist(catalog, songs, &SavedRecordings::default(), progress, preview)
 }
 
 pub fn match_album(
@@ -401,11 +465,28 @@ pub fn match_album(
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
-    match_with_recordings(catalog, &album.songs, Some(album), progress, preview)
+    match_saved_album(catalog, album, &SavedRecordings::default(), progress, preview)
+}
+
+pub fn match_saved_album(
+    catalog: &Catalog, album: &super::playlist::ImportAlbum, saved: &SavedRecordings,
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
+    match_with_recordings(catalog, &album.songs, Some(album), saved, progress, preview)
+}
+
+pub fn match_saved_playlist(
+    catalog: &Catalog, songs: &[(String, String)], saved: &SavedRecordings,
+    progress: impl Fn(usize, usize) -> bool + Sync,
+    preview: impl Fn(usize, &Track) + Sync,
+) -> Result<Vec<Matched>, &'static str> {
+    match_with_recordings(catalog, songs, None, saved, progress, preview)
 }
 
 fn match_with_recordings(
     catalog: &Catalog, songs: &[(String, String)], album: Option<&super::playlist::ImportAlbum>,
+    saved: &SavedRecordings,
     progress: impl Fn(usize, usize) -> bool + Sync,
     preview: impl Fn(usize, &Track) + Sync,
 ) -> Result<Vec<Matched>, &'static str> {
@@ -424,6 +505,12 @@ fn match_with_recordings(
             if let Some(track) = album.and_then(|a| a.recordings[position].as_ref()) {
                 if position < 3 { preview(position, track); }
                 return Ok(Some(Matched { track: track.clone(), proposal: None }));
+            }
+            let duration = album.map(|a| a.durations[position]).filter(|ms| *ms > 0.);
+            if !saved.0.is_empty() && let Some(track) = saved.find(title,
+                &artist.split(", ").map(str::to_owned).collect::<Vec<_>>(), duration) {
+                if position < 3 { preview(position, &track); }
+                return Ok(Some(Matched { track, proposal: None }));
             }
             choose(position, title, artist, |inspect| {
                 for attempt in 0..=4 {

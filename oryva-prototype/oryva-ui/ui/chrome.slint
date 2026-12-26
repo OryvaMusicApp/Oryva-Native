@@ -2,6 +2,7 @@ import { Palette } from "std-widgets.slint";
 import { Language } from "language.slint";
 
 export global Shell {
+    in-out property <bool> reduced-motion;
     out property <ScrollBarPolicy> scrollbars: mobile ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
     in-out property <bool> mobile;
     in-out property <length> bottom-inset;
