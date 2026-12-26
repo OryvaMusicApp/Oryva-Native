@@ -261,6 +261,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     popup_phase += 1;
                     return;
                 }
+                popup_phase = 0;
                 click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Pause on device change".into() });
                 assert!(settings.get_pause_on_device_change());
@@ -467,17 +468,26 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             20 => {
                 let language = ui.global::<crate::Language>();
                 assert_eq!(settings.get_theme_entries().row_count(), 1);
-                click(window, right - 110.0, top + 124.0);
-                for key in [Key::DownArrow, Key::DownArrow, Key::Return] {
-                    window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
-                    window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                // Open each language menu on a separate frame so the list
+                // receives focus and the previous popup can finish closing.
+                if popup_phase == 0 || popup_phase == 2 {
+                    click(window, right - 110.0, top + 124.0);
+                    popup_phase += 1;
+                    return;
+                }
+                if popup_phase == 1 {
+                    for key in [Key::DownArrow, Key::DownArrow, Key::Return] {
+                        window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                        window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                    }
+                    popup_phase = 2;
+                    return;
                 }
                 assert_eq!(language.get_selected(), 2);
                 assert_eq!(language.invoke_translate(2, "Language".into(), "".into()), "Язык");
                 assert_eq!(language.invoke_translate(2, "Clear {size}?".into(), "2 MB".into()), "Очистить 2 MB?");
                 let locale_path = crate::desktop::profile_dir().unwrap().join("locale");
                 assert_eq!(std::fs::read_to_string(&locale_path).unwrap(), "ru");
-                click(window, right - 110.0, top + 124.0);
                 click(window, right - 110.0, top + 178.0);
                 assert_eq!(language.get_selected(), 0);
                 assert_eq!(std::fs::read_to_string(locale_path).unwrap(), "en");
