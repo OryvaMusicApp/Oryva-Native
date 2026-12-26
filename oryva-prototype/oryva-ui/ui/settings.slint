@@ -905,26 +905,25 @@ component ProviderSettings inherits VerticalLayout {
     if root.youtube && Settings.query == "": YoutubeAccount {}
     if root.yandex: ImportAccount {}
     private property <ProviderAccount> account: Settings.spotify-account;
+    private property <length> spotify-column: self.width - 28px >= 480px ? 0px :
+        self.account.connected ? (self.width - 36px) / 2 : self.width - 28px;
     if root.spotify: ServiceCard {
+        yandex: true; background: Theme.foreground.transparentize(0.93);
         logo: @image-url("icons/spotify.svg"); tint: #1ed760;
-        avatar: root.account.avatar;
+        avatar: root.account.connected ? root.account.avatar : @image-url("");
         title: root.account.name != "" ? root.account.name : root.account.connected ? "Spotify" : Language.t("Not signed in");
         subtitle: root.account.connected && !root.account.busy && root.account.subtitle != "" ? root.account.subtitle :
             Language.t(root.account.connected ? "Connected" : "Sign in to import personal playlists.");
-        HorizontalLayout {
-            spacing: 8px;
-            if root.spotify && root.account.connected: ActionButton {
-                preferred-width: 110px; horizontal-stretch: 1; label: Language.t("Import");
-                enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
-                clicked => { Settings.import-tracks(false, "spotify-likes"); }
-            }
-            ActionButton {
-                background: Theme.foreground.with-alpha(self.hovered ? 0.88 : 1);
-                preferred-width: !root.account.connected ? 176px : 110px; horizontal-stretch: 1;
-                label: Language.t(root.account.connected ? "Sign out" : "Sign in to Spotify");
-                enabled: Settings.provider-ready && !Auth.locked && !Auth.busy && !root.account.busy && !Settings.import-busy && !Settings.import-ready;
-                clicked => { Settings.spotify-link(); }
-            }
+        if root.account.connected: YandexAction {
+            column-width: root.spotify-column; label: Language.t("Import");
+            enabled: !root.account.busy && !Settings.import-busy && !Settings.import-ready;
+            clicked => { Settings.import-tracks(false, "spotify-likes"); }
+        }
+        YandexAction {
+            column-width: root.spotify-column; secondary: root.account.connected;
+            label: Language.t(root.account.connected ? "Sign out" : "Sign in to Spotify");
+            enabled: Settings.provider-ready && !Auth.locked && !Auth.busy && !root.account.busy && !Settings.import-busy && !Settings.import-ready;
+            clicked => { Settings.spotify-link(); }
         }
     }
     if root.spotify && root.account.message != "": Text {

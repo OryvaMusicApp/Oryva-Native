@@ -595,9 +595,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         };
         if let Ok(user) = status.try_recv() {
             settings.set_discord_user(user.name.into());
-            avatar_slot = user.avatar.as_deref().map_or(0, |url| state.register_cover(url));
-            avatar_loaded = false;
-            settings.set_discord_avatar(slint::Image::default());
+            let slot = user.avatar.as_deref().map_or(0, |url| state.register_cover(url));
+            if slot != avatar_slot {
+                avatar_slot = slot;
+                avatar_loaded = false;
+                settings.set_discord_avatar(slint::Image::default());
+            }
         }
         if avatar_slot > 0 && !avatar_loaded
             && ui.global::<crate::Shell>().get_settings_open()

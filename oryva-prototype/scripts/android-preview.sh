@@ -40,7 +40,15 @@ elif [[ ${1:-} == --package-only ]]; then
         echo "CI packaging requires release libraries and a numeric run number" >&2
         exit 1
     }
-    name="Oryva-Native-release-arm64-armv7-$GITHUB_RUN_NUMBER"
+    # Local releases reached 226 before workflow run 219. Keep this offset
+    # stable across runs and fail closed if local numbering overtakes CI again.
+    version_code=$((GITHUB_RUN_NUMBER + 8))
+    local_code=$(sed -nE 's/.*android:versionCode="([0-9]+)".*/\1/p' android/AndroidManifest.xml)
+    if [[ ! $local_code =~ ^[0-9]+$ ]] || (( version_code <= local_code )); then
+        echo "CI version $version_code must exceed local version $local_code" >&2
+        exit 1
+    fi
+    name="Oryva-Native-release-arm64-armv7-$version_code"
 fi
 if [[ ${1:-} != --package-only ]]; then
     export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$sdk/ndk/28.2.13676358"}
@@ -90,7 +98,7 @@ sed -i "s/app\\.oryva\\.nativepreview/$package/g" "$stage/res/xml/shortcuts.xml"
 # manifest name. Use the fixture name for both when linking the test APK.
 sed "s/package=\"app\\.oryva\\.nativepreview\"/package=\"$package\"/" android/AndroidManifest.xml > "$stage/AndroidManifest.xml"
 if [[ ${1:-} == --package-only ]]; then
-    sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$GITHUB_RUN_NUMBER\"/; s/android:versionName=\"[^\"]+\"/android:versionName=\"2.0.0.$GITHUB_RUN_NUMBER\"/" "$stage/AndroidManifest.xml"
+    sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$version_code\"/; s/android:versionName=\"[^\"]+\"/android:versionName=\"2.0.0.$version_code\"/" "$stage/AndroidManifest.xml"
 fi
 "$tools/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"
 "$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" \
@@ -120,7 +128,7 @@ unzip -tq preview.apk
 "$tools/zipalign" -c -P 16 4 preview.apk
 if [[ ${1:-} == --package-only ]]; then
     "$tools/aapt2" dump badging preview.apk > badging.txt
-    grep -Fq "package: name='$package' versionCode='$GITHUB_RUN_NUMBER' versionName='2.0.0.$GITHUB_RUN_NUMBER'" badging.txt
+    grep -Fq "package: name='$package' versionCode='$version_code' versionName='2.0.0.$version_code'" badging.txt
     if grep -q '^application-debuggable' badging.txt; then exit 1; fi
 fi
 mv preview.apk "$out/$name.apk"

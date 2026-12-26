@@ -258,15 +258,32 @@ pub(super) fn install_bio_with(
     let pending = Arc::new(Mutex::new([None, None]));
     let jobs = pending.clone();
     let (wake, requests) = mpsc::sync_channel::<bool>(2);
+    // Keep resolved chips on the UI thread, including links whose signed image
+    // URLs must never be serialized. Cover slots belong to a single viewer.
+    use std::time::{Duration, Instant};
+    const TTL: Duration = Duration::from_secs(900);
+    let rows = Rc::new(RefCell::new(std::collections::HashMap::<
+        (String, String), (Instant, CollectionRow)
+    >::new()));
+    let cached = rows.clone();
+    let reset = rows.clone();
+    app.on_clear_bio_cache(move || reset.borrow_mut().clear());
     app.on_resolve_bio(move |own, owner, bio| {
         let Some(ui) = weak.upgrade() else { return };
         let viewer = ui.global::<App>().get_account_profile().owner.to_string();
-        let tokens = preview_tokens(&bio);
+        let mut tokens = preview_tokens(&bio);
         if !tokens.is_empty() {
             let app = ui.global::<App>();
             let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner != owner || card.bio != bio { return; }
-            card.bio_lines = render_bio(&bio, |_, _| collections::row(0, "", "…", "", ""));
+            let mut rows = cached.borrow_mut();
+            let now = Instant::now();
+            rows.retain(|(id, _), (until, _)| id == &viewer && *until > now);
+            let get = |token: &str| rows.get(&(viewer.clone(), token.to_owned())).map(|(_, row)| row.clone());
+            card.bio_lines = render_bio(&bio, |token, _| get(token).unwrap_or_else(|| collections::row(0, "", "…", "", "")));
+            // Only missing links need a disk lookup or a network request.
+            tokens.retain(|token| get(token).is_none());
+            drop(rows);
             if own { app.set_account_profile(card); } else { app.set_public_profile(card); }
         }
         let mut jobs = pending.lock().unwrap();
@@ -287,10 +304,10 @@ pub(super) fn install_bio_with(
                 profiles.entry(token.to_owned()).or_insert_with(|| {
                     let key = format!("bio:oryva.ink:{token}");
                     if let Some(cache) = &cache
-                        && let Some(bytes) = cache.read(&key, std::time::Duration::from_secs(900))
-                        && let Ok(preview) = serde_json::from_slice::<LinkPreview>(&bytes)
+                        && let Some(entry) = cache.lookup(&key, TTL)
+                        && let Ok(preview) = serde_json::from_slice::<LinkPreview>(&entry.bytes)
                     {
-                        return Some(preview);
+                        return Some((Instant::now() + (TTL - entry.age), preview));
                     }
                     let preview = resolve(token)?;
                     if let Some(cache) = &cache
@@ -298,7 +315,7 @@ pub(super) fn install_bio_with(
                         && let Ok(bytes) = serde_json::to_vec(&preview) {
                         let _ = cache.store(&key, &bytes);
                     }
-                    Some(preview)
+                    Some((Instant::now() + TTL, preview))
                 });
             }
             if jobs.lock().unwrap()[own as usize].is_some() { continue; }
@@ -315,8 +332,10 @@ pub(super) fn install_bio_with(
             let mut card = if own { app.get_account_profile() } else { app.get_public_profile() };
             if card.owner != owner.as_str() || card.bio != bio.as_str() { continue; }
             card.bio_lines = render_bio(&bio, |token, link| {
-                let Some(Some(profile)) = profiles.get(token) else {
-                    return collections::row(-2, link, link, "", "");
+                let key = (viewer.clone(), token.to_owned());
+                let Some(Some((until, profile))) = profiles.get(token) else {
+                    return rows.borrow().get(&key).map(|(_, row)| row.clone())
+                        .unwrap_or_else(|| collections::row(-2, link, link, "", ""));
                 };
                 let kind = match profile.kind.as_str() {
                     "profile" => collections::USER,
@@ -329,6 +348,12 @@ pub(super) fn install_bio_with(
                 let avatar = profile.avatar.as_deref().unwrap_or_default();
                 let mut row = collections::row(kind, &profile.target, &profile.title, &profile.subtitle, avatar);
                 row.cover_slot = register(avatar);
+                let mut rows = rows.borrow_mut();
+                if rows.len() >= 128 && let Some(oldest) = rows.iter()
+                    .min_by_key(|(_, (until, _))| *until).map(|(key, _)| key.clone()) {
+                    rows.remove(&oldest);
+                }
+                rows.insert(key, (*until, row.clone()));
                 row
             });
             if own { app.set_account_profile(card); } else { app.set_public_profile(card); }

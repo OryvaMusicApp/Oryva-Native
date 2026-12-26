@@ -532,7 +532,7 @@ impl Attempt {
                 return Err(Error::Failed);
             }
         }
-        profile(http, self.provider, &session.tokens)
+        profile(http, self, &session.tokens)
     }
 
     pub(crate) fn clear_removed_page(owner: &str, observed: &crate::integrations::Access) -> bool {

@@ -233,7 +233,7 @@ fn spotify_account(owner: &str, action: Action, alive: &Weak<()>) -> Result<Opti
             login.join().unwrap_or(Err(Error::Failed)).map(Some)
         }),
     };
-    spotify_profile(result)
+    spotify_profile(result, job.spotify_avatar())
 }
 
 /// Electron's Spotify flow: the in-app login window leaves only the web
@@ -264,7 +264,7 @@ fn spotify_web_account(owner: &str, action: Action, alive: &Weak<()>) -> Result<
             login.join().unwrap_or(Err(Error::Failed)).map(Some)
         }),
     };
-    spotify_profile(result)
+    spotify_profile(result, job.spotify_avatar())
 }
 
 #[cfg(target_os = "android")]
@@ -297,10 +297,11 @@ fn spotify_web_cancel() {}
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 fn spotify_profile(
     result: Result<Option<String>, oryva_platform::provider_auth::Error>,
+    avatar: Option<&str>,
 ) -> Result<Option<ProviderProfile>, &'static str> {
     use oryva_platform::provider_auth::Error;
     result
-        .map(|name| name.map(|name| ProviderProfile { name, ..Default::default() }))
+        .map(|name| name.map(|name| ProviderProfile { name, avatar: avatar.map(str::to_owned), ..Default::default() }))
         .map_err(|error| match error {
             Error::Cancelled => "Cancelled",
             Error::Expired => "Session expired. Sign in again.",
@@ -314,7 +315,7 @@ fn spotify_profile(
 fn spotify_failure_stages_have_distinct_messages() {
     use oryva_platform::provider_auth::Error::*;
     let messages = [Browser, Network, SpotifySession, SpotifyProfile, RateLimited, Vault, Forbidden, Expired]
-        .map(|error| spotify_profile(Err(error)).err().unwrap());
+        .map(|error| spotify_profile(Err(error), None).err().unwrap());
     assert_eq!(messages.iter().collect::<std::collections::HashSet<_>>().len(), messages.len());
 }
 
@@ -366,13 +367,21 @@ impl Link {
             self.checked = Some(Instant::now());
             match result {
                 Ok(Update::Account(revision, profile)) => {
+                    // A temporarily throttled web profile still has a valid session.
+                    if spotify && account.connected && profile.as_ref().is_some_and(|p| p.name.is_empty()) {
+                        settings.set_spotify_account(account);
+                        return;
+                    }
                     self.revision = revision;
                     account.connected = profile.is_some();
                     let profile = profile.unwrap_or_default();
                     account.name = profile.name.into();
                     account.subtitle = profile.subtitle.into();
-                    account.avatar = slint::Image::default();
-                    self.avatar_slot = profile.avatar.as_deref().map_or(0, |url| state.register_cover(url) as usize);
+                    let slot = profile.avatar.as_deref().map_or(0, |url| state.register_cover(url) as usize);
+                    if slot != self.avatar_slot {
+                        self.avatar_slot = slot;
+                        account.avatar = slint::Image::default();
+                    }
                 }
                 Ok(Update::Unchanged) => {}
                 Err(error) => account.message = error.into(),
@@ -380,10 +389,9 @@ impl Link {
         } else if (visible || (!spotify && self.checked.is_none())) && self.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(if spotify { 120 } else { 30 }))
             && !settings.get_import_busy() && !settings.get_import_ready() {
             self.start(state, &mut account, spotify, Action::Check);
-        } else if visible && self.avatar_slot > 0 {
+        } else if visible && self.avatar_slot > 0 && account.avatar.size().width == 0 {
             let image = state.cover_image(crate::cover_key(self.avatar_slot - 1, ui.window().scale_factor(), 64.0, 14.0));
             if image.size().width == 0 { return; }
-            self.avatar_slot = 0;
             account.avatar = image;
         } else { return; }
         if spotify { settings.set_spotify_account(account); } else { settings.set_yandex_account(account); }
@@ -1337,9 +1345,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     settings.set_youtube_connected(true);
                     settings.set_youtube_name(profile.name.into());
                     settings.set_youtube_subtitle(profile.subtitle.into());
-                    youtube_avatar_slot = profile.avatar.as_deref().map_or(0, |url| state.register_cover(url));
-                    youtube_avatar_loaded = false;
-                    settings.set_youtube_avatar(slint::Image::default());
+                    let slot = profile.avatar.as_deref().map_or(0, |url| state.register_cover(url));
+                    if slot != youtube_avatar_slot || settings.get_youtube_avatar().size().width == 0 {
+                        youtube_avatar_slot = slot;
+                        youtube_avatar_loaded = false;
+                        settings.set_youtube_avatar(slint::Image::default());
+                    }
                     state.desktop.youtube = Some(Arc::new(access));
                     drop(state);
                     settings.invoke_youtube_library_refresh();
@@ -1426,8 +1437,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         match rx.try_recv() {
                             Ok(Ok(url)) => {
                                 avatar_request = None;
-                                avatar_slot = state.register_cover(&url);
-                                if url.is_empty() { settings.set_element_avatar(Default::default()); }
+                                let slot = state.register_cover(&url);
+                                if slot != avatar_slot {
+                                    avatar_slot = slot;
+                                    settings.set_element_avatar(Default::default());
+                                }
                             }
                             Err(std::sync::mpsc::TryRecvError::Empty) => {}
                             _ => {
@@ -1436,11 +1450,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                             }
                         }
                     }
-                    if avatar_slot > 0 {
+                    if avatar_slot > 0 && settings.get_element_avatar().size().width == 0 {
                         let image = state.cover_image(crate::cover_key(avatar_slot as usize - 1, scale, 64.0, 14.0));
                         if image.size().width > 0 {
                             settings.set_element_avatar(image);
-                            avatar_slot = 0;
                         }
                     }
                 }

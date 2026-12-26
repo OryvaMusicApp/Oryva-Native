@@ -225,7 +225,32 @@ fn exchange(
     Ok(tokens)
 }
 
-fn profile(http: &Client, provider: Provider, tokens: &Tokens) -> Result<String, Error> {
+fn spotify_avatar(user: &Value) -> Option<String> {
+    user["images"].as_array()?.iter().filter_map(|image| {
+        let url = reqwest::Url::parse(image["url"].as_str()?).ok()?;
+        if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
+            || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+            || !matches!(url.host_str()?, "i.scdn.co" | "image-cdn-ak.spotifycdn.com" | "image-cdn-fa.spotifycdn.com")
+            || url.path() == "/" { return None; }
+        Some((image["width"].as_u64().unwrap_or(0), url.to_string()))
+    }).min_by_key(|(width, _)| (*width < 128, width.abs_diff(128))).map(|(_, url)| url)
+}
+
+#[test]
+fn spotify_avatar_prefers_small_hidpi_image_and_rejects_foreign_hosts() {
+    let user = serde_json::json!({"images":[
+        {"width":128,"url":"https://i.scdn.co.evil.example/a"},
+        {"width":128,"url":"https://user@i.scdn.co/a"},
+        {"width":640,"url":"https://i.scdn.co/image/b"},
+        {"width":300,"url":"https://i.scdn.co/image/c"},
+        {"width":64,"url":"https://i.scdn.co/image/d"}
+    ]});
+    assert_eq!(spotify_avatar(&user).as_deref(), Some("https://i.scdn.co/image/c"));
+    assert!(spotify_avatar(&serde_json::json!({"images":[]})).is_none());
+}
+
+fn profile(http: &Client, attempt: &Attempt, tokens: &Tokens) -> Result<String, Error> {
+    let provider = attempt.provider;
     let access = &tokens.access_token;
     let get = |url: &str| -> Result<Value, Error> {
         let request = http.get(url);
@@ -250,6 +275,9 @@ fn profile(http: &Client, provider: Provider, tokens: &Tokens) -> Result<String,
     let name = match provider {
         Provider::Spotify => {
             let user = get("https://api.spotify.com/v1/me")?;
+            if let Some(url) = spotify_avatar(&user) {
+                let _ = attempt.spotify_avatar.set(url);
+            }
             display_name(&user, &["display_name", "id"])
         }
         Provider::Yandex => {
@@ -295,6 +323,7 @@ fn display_name(user: &Value, fields: &[&str]) -> Option<String> {
 /// One operation per card. Cancellation and the final vault mutation have
 /// a single winner, including when a Oryva account changes mid-request.
 pub struct Attempt {
+    spotify_avatar: std::sync::OnceLock<String>,
     activation: std::sync::Mutex<Option<(String, String)>>,
     provider: Provider,
     entry: String,
@@ -303,6 +332,10 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    pub fn spotify_avatar(&self) -> Option<&str> {
+        self.spotify_avatar.get().map(String::as_str)
+    }
+
     // Login, refresh and unlink must serialize only for the same vault entry.
     // Re-read the vault inside this gate so waiters use any rotated grant.
     fn gate(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
@@ -326,6 +359,7 @@ impl Attempt {
             Provider::Youtube => "youtube",
         };
         Self {
+            spotify_avatar: Default::default(),
             activation: Default::default(),
             provider,
             entry: format!("{prefix}:{:x}", Sha256::digest(owner)),

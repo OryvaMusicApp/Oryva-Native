@@ -78,6 +78,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let global_smoke = std::env::var_os("ORYVA_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
     let mut global_wait = None;
     let mut entrance_frame = None;
+    let mut popup_phase = 0;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
     timer.start(TimerMode::Repeated, Duration::from_millis(340), move || {
@@ -117,14 +118,14 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
                 scroll_backdrop();
                 assert!(settings.get_autoplay());
-                click(window, right - 64.0, top + 182.0);
+                click(window, right - 64.0, top + 240.0);
                 assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
             }
             2 => {
                 assert_eq!(app.get_scroll_offset(), 0.0, "scrolling the backdrop moved Home");
-                click(window, right - 85.0, top + 241.0);
-                assert!(app.get_double_click_queues(), "track click mode did not change");
                 click(window, right - 85.0, top + 299.0);
+                assert!(app.get_double_click_queues(), "track click mode did not change");
+                click(window, right - 85.0, top + 357.0);
                 assert!(!settings.get_resume(), "startup mode did not change");
             }
             3 => {
@@ -136,7 +137,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_library_entries().row_count(), 0);
             }
             4 => {
-                click(window, right - 110.0, top + 124.0);
+                // LibraryPopup reveals the rows after the opening click.
+                if popup_phase == 0 {
+                    click(window, right - 110.0, top + 124.0);
+                    popup_phase = 1;
+                    return;
+                }
+                popup_phase = 0;
                 click(window, right - 110.0, top + 392.0);
                 assert_eq!(settings.get_theme(), 2, "theme menu did not select Violet");
             }
@@ -233,14 +240,27 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(settings.get_show_quality() && !settings.get_show_diagnostics());
             }
             10 => {
-                click(window, right - 110.0, top + 124.0);
-                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
-                assert!(shell.get_settings_open(), "Escape should close only the quality menu");
-                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
-                window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
-                window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
-                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
-                assert_eq!(settings.get_quality(), 0, "streaming quality did not select Data Saver");
+                // Allow the popup to acquire focus and finish closing before
+                // sending input to the controls underneath it.
+                match popup_phase {
+                    0 => click(window, right - 110.0, top + 124.0),
+                    1 => {
+                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                        assert!(shell.get_settings_open(), "Escape should close only the quality menu");
+                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+                    }
+                    2 => {
+                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
+                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
+                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+                        assert_eq!(settings.get_quality(), 0, "streaming quality did not select Data Saver");
+                    }
+                    _ => {}
+                }
+                if popup_phase < 3 {
+                    popup_phase += 1;
+                    return;
+                }
                 click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Pause on device change".into() });
                 assert!(settings.get_pause_on_device_change());
@@ -3368,6 +3388,16 @@ mod menu_tests {
             std::thread::yield_now();
         }
         assert_eq!(app.get_public_profile().bio_lines.row_data(0).unwrap().row_data(0).unwrap().title, "fixture");
+        let mut reopened = app.get_public_profile();
+        reopened.bio_lines = Default::default();
+        app.set_public_profile(reopened.clone());
+        app.invoke_resolve_bio(false, reopened.owner.clone(), bio.into());
+        assert_eq!(app.get_public_profile().bio_lines.row_data(0).unwrap().row_data(0).unwrap().title, "fixture");
+        app.invoke_clear_bio_cache();
+        app.set_public_profile(reopened.clone());
+        app.invoke_resolve_bio(false, reopened.owner, bio.into());
+        assert_eq!(app.get_public_profile().bio_lines.row_data(0).unwrap().row_data(0).unwrap().title, "…");
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), "abcdefghijklmnopqrst-_");
     }
 
     #[test]

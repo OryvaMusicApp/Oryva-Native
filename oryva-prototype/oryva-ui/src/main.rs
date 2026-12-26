@@ -503,6 +503,7 @@ impl State {
         self.has_server_mixes = false;
         self.remote_tracks.clear();
         self.remote_indices.clear();
+        ui.global::<App>().invoke_clear_bio_cache();
         self.remote_covers.clear();
         self.remote_cover_ids.clear();
         self.popular.clear();
