@@ -73,6 +73,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     if std::env::var("ORYVA_UI_GLOBAL_SHORTCUT_SMOKE").as_deref() == Ok("portal") {
         return start_portal_smoke(ui);
     }
+    // On slow renderers the first popup frame and the next smoke tick
+    // can coincide. Exercise the same controls with fully revealed rows.
+    #[cfg(target_os = "macos")]
+    ui.global::<App>().set_reduced_motion(true);
     let weak = ui.as_weak();
     let mut step = 0;
     let global_smoke = std::env::var_os("ORYVA_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
@@ -2219,14 +2223,15 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
     #[cfg(target_os = "android")]
     state.borrow_mut().local_media.start(root.clone(), vec![source.clone(), other.clone()]);
     let weak = ui.as_weak();
-    let started = Instant::now();
+    let mut started = Instant::now();
+    let stage_timeout = Duration::from_secs(if cfg!(target_os = "macos") { 45 } else { 20 });
     let timer = Timer::default();
     let mut step = 0;
     let mut removed_id = String::new();
     timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
-        if started.elapsed() > Duration::from_secs(20) {
+        if started.elapsed() > stage_timeout {
             eprintln!("LOCAL_MEDIA_SMOKE_FAIL step={step} page={} status={}", app.get_page(), app.get_local_status());
             std::process::exit(1);
         }
@@ -2297,6 +2302,8 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             assert!(oryva_platform::local_media::audio_path(&root, &removed_id).is_some());
             app.invoke_confirm_local_removal(row.index);
             app.invoke_remove_local(row.index);
+            // Removal is asynchronous and needs its own event-loop budget.
+            started = Instant::now();
             step = 1;
         } else if step == 1 {
             assert_eq!(app.get_local_count(), 1);

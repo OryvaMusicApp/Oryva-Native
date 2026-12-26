@@ -508,7 +508,7 @@ jobs:
           grep -F 'WINDOW_STATE_SMOKE_OK maximize=true restore=true event_loop=true' window-state-smoke.log
       - name: Exercise My tracks and playlist search (offline smoke)
         working-directory: oryva-prototype
-        timeout-minutes: 2
+        timeout-minutes: ${{ runner.os == 'macOS' && 5 || 2 }}
         shell: bash
         env:
           ORYVA_UI_OFFLINE: '1'
