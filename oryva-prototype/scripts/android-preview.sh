@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
-# Keep the Native package and signer stable, separate from Capacitor.
+# Preview stays isolated. Stable must upgrade the signed Capacitor installation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
 signing_dir=${ORYVA_PREVIEW_SIGNING_DIR:-"$HOME/.local/share/oryva-preview-signing"}
-if [[ ${1:-} != --build-only ]]; then
+stable=${ORYVA_ANDROID_STABLE:-0}
+if [[ $stable == 1 ]]; then
+    [[ ${ORYVA_PREVIEW_RELEASE:-0} == 1 && ( $# == 0 || $1 == --package-only ) &&
+        ${ORYVA_PREVIEW_ARM64_ONLY:-0} == 0 && ${ORYVA_PREVIEW_EMULATOR_ONLY:-0} == 0 ]] || exit 2
+    signing_dir=${ORYVA_RELEASE_SIGNING_DIR:?Missing Android release signing directory}
+    for file in release.p12 password lineage; do
+        [[ -s "$signing_dir/$file" ]] || { echo "Missing release signing material" >&2; exit 1; }
+    done
+    signing_dir=$(realpath "$signing_dir")
+elif [[ $stable != 0 ]]; then
+    exit 2
+elif [[ ${1:-} != --build-only ]]; then
     if [[ ! -s "$signing_dir/preview.p12" || ! -s "$signing_dir/password" ]]; then
         echo "Missing Android preview signing files. Restore the existing key or use --build-only." >&2
         exit 1
@@ -40,15 +51,22 @@ elif [[ ${1:-} == --package-only ]]; then
         echo "CI packaging requires release libraries and a numeric run number" >&2
         exit 1
     }
-    # Local releases reached 252 before workflow run 224. Keep this offset
+    # Local releases reached 253 before workflow run 224. Keep this offset
     # stable across runs and fail closed if local numbering overtakes CI again.
-    version_code=$((GITHUB_RUN_NUMBER + 29))
+    version_code=$((GITHUB_RUN_NUMBER + 30))
     local_code=$(sed -nE 's/.*android:versionCode="([0-9]+)".*/\1/p' android/AndroidManifest.xml)
     if [[ ! $local_code =~ ^[0-9]+$ ]] || (( version_code <= local_code )); then
         echo "CI version $version_code must exceed local version $local_code" >&2
         exit 1
     fi
     name="Oryva-Native-release-arm64-armv7-$version_code"
+fi
+version_name="2.0.0.${version_code:-local}"
+if [[ $stable == 1 ]]; then
+    package=com.therikky.lane
+    version_code=20000
+    version_name=2.0.0
+    name=Oryva-latest
 fi
 if [[ ${1:-} != --package-only ]]; then
     export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$sdk/ndk/28.2.13676358"}
@@ -96,14 +114,18 @@ cp -R android/res "$stage/res"
 sed -i "s/app\\.oryva\\.nativepreview/$package/g" "$stage/res/xml/shortcuts.xml"
 # getIdentifier resolves against the resource package, not just the installed
 # manifest name. Use the fixture name for both when linking the test APK.
-sed "s/package=\"app\\.oryva\\.nativepreview\"/package=\"$package\"/" android/AndroidManifest.xml > "$stage/AndroidManifest.xml"
-if [[ ${1:-} == --package-only ]]; then
-    sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$version_code\"/; s/android:versionName=\"[^\"]+\"/android:versionName=\"2.0.0.$version_code\"/" "$stage/AndroidManifest.xml"
+sed "s/app\\.oryva\\.nativepreview/$package/g" android/AndroidManifest.xml > "$stage/AndroidManifest.xml"
+if [[ ${1:-} == --package-only || $stable == 1 ]]; then
+    sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$version_code\"/; s/android:versionName=\"[^\"]+\"/android:versionName=\"$version_name\"/" "$stage/AndroidManifest.xml"
+fi
+if [[ $stable == 1 ]]; then
+    jar="$sdk/platforms/android-36/android.jar"
+    sed -i 's/minSdkVersion="26"/minSdkVersion="33"/;s/targetSdkVersion="35"/targetSdkVersion="36"/' "$stage/AndroidManifest.xml"
 fi
 "$tools/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"
 mkdir -p "$stage/assets/licenses"
 cp oryva-ui/assets/fonts/Lobster-OFL.txt "$stage/assets/licenses/"
-"$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" -A "$stage/assets" \
+"$tools/aapt2" link -I "$jar" -A "$stage/assets" \
     --manifest "$stage/AndroidManifest.xml" -o "$stage/base.apk" "$stage/res.zip"
 cd "$stage"
 for abi in "${abis[@]}"; do
@@ -116,10 +138,20 @@ for abi in "${abis[@]}"; do
 done
 zip -q -r base.apk lib classes.dex
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk
-"$tools/apksigner" sign --ks "$signing_dir/preview.p12" --ks-key-alias preview \
-    --ks-pass "file:$signing_dir/password" --out preview.apk aligned.apk
-# Refuse a different certificate even if the APK itself verifies successfully.
-expected=9ff2ac3b2d8e4482690d3b1c869beb3cc78f84289326e46c1018e7adeb928ae4
+if [[ $stable == 1 ]]; then
+    expected=96d841358dfcc54f602cf18be3f17fa28cd6c839e80e9dc1963058d3c6a39a5e
+    "$tools/apksigner" sign --ks "$signing_dir/release.p12" --ks-key-alias lane \
+        --ks-pass "file:$signing_dir/password" --lineage "$signing_dir/lineage" \
+        --min-sdk-version 33 --rotation-min-sdk-version 28 --v1-signing-enabled false \
+        --v2-signing-enabled false --v3-signing-enabled true --out preview.apk aligned.apk
+    "$tools/apksigner" lineage --in preview.apk --print-certs > lineage.txt
+    grep -Fxq 'Signer #1 in lineage certificate SHA-256 digest: 5751ec882b132c0f967fe4e6309f6e62d8441dcd419da10904ab5d1c0d1afc69' lineage.txt
+    grep -Fxq "Signer #2 in lineage certificate SHA-256 digest: $expected" lineage.txt
+else
+    expected=9ff2ac3b2d8e4482690d3b1c869beb3cc78f84289326e46c1018e7adeb928ae4
+    "$tools/apksigner" sign --ks "$signing_dir/preview.p12" --ks-key-alias preview \
+        --ks-pass "file:$signing_dir/password" --out preview.apk aligned.apk
+fi
 "$tools/apksigner" verify --verbose --print-certs preview.apk | tee verification.txt
 grep -Fxq 'Number of signers: 1' verification.txt
 grep -Fxq "Signer #1 certificate SHA-256 digest: $expected" verification.txt || {
@@ -128,9 +160,9 @@ grep -Fxq "Signer #1 certificate SHA-256 digest: $expected" verification.txt || 
 }
 unzip -tq preview.apk
 "$tools/zipalign" -c -P 16 4 preview.apk
-if [[ ${1:-} == --package-only ]]; then
+if [[ ${1:-} == --package-only || $stable == 1 ]]; then
     "$tools/aapt2" dump badging preview.apk > badging.txt
-    grep -Fq "package: name='$package' versionCode='$version_code' versionName='2.0.0.$version_code'" badging.txt
+    grep -Fq "package: name='$package' versionCode='$version_code' versionName='$version_name'" badging.txt
     if grep -q '^application-debuggable' badging.txt; then exit 1; fi
 fi
 mv preview.apk "$out/$name.apk"

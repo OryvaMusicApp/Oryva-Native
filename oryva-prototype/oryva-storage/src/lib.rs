@@ -90,6 +90,20 @@ impl SqliteStorage {
         self.import(SnapshotKey::Player, bytes)
     }
 
+    /// Called only after the backend has confirmed the legacy session's owner.
+    pub fn import_account_player(&mut self, owner: &str, bytes: &[u8]) -> Result<(), Error> {
+        let key = SnapshotKey::AccountPlayer { owner };
+        if self.load(key)?.is_some() { return Ok(()); }
+        let Ok(state) = portable_player_state(bytes) else { return Ok(()) };
+        let native = serde_json::to_vec(&state)?;
+        if state.as_object().is_some_and(|s| !s.is_empty())
+            && serde_json::from_slice::<SavedPlayer>(&native).is_ok() {
+            // A concurrent native save wins. Never replace a newer snapshot.
+            self.save(key, None, &native)?;
+        }
+        Ok(())
+    }
+
     /// Import a single IndexedDB `likedSnapshots` value for the given owner.
     pub fn import_liked_snapshot(
         &mut self,
@@ -117,6 +131,38 @@ impl SqliteStorage {
 /// Read a Zustand persist envelope while leaving unknown JSON fields in the
 /// original bytes so an import does not silently drop settings.
 pub fn decode_legacy_player(bytes: &[u8]) -> Result<SavedPlayer, Error> {
+    Ok(serde_json::from_value(legacy_player_state(bytes)?)?)
+}
+
+/// Only properties written by 1.8.21 playerStore.partialize may enter a native account.
+pub fn portable_player_state(bytes: &[u8]) -> Result<serde_json::Value, Error> {
+    let mut json = legacy_player_state(bytes)?;
+    let state = json.as_object_mut().expect("legacy player state is an object");
+    let resume = state.get("defaultPlaybackContext").and_then(|v| v.as_str()) == Some("resume");
+    state.retain(|key, _| match key.as_str() {
+        "queue" | "currentIndex" | "currentTrack" | "playbackContext" | "playbackContextCover"
+        | "playbackMode" | "positionMs" | "durationMs" => resume,
+        "repeat" | "shuffle" | "volume" | "audioQuality" | "miniPlayerStyle" | "accentVariant"
+        | "pauseOnDeviceChange" | "autoplaySimilar" | "trackDoubleClickBehavior"
+        | "defaultPlaybackContext" | "playbackRate" | "pitchSemitones" | "isPitchLinked"
+        | "keepSpeedAcrossTracks" | "isReverbEnabled" | "reverbLevel" | "isEqEnabled"
+        | "eqGains" | "eqCustomPresets" => true,
+        _ => false,
+    });
+    Ok(json)
+}
+
+pub fn legacy_player_state(bytes: &[u8]) -> Result<serde_json::Value, Error> {
+    use oryva_core::client_track::Track;
+    use serde_json::Value;
+
+    fn portable(value: &Value) -> bool {
+        Track::deserialize(value).is_ok_and(|t| {
+            !t.id.trim().is_empty() && !t.id.trim_start().starts_with("local:")
+                && t.only_on_device.is_none() && t.duration_ms >= 0.0
+        })
+    }
+
     #[derive(Deserialize)]
     struct Envelope<'a> {
         #[serde(default)]
@@ -128,7 +174,40 @@ pub fn decode_legacy_player(bytes: &[u8]) -> Result<SavedPlayer, Error> {
     if envelope.version != 0 {
         return Err(Error::UnsupportedPlayerVersion(envelope.version));
     }
-    Ok(serde_json::from_str(envelope.state.get())?)
+    let mut state: serde_json::Map<String, Value> = serde_json::from_str(envelope.state.get())?;
+    let cursor = state.get("currentIndex").and_then(Value::as_u64);
+    let mut mapped = -1;
+    if let Some(queue) = state.remove("queue") {
+        let mut kept = Vec::new();
+        if let Value::Array(entries) = queue {
+            for (i, entry) in entries.into_iter().enumerate() {
+                if portable(&entry) {
+                    if cursor == Some(i as u64) {
+                        mapped = kept.len() as i32;
+                    }
+                    kept.push(entry);
+                }
+            }
+        }
+        state.insert("queue".into(), Value::Array(kept));
+    }
+    if state.get("currentTrack").is_some_and(|track| !portable(track)) {
+        state.remove("currentTrack");
+        state.remove("positionMs");
+        state.remove("durationMs");
+        mapped = -1;
+    }
+    if state.contains_key("currentIndex") {
+        state.insert("currentIndex".into(), mapped.into());
+    }
+    // A malformed preference must not discard other valid preferences.
+    state.retain(|key, value| match key.as_str() {
+        "queue" | "currentTrack" => true,
+        "volume" => value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)),
+        "positionMs" | "durationMs" => value.as_f64().is_some_and(|v| v >= 0.0),
+        _ => serde_json::from_value::<SavedPlayer>(serde_json::json!({(key): value})).is_ok(),
+    });
+    Ok(Value::Object(state))
 }
 
 impl SnapshotStorage for SqliteStorage {

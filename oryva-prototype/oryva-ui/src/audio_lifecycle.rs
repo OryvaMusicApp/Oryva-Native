@@ -66,12 +66,15 @@ impl Wake {
         }
     }
 }
-pub struct Lifecycle { send: mpsc::Sender<Job>, pub wake: Wake }
+pub struct Lifecycle { send: Option<mpsc::Sender<Job>>, pub wake: Wake }
 impl Lifecycle {
     pub fn listen(&mut self, ui: slint::Weak<crate::MainWindow>) {
         self.wake = Wake(Some(ui));
     }
     pub fn new() -> Self {
+        Self { send: None, wake: Wake::default() }
+    }
+    fn start() -> std::io::Result<mpsc::Sender<Job>> {
         let (send, receive) = mpsc::channel::<Job>();
         thread::Builder::new().name("oryva-audio-lifecycle".into()).spawn(move || {
             while let Ok(job) = receive.recv() {
@@ -108,14 +111,19 @@ impl Lifecycle {
                     }
                 }
             }
-        }).expect("start audio lifecycle worker");
-        Self { send, wake: Wake::default() }
+        })?;
+        Ok(send)
     }
-    pub fn open(&self, source: Source, prefs: &Preferences, session: u64, position_ms: f64, new_history: bool) -> Pending {
+    pub fn open(&mut self, source: Source, prefs: &Preferences, session: u64, position_ms: f64, new_history: bool) -> Pending {
         let slot = Arc::new(Mutex::new(Slot::Pending));
         let cancelled = Arc::new(AtomicBool::new(false));
-        if self.send.send(Job::Open { slot: slot.clone(), cancelled: cancelled.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64, session, queued: Instant::now(), wake: self.wake.clone() }).is_err() {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Slot::Done(Err("Audio lifecycle worker stopped".into()));
+        if self.send.is_none() {
+            self.send = Self::start().ok();
+        }
+        if self.send.as_ref().is_none_or(|send| send.send(Job::Open { slot: slot.clone(), cancelled: cancelled.clone(), source, config: prefs.into(), position: position_ms.max(0.0) as u64, session, queued: Instant::now(), wake: self.wake.clone() }).is_err()) {
+            self.send = None;
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Slot::Done(Err("Audio lifecycle worker unavailable".into()));
+            self.wake.notify();
         }
         Pending { slot, cancelled, session, position_ms, new_history }
     }
@@ -126,10 +134,12 @@ impl Lifecycle {
         ready.audio.request_stop();
         // Receiver owns the resources until the decoder has exited. This also
         // keeps the temporary audio file alive during teardown on Windows.
-        if let Err(error) = self.send.send(Job::Retire(ready)) {
-            // Worker failure is exceptional; never make the UI join a decoder.
-            thread::spawn(move || drop(error));
-        }
+        let job = Job::Retire(ready);
+        let job = match &self.send {
+            Some(send) => match send.send(job) { Ok(()) => return, Err(error) => error.0 },
+            None => job,
+        };
+        let _ = thread::Builder::new().spawn(move || drop(job));
     }
 }
 
@@ -138,6 +148,17 @@ mod tests {
     use super::*;
     fn pending(slot: Slot) -> Pending {
         Pending { slot: Arc::new(Mutex::new(slot)), cancelled: Default::default(), session: 42, position_ms: 0.0, new_history: true }
+    }
+    #[test]
+    fn stopped_worker_reports_error_and_allows_retry() {
+        let mut lifecycle = Lifecycle::new();
+        lifecycle.send = Some(mpsc::channel().0);
+        let open = |worker: &mut Lifecycle| worker.open(
+            Source { path: PathBuf::new(), file: None }, &Preferences::default(), 1, 0., false);
+        assert!(matches!(open(&mut lifecycle).take_ready(), Some(Err(_))));
+        assert!(lifecycle.send.is_none());
+        open(&mut lifecycle).cancel();
+        assert!(lifecycle.send.is_some());
     }
     #[test]
     fn result_is_consumed_once() {

@@ -5,7 +5,7 @@ use futures_lite::{StreamExt, future};
 use std::sync::mpsc;
 use zbus::{
     Connection, Proxy, Result,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
+    OwnedObjectPath, OwnedVariant as OwnedValue, Variant as Value,
 };
 
 const BUS: &str = "org.freedesktop.portal.Desktop";
@@ -43,7 +43,7 @@ impl Session {
         let (cancel, stop) = async_channel::bounded(1);
         let (configure, requests) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            future::block_on(async {
+            zbus::block_on(async {
                 let run = async {
                     let bus = Connection::session().await?;
                     let cancelled = async {
@@ -79,7 +79,7 @@ impl Session {
 }
 
 // Subscribe before sending the request: the response may precede the method reply.
-async fn request<B: serde::Serialize + zbus::zvariant::DynamicType>(
+async fn request<B: serde::Serialize + zbus::DynamicType>(
     proxy: &Proxy<'_>,
     token: &str,
     method: &str,

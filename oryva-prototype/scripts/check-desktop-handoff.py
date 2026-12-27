@@ -48,14 +48,16 @@ def inventory(feeds):
 
 
 def check_mac(path, version):
-    prefix = "oryva.app/Contents/"
+    prefix = "lane.app/Contents/" if version.startswith("1.") else "Oryva.app/Contents/"
     with zipfile.ZipFile(path) as archive:
         with archive.open(prefix + "Info.plist") as stream:
             data = stream.read(1024 * 1024 + 1)
         require(len(data) <= 1024 * 1024, "oversize Info.plist")
         info = plistlib.loads(data)
-        require(info["CFBundleIdentifier"] == "com.therikky.oryva"
+        require(info["CFBundleIdentifier"] == "com.therikky.lane"
                 and info["CFBundleShortVersionString"] == version, "wrong application or version")
+        require(info["CFBundleExecutable"] == ("lane" if version.startswith("1.") else "oryva-native"),
+                "wrong executable")
         exe = prefix + "MacOS/" + info["CFBundleExecutable"]
         with archive.open(exe) as binary:
             arch = "0c000001" if path.name.endswith("-arm64.zip") else "07000001"
@@ -76,6 +78,8 @@ def check(root, key, rollback):
         require(feed["version"] == version, "mixed versions")
         files = feed["files"]
         expected = sorted(pattern.format(version) for pattern in FEEDS[name])
+        if rollback and name == "latest-mac.yml" and version == "1.8.21":
+            expected = sorted(expected + [url.replace(".zip", ".dmg") for url in expected])
         require(sorted(entry["url"] for entry in files) == expected, "missing or ambiguous asset")
         require(feed["path"] == files[0]["url"] and feed["sha512"] == files[0]["sha512"],
                 "fallback does not match primary asset")
@@ -86,7 +90,7 @@ def check(root, key, rollback):
                 require(path.stat().st_size == entry["size"] > 0, "wrong asset length")
                 digest = hashlib.file_digest(stream, "sha512").digest()
             require(base64.b64encode(digest).decode() == entry["sha512"], "wrong asset digest")
-            if name == "latest-mac.yml":
+            if name == "latest-mac.yml" and path.suffix == ".zip":
                 check_mac(path, version)
     return version
 
@@ -105,12 +109,14 @@ def self_test():
                     path = root / pattern.format(version)
                     if path.suffix == ".zip":
                         with zipfile.ZipFile(path, "w") as archive:
-                            prefix = "oryva.app/Contents/"
+                            rollback = version.startswith("1.")
+                            prefix = "lane.app/Contents/" if rollback else "Oryva.app/Contents/"
+                            exe = "lane" if rollback else "oryva-native"
                             archive.writestr(prefix + "Info.plist", plistlib.dumps({
-                                "CFBundleIdentifier": "com.therikky.oryva",
-                                "CFBundleShortVersionString": version, "CFBundleExecutable": "oryva"}))
+                                "CFBundleIdentifier": "com.therikky.lane",
+                                "CFBundleShortVersionString": version, "CFBundleExecutable": exe}))
                             cpu = "0c000001" if "arm64" in path.name else "07000001"
-                            archive.writestr(prefix + "MacOS/oryva", bytes.fromhex("cffaedfe" + cpu))
+                            archive.writestr(prefix + "MacOS/" + exe, bytes.fromhex("cffaedfe" + cpu))
                     else:
                         path.write_bytes(b"synthetic, not executable")
                     digest = base64.b64encode(hashlib.sha512(path.read_bytes()).digest()).decode()

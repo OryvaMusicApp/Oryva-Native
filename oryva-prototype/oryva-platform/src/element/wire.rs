@@ -4,11 +4,10 @@ use futures_util::{SinkExt, StreamExt};
 use rand::{RngCore, rngs::OsRng};
 use rmpv::Value;
 use rsa::{
-    Oaep, RsaPrivateKey, RsaPublicKey,
+    PrivateKey, PublicKey, sha2::Sha256,
     pkcs8::{DecodePublicKey, EncodePublicKey, LineEnding},
 };
 use serde_json::{Value as Json, json};
-use sha2::Sha256;
 use std::{
     sync::{
         Arc,
@@ -82,7 +81,7 @@ impl Wire {
             .max_frame_size(Some(8 << 20));
         let (mut socket, _) =
             tokio_tungstenite::connect_async_with_config(ENDPOINT, Some(config), true).await?;
-        let private = RsaPrivateKey::new(&mut OsRng, 2048)?;
+        let private = tokio::task::spawn_blocking(|| PrivateKey::new(&mut getrandom::SysRng, 2048)).await??;
         let key = private.to_public_key().to_public_key_pem(LineEnding::LF)?;
         socket
             .send(Message::text(
@@ -93,24 +92,16 @@ impl Wire {
         if handshake["type"] != "key_exchange" {
             return Err("handshake".into());
         }
-        let peer = RsaPublicKey::from_public_key_pem(handshake["key"].as_str().ok_or("key")?)?;
+        let peer = PublicKey::from_public_key_pem(handshake["key"].as_str().ok_or("key")?)?;
         let mut incoming = Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *incoming);
         let data =
             rmp_serde::to_vec_named(&json!({"type":"aes_key","key":STANDARD.encode(&*incoming)}))?;
         socket
-            .send(Message::binary(peer.encrypt(
-                &mut OsRng,
-                Oaep::new::<Sha256>(),
-                &data,
-            )?))
+            .send(Message::binary(peer.oaep_encrypt::<Sha256>(&data)?))
             .await?;
         let frame = next(&mut socket).await?;
-        let answer: Json = rmp_serde::from_slice(&private.decrypt_blinded(
-            &mut OsRng,
-            Oaep::new::<Sha256>(),
-            &frame.into_data(),
-        )?)?;
+        let answer: Json = rmp_serde::from_slice(&private.oaep_decrypt::<Sha256>(&frame.into_data())?)?;
         if answer["type"] != "aes_key" {
             return Err("key exchange".into());
         }
@@ -499,7 +490,7 @@ mod tests {
     #[test]
     fn encrypted_catalog_to_original_file() {
         use super::super::Element;
-        use sha2::Digest;
+        use sha2::{Digest, Sha256};
         let provider = Element::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();

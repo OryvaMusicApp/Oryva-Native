@@ -4,7 +4,7 @@ use oryva_core::{
     player_state::{PlayerState, SavedPlayer},
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
 };
-use oryva_storage::{SqliteStorage, decode_legacy_player};
+use oryva_storage::{SqliteStorage, portable_player_state};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -189,50 +189,12 @@ fn run(source: &Path, destination: &Path, action: Action) -> Result<(), Box<dyn 
         return Err("invalid account owner".into());
     }
     let envelope = export.liner_player_session_v2.get().as_bytes();
-    let saved = decode_legacy_player(envelope)?;
-    let mut json: serde_json::Value = serde_json::from_slice(envelope)?;
-    let state = json["state"]
+    let mut json = portable_player_state(envelope)?;
+    let state = json
         .as_object_mut()
         .ok_or("missing player state")?;
-    // Only keys written by playerStore.partialize. In particular a player
-    // export cannot enable native-only integrations or install shortcuts.
-    let resume = state.get("defaultPlaybackContext").and_then(|v| v.as_str()) == Some("resume");
-    state.retain(|key, _| {
-        (resume
-            && matches!(
-                key.as_str(),
-                "queue"
-                    | "currentIndex"
-                    | "currentTrack"
-                    | "playbackContext"
-                    | "playbackContextCover"
-                    | "playbackMode"
-                    | "positionMs"
-                    | "durationMs"
-            ))
-            || matches!(
-                key.as_str(),
-                "repeat"
-                    | "shuffle"
-                    | "volume"
-                    | "audioQuality"
-                    | "miniPlayerStyle"
-                    | "accentVariant"
-                    | "pauseOnDeviceChange"
-                    | "autoplaySimilar"
-                    | "trackDoubleClickBehavior"
-                    | "defaultPlaybackContext"
-                    | "playbackRate"
-                    | "pitchSemitones"
-                    | "isPitchLinked"
-                    | "keepSpeedAcrossTracks"
-                    | "isReverbEnabled"
-                    | "reverbLevel"
-                    | "isEqEnabled"
-                    | "eqGains"
-                    | "eqCustomPresets"
-            )
-    });
+    let native = serde_json::to_vec(state)?;
+    let saved: SavedPlayer = serde_json::from_slice(&native)?;
     if state.is_empty()
         || !(0.0..=1.0).contains(&saved.preferences.volume)
         || saved.position_ms < 0.0
@@ -240,17 +202,7 @@ fn run(source: &Path, destination: &Path, action: Action) -> Result<(), Box<dyn 
     {
         return Err("invalid player state".into());
     }
-    if saved
-        .queue
-        .queue
-        .iter()
-        .chain(saved.queue.current_track.iter())
-        .any(|t| t.id.starts_with("local:") || t.only_on_device.is_some())
-    {
-        return Err("local tracks require a separate media migration".into());
-    }
-    let native = serde_json::to_vec(state)?;
-    let expected = PlayerState::restore(serde_json::from_slice::<SavedPlayer>(&native)?);
+    let expected = PlayerState::restore(saved);
     let key = SnapshotKey::AccountPlayer {
         owner: &export.owner,
     };
@@ -369,7 +321,9 @@ mod tests {
         let track = serde_json::json!({"id":"fixture0001","title":"Synthetic","artists":"Fixture",
             "coverUrl":"","durationMs":60000,"playCount":0});
         let data = serde_json::json!({"owner":"hyprr:fixture","liner_player_session_v2":{
-            "version":0, "state":{"queue":[track],"currentTrack":track,"currentIndex":0,
+            "version":0, "state":{"queue":[null,{"id":"broken"},track,
+                {"id":"local:x","title":"x","artists":"","coverUrl":"","durationMs":1,"playCount":0},track],
+                "currentTrack":track,"currentIndex":4,"shuffle":"invalid",
             "positionMs":12000,"durationMs":60000,"volume":0.33,"connectAccount":true,
             "defaultPlaybackContext":"resume"}}});
         let bytes = serde_json::to_vec(&data).unwrap();
@@ -401,6 +355,8 @@ mod tests {
         assert_eq!(row.version, 1);
         let player = PlayerState::restore(serde_json::from_slice(&row.bytes).unwrap());
         assert_eq!(player.status, Status::Paused);
+        assert_eq!(player.queue().entries().len(), 2);
+        assert_eq!(player.queue().snapshot().current_index, 1);
         assert_eq!(player.position_ms, 12000.);
         assert_eq!(player.preferences.volume, 0.33);
         assert!(!player.preferences.connect_account);
@@ -549,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_owner_and_local_tracks_fail_before_staging() {
+    fn invalid_owner_fails_but_local_tracks_leave_preferences_intact() {
         let temp = tempfile::tempdir().unwrap();
         let source = fixture(temp.path());
         let destination = temp.path().join("preview");
@@ -566,9 +522,13 @@ mod tests {
             "durationMs":60000,"playCount":0
         }]);
         fs::write(&source, serde_json::to_vec(&data).unwrap()).unwrap();
-        let err = stage(&source, &destination).unwrap_err();
-        assert!(err.to_string().contains("local tracks"));
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        stage(&source, &destination).unwrap();
+        stage(&source, &destination).unwrap();
+        let db = SqliteStorage::open(destination.join("oryva-slint/snapshots.sqlite3")).unwrap();
+        let row = db.load(SnapshotKey::AccountPlayer { owner: "liner:fixture" }).unwrap().unwrap();
+        let saved: SavedPlayer = serde_json::from_slice(&row.bytes).unwrap();
+        assert_eq!(saved.preferences.volume, 0.5);
+        assert!(saved.queue.queue.is_empty());
     }
 
     #[test]

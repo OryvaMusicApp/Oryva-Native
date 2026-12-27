@@ -745,7 +745,7 @@ impl Catalog {
         let public = self.oryva.as_str().trim_end_matches('/') == ORYVA_API;
         if public {
             // The public page includes songs, top hits and collections in one response.
-            match self.public_music_search(query, "all") {
+            match self.public_music_search(query, "recording") {
                 Ok(items) if !items.is_empty() => {
                     let (songs, collections) = items.into_iter().partition(|item| matches!(item, catalog::SearchResult::Track { .. }));
                     let (mut songs, collections) = music_search::ordered_music(query, songs, collections);
@@ -767,6 +767,26 @@ impl Catalog {
                         songs.retain(|t| t.id != song.id);
                         songs.insert(0, song);
                         songs.truncate(30);
+                    }
+                    // The single can contain only edits. Check one related album.
+                    if !songs.iter().any(|t| t.artists.iter().any(|a| label(&t.title, &a.name)))
+                        && let Some(id) = songs.iter().find_map(|t| {
+                            let album = t.album.as_ref()?;
+                            t.artists.iter().any(|a| {
+                                let artist = chart_match::release_key(&a.name);
+                                let title = wanted.strip_prefix(&format!("{artist} "))
+                                    .or_else(|| wanted.strip_suffix(&format!(" {artist}")));
+                                title.is_some_and(|s| !chart_match::release_key(&t.title).contains(s))
+                            }).then_some(&album.id)
+                        })
+                        && let Some(catalog::Details::Album(album)) = self.music_album(id)
+                        && let Some(song) = album.tracks.into_iter().map(|r| r.track)
+                            .find(|t| t.catalog_unavailable != Some(true) && t.artists.iter().any(|a| label(&t.title, &a.name))) {
+                        songs.insert(0, song);
+                        songs.truncate(30);
+                    }
+                    for t in &mut songs {
+                        if t.album.as_ref().is_some_and(|a| a.title.is_empty()) { t.album = None; }
                     }
                     if !songs.is_empty() || (mixed && !collections.is_empty()) {
                         return Ok((songs.into_iter().map(|t| self.oryva_track(t)).collect(),
@@ -882,7 +902,7 @@ impl Catalog {
         if !matches!(backend, "liner" | "hyprr") || !valid_profile_query(username, exact) { return Ok(None); }
         #[derive(Deserialize)]
         struct Share { #[serde(rename = "type")] kind: String, profile: Option<PublicProfile> }
-        let mut request = self.client.get("https://lane-app.site/v1/public/profile-by-username")
+        let mut request = self.client.get(format!("{ORYVA_PUBLIC_API}/v1/public/profile-by-username"))
             .query(&[("username", username), ("backend", backend)])
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CACHE_CONTROL, "no-store");
@@ -1128,7 +1148,7 @@ impl Catalog {
                     // A mixed shelf may show the video or radio edit first.
                     // Check a linked release by the same artist, keeping each
                     // numbered track's own ID, version, credits and timing.
-                    let release = tracks.iter().filter(|t| t.duration_ms == 0. && t.album.is_some()
+                    let release = tracks.iter().filter(|t| t.album.is_some()
                         && chart_match::related_release(title, artist, t))
                         .min_by_key(|t| !chart_match::same_recording_label(title, artist, t))
                         .and_then(|t| t.album.as_ref());
@@ -1140,6 +1160,18 @@ impl Catalog {
                     }
                     for t in &mut tracks {
                         if t.album.as_ref().is_some_and(|a| a.title.is_empty()) { t.album = None; }
+                    }
+                    if !tracks.iter().any(|t| chart_match::is_playable(t) && chart_match::same_recording_label(title, artist, t))
+                        && let Ok(rows) = self.vibe_search(query, "track", Instant::now() + Duration::from_secs(4)) {
+                        for item in rows {
+                            if let catalog::SearchResult::Track { track, .. } = item {
+                                let candidate = self.oryva_track(track);
+                                if chart_match::is_playable(&candidate) && chart_match::same_recording_label(title, artist, &candidate) {
+                                    tracks.retain(|t| t.id != candidate.id);
+                                    tracks.push(candidate);
+                                }
+                            }
+                        }
                     }
                     if !tracks.is_empty() { return Ok(tracks); }
                 }

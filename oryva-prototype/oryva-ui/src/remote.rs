@@ -12,7 +12,7 @@ pub enum Feed {
 }
 
 pub const HOME_FEED_COUNT: usize = 3;
-const MAX_SEARCH_JOBS: usize = 3;
+const MAX_STALE_SEARCHES: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SearchFilter { All, Users, Library, Songs, Youtube, SoundCloud, Artists, Albums, Playlists, Audius, Element }
@@ -271,7 +271,8 @@ impl Fetches {
 
     pub fn poll_search(&mut self) -> Option<Search> {
         let latest = poll_search_jobs(&mut self.search, self.revision);
-        if self.search.len() < MAX_SEARCH_JOBS && self
+        // Reserve one slot for the latest revision while superseded HTTP reads drain.
+        if self.search.len() <= MAX_STALE_SEARCHES && self
             .pending
             .as_ref()
             .is_some_and(|(_, _, _, due)| Instant::now() >= *due)
@@ -280,7 +281,10 @@ impl Fetches {
             let catalog = self.catalog.clone();
             let (sender, result) = mpsc::channel();
             let revision = catalog.element.revision();
-            std::thread::spawn(move || run_search(catalog, &query, &backend, filter, sender, revision));
+            if std::thread::Builder::new().name("oryva-search".into())
+                .spawn(move || run_search(catalog, &query, &backend, filter, sender, revision)).is_err() {
+                return Some(Search { complete: true, error: Some("Search stopped".into()), ..Search::default() });
+            }
             self.search.push(SearchJob { revision: self.revision, results: result, complete: false });
         }
         latest
@@ -319,6 +323,26 @@ mod tests {
         assert!(youtube.iter().any(|t| t.title.to_lowercase().contains("aristocrat") || t.title.to_lowercase().contains("аристократ")));
     }
     use super::*;
+    #[test]
+    fn fourth_search_starts_before_three_obsolete_responses() {
+        let mut held = Vec::new();
+        let mut fetches = Fetches {
+            catalog: Catalog::new().unwrap(), home: mpsc::channel().1,
+            search: (0..3).map(|revision| {
+                let (tx, results) = mpsc::channel();
+                held.push(tx);
+                SearchJob { revision, results, complete: false }
+            }).collect(),
+            pending: None, revision: 3,
+        };
+        // Invalid username returns locally; no public network in this test.
+        fetches.query("@/", "hyprr", SearchFilter::Users, true);
+        assert!(fetches.poll_search().is_none());
+        assert_eq!(fetches.search.len(), 4);
+        assert!(fetches.search.last().unwrap().results.recv_timeout(Duration::from_secs(2)).unwrap().complete);
+        drop(held);
+    }
+
     #[test]
     fn slow_obsolete_search_does_not_block_new_result() {
         let (old_tx, old_rx) = std::sync::mpsc::channel();

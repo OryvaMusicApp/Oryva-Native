@@ -13,6 +13,7 @@
 
 pub mod account;
 pub mod client_policy;
+pub mod updates;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 pub mod provider_auth;
 pub mod audio_cache;

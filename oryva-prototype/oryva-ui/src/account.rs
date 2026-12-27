@@ -138,7 +138,7 @@ enum Event {
     Signup(signup::Response),
     PasswordCode(String, oryva_platform::account::EmailReceipt),
     Security(String, security::Reply),
-    User(User, String, bool),
+    User(User, String, bool, Option<Result<Box<crate::desktop::AccountPlayer>, String>>),
     Likes(Vec<Arc<Track>>, bool),
     LikesFailed(&'static str, bool),
     LikesCurrent,
@@ -176,9 +176,20 @@ enum Event {
 struct Events {
     sender: Sender<Event>,
     window: slint::Weak<MainWindow>,
+    signing_out: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Events {
+    fn signing_out(&self) -> bool {
+        self.signing_out.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn sync_read<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
+        if self.signing_out() { return None; }
+        let value = read();
+        (!self.signing_out()).then_some(value)
+    }
+
     fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
         self.sender.send(event)?;
         let _ = self
@@ -186,6 +197,21 @@ impl Events {
             .upgrade_in_event_loop(|ui| ui.invoke_account_ready());
         Ok(())
     }
+}
+
+#[test]
+fn logout_discards_inflight_sync_and_stops_following_reads() {
+    let events = Events {
+        sender: mpsc::channel().0,
+        window: slint::Weak::default(),
+        signing_out: Arc::default(),
+    };
+    let result = events.sync_read(|| {
+        events.signing_out.store(true, std::sync::atomic::Ordering::Release);
+        "late playlists"
+    });
+    assert!(result.is_none());
+    assert!(events.sync_read(|| panic!("read after logout")).is_none());
 }
 
 fn collection_now_ms() -> i64 {
@@ -239,7 +265,9 @@ fn load_history_days(client: &mut AccountClient, events: &Events, mut cursor: Op
     let mut seen: HashSet<_> = cursor.iter().cloned().collect();
     // The fourth date marks the end of the first three complete days.
     for batch in 0..40 {
+        if events.signing_out() { break; }
         let page = client.history_page_with_cache(cursor.as_deref(), if batch == 0 { 50 } else { 100 }, cache.disk.as_ref())?;
+        if events.signing_out() { break; }
         for item in &page.items {
             if let Ok(date) = DateTime::parse_from_rfc3339(&item.listened_at) {
                 days.insert(date.with_timezone(&Local).date_naive());
@@ -429,6 +457,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
     let mut account_email = String::new();
     let mut account_id = String::new();
     let mut account_owner = String::new();
+    let mut player_loaded = false;
     // The confirmation ID is scoped to the most recent correct login. Do
     // not store credentials or a recovery grant in the profile or keyring.
     let mut pending_deletion: Option<(String, String)> = None;
@@ -844,6 +873,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 continue;
             }
             Command::Logout { owner, downloads, youtube } => {
+                events.signing_out.store(false, std::sync::atomic::Ordering::Release);
                 if !owner.is_empty() && owner != account_owner {
                     let _ = events.send(Event::Failed(Error::Expired.message(), false));
                     continue;
@@ -1122,13 +1152,20 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         let Some(owner) = client.account_key(&user) else {
             break;
         };
+        let prepared = (!had_session || account_owner != owner || !player_loaded).then(|| {
+            let result = crate::desktop::AccountPlayer::load_with_legacy(&owner, client.legacy_player(&owner))
+                .map_err(|e| e.to_string());
+            if result.is_ok() { client.finish_player_import(); }
+            player_loaded = result.is_ok();
+            result
+        });
         account_owner.clone_from(&owner);
         account_email = user.email.clone().unwrap_or_default();
         let mut issues = Vec::new();
         if client.save_session().is_err() {
             issues.push("The system credential store is unavailable. Unlock it and sync again to restore the session after restart.".into());
         }
-        if events.send(Event::User(user, owner, restoring)).is_err() {
+        if events.send(Event::User(user, owner, restoring, prepared)).is_err() {
             break;
         }
 
@@ -1136,7 +1173,8 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         // Break immediately if refresh invalidates the account.
         macro_rules! read_section {
             ($name:literal, $request:expr, $publish:expr) => {
-                match $request {
+                let Some(response) = events.sync_read(|| $request) else { continue };
+                match response {
                     Ok(value) => {
                         if let Some(event) = ($publish)(value) {
                             if events.send(event).is_err() {
@@ -1163,7 +1201,9 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             cache.restore(&mut library, &events);
         }
+        if events.signing_out() { continue; }
         match client.update_likes(&id, &mut library) {
+            _ if events.signing_out() => continue,
             Ok(changed) => {
                 if changed && let Some(snapshot) = library.snapshot() {
                     cache.save("likes", snapshot);
@@ -1211,6 +1251,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
         if issues.is_empty() && client.save_session().is_err() {
             issues.push("The system credential store is unavailable. Unlock it and sync again to restore the session after restart.".into());
         }
+        if events.signing_out() { continue; }
         let _ = events.send(Event::SyncDone(issues.join("\n")));
         playback_delivery.deliver(&mut client, &account_owner);
         if !client.has_session() {
@@ -1765,9 +1806,11 @@ pub fn install(
         state.desktop.account_commands = Some(commands.clone());
     }
     let (tx, events) = mpsc::channel();
+    let signing_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let responses = Events {
         sender: tx,
         window: ui.as_weak(),
+        signing_out: signing_out.clone(),
     };
     let spawned = std::thread::Builder::new()
         .name("oryva-account".into())
@@ -1857,7 +1900,11 @@ pub fn install(
         let state = state.clone();
         move |delete_downloads| {
             if let Some(ui) = weak.upgrade() {
-                if ui.global::<Auth>().get_busy() { return; }
+                let auth = ui.global::<Auth>();
+                if auth.get_busy() && !auth.get_syncing() { return; }
+                auth.set_syncing(false);
+                auth.set_busy(false);
+                signing_out.store(true, std::sync::atomic::Ordering::Release);
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                 state.borrow().desktop.providers.cancel_sign_ins(&ui);
                 let mut state = state.borrow_mut();
@@ -2309,7 +2356,7 @@ pub fn install(
                 println!("ACCOUNT_SYNC_READY_MS={}", started.elapsed().as_millis());
             }
             // A late restore must not restart the startup deadline.
-            if matches!(&event, Event::User(_, _, false)) && auth.get_locked() {
+            if matches!(&event, Event::User(_, _, false, _)) && auth.get_locked() {
                 crate::startup::begin(&ui, &state);
             }
             if !matches!(event, Event::Preview(..) | Event::Security(_, security::Reply::Panel(_))) {
@@ -2417,7 +2464,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_password_challenge(receipt.challenge.into());
             auth.set_password_deadline(signup::now_seconds().wrapping_add(receipt.retry_after as i32));
         }
-        Event::User(user, owner, _) => {
+        Event::User(user, owner, _, prepared) => {
             state.covers.disk = crate::desktop::profile_dir().ok()
                 .map(|root| oryva_platform::artwork_cache::ArtworkCache::new(&root, &owner));
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
@@ -2444,7 +2491,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             if let Some(date) = user.created_at.as_ref().and_then(registration_date) {
                 auth.set_joined(date.to_string().into());
             }
-            match state.desktop.restore_account_player(owner) {
+            match state.desktop.restore_account_player(owner, prepared) {
                 Ok(true) => {
                     state.session_restore_error = false;
                     crate::profile_media::reset(&auth);
@@ -2481,6 +2528,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
                 publish_privacy(&auth, options);
             }
             auth.set_locked(false);
+            auth.set_syncing(true);
             auth.set_recoverable(false);
             auth.set_message(Default::default());
         }
@@ -2935,6 +2983,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message("".into());
         }
         Event::Failed(message, recoverable) => {
+            auth.set_syncing(false);
             let was_privacy_save = state.privacy_save.in_flight;
             if was_privacy_save {
                 if let Some(rollback) = state.privacy_save.rollback.take() {
@@ -2948,6 +2997,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message(if was_privacy_save { privacy_save_error(message).into() } else { message.into() });
         }
         Event::SyncDone(message) => {
+            if !auth.get_syncing() { return; }
+            auth.set_syncing(false);
             auth.set_busy(false);
             let message = if state.session_restore_error {
                 format!("{}{}Could not restore player state. Player settings are not being saved; retry account sync.", message, if message.is_empty() { "" } else { "\n" })
@@ -2963,6 +3014,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_reset_done(true);
         }
         Event::SignedOut(message) => {
+            auth.set_syncing(false);
             security::clear(&auth);
             if !auth.get_locked() {
                 state.clear_account(ui);

@@ -17,7 +17,7 @@ pub struct Policy {
     pub announcement: Option<Announcement>,
 }
 
-fn stable(version: &str) -> Option<[u64; 3]> {
+pub(crate) fn stable(version: &str) -> Option<[u64; 3]> {
     let mut parts = version.split('.');
     let mut result = [0; 3];
     for number in &mut result {
@@ -76,7 +76,7 @@ pub fn fetch() -> Option<Policy> {
         .build()
         .ok()?;
     let response = client
-        .get("https://lane-app.site/v1/client-policy")
+        .get(format!("{}/v1/client-policy", crate::account::LEGACY_API))
         .send()
         .ok()?;
     if !response.status().is_success() {

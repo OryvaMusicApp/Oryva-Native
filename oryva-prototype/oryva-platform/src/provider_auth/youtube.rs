@@ -611,7 +611,8 @@ mod tests {
                 },
                 |request| {
                     let response = request.send().map_err(|_| Error::Network)?;
-                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    // Both device endpoints return 401 invalid_client for an unknown registration.
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
                     Ok(response)
                 },
             );

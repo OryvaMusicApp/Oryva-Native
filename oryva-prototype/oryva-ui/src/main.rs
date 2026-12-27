@@ -3394,6 +3394,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         downloads::encode_mp3(file.path()).map(|mp3| (file, Some(mp3)))
                     });
                     let _ = slint::invoke_from_event_loop(move || {
+                        let fallback = weak.clone();
+                        if slint::spawn_local(async move {
                         let Some(ui) = weak.upgrade() else { return };
                         let app = ui.global::<App>();
                         if !app.get_home_download_open() { app.set_home_download_busy(false); return; }
@@ -3404,25 +3406,33 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                                 let stem: String = format!("{} - {}", track.artists, track.title).chars()
                                     .map(|c| if c.is_control() || "<>:\\\"/|?*".contains(c) { '_' } else { c })
                                     .take(100).collect();
-                                let path = rfd::FileDialog::new()
+                                let path = rfd::AsyncFileDialog::new()
                                     .add_filter(extension, &[extension])
-                                    .set_file_name(format!("{stem}.{extension}")).save_file();
+                                    .set_file_name(format!("{stem}.{extension}")).save_file().await;
+                                if !app.get_home_download_open() { app.set_home_download_busy(false); return; }
                                 if let Some(path) = path {
+                                    let path = path.path().to_owned();
                                     let path = if path.extension().is_none() { path.with_extension(extension) } else { path };
                                     if !path.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case(extension)) {
                                         "Choose the original audio format for this file.".into()
                                     } else {
-                                        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                                            Ok(mut output) => {
-                                                let copied = std::fs::File::open(source_path).and_then(|mut source| std::io::copy(&mut source, &mut output));
-                                                drop(output);
-                                                match copied {
-                                                    Ok(_) => "Download saved.".into(),
-                                                    Err(_) => { let _ = std::fs::remove_file(&path); "Unable to write the download.".into() }
-                                                }
-                                            }
-                                            Err(_) => "Unable to create the file. Choose a new filename.".into(),
-                                        }
+                                        let weak = ui.as_weak();
+                                        let worker = std::thread::Builder::new().name("oryva-export".into()).spawn(move || {
+                                            let source = mp3.as_ref().map_or(file.path(), |f| f.path());
+                                            let message = match downloads::export(source, &path) {
+                                                Ok(()) => "Download saved.",
+                                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists =>
+                                                    "Unable to create the file. Choose a new filename.",
+                                                Err(_) => "Unable to write the download.",
+                                            };
+                                            let _ = weak.upgrade_in_event_loop(move |ui| {
+                                                let app = ui.global::<App>();
+                                                app.set_home_download_busy(false);
+                                                if app.get_home_download_open() { app.set_home_download_status(message.into()); }
+                                            });
+                                        });
+                                        if worker.is_ok() { return; }
+                                        "Unable to start the download.".into()
                                     }
                                 } else { "Download cancelled.".into() }
                             }
@@ -3430,6 +3440,11 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         };
                         app.set_home_download_busy(false);
                         app.set_home_download_status(status.into());
+                        }).is_err() && let Some(ui) = fallback.upgrade() {
+                            let app = ui.global::<App>();
+                            app.set_home_download_busy(false);
+                            app.set_home_download_status("Unable to start the download.".into());
+                        }
                     });
                 });
                 if result.is_err() {

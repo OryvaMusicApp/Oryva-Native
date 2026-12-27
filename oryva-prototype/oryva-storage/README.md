@@ -31,6 +31,10 @@ oryva-import-player --rollback EXPORT.json ABSOLUTE_DATA_DIR
 ```
 
 The CLI stages a filtered native account snapshot in a new directory.
+During resume, it skips malformed, local and device-only queue entries and
+remaps the cursor by original position. A skipped current track cannot pass
+its playback position to another song. Keep the export and local audio:
+this operation does not copy media or transfer sign-in credentials.
 Verification never creates a profile. Retries require the identical export,
 receipt, owner, initial snapshot and a healthy, isolated database with the
 original schema and no trailing data. Use the directory itself, not a symlink.

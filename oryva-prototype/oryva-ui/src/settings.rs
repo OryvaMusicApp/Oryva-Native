@@ -16,6 +16,73 @@ use crate::{
     ShortcutAction, ShortcutEntry, ShortcutRow, ShortcutScope, State, Theme,
 };
 
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+fn update(ui: &MainWindow) {
+    let settings = ui.global::<Settings>();
+    if settings.get_update_busy() { return; }
+    let installed = settings.get_version().trim_start_matches('v').to_owned();
+    #[cfg(target_os = "android")]
+    if installed.split('.').count() != 3 {
+        settings.set_about_message("Preview builds use a separate Android package.".into());
+        return;
+    }
+    #[cfg(windows)]
+    if oryva_platform::portable_data().is_some() {
+        settings.set_about_message("Use the portable ZIP and keep your data directory.".into());
+        return;
+    }
+    let approved = settings.get_update_version().to_string();
+    settings.set_update_busy(true);
+    settings.set_about_message(if approved.is_empty() { "Checking for updates…" } else { "Downloading update…" }.into());
+    let weak = ui.as_weak();
+    let worker = std::thread::Builder::new().name("oryva-update".into()).spawn(move || {
+        let result = oryva_platform::updates::check(&installed).and_then(|offer| {
+            let Some(offer) = offer else { return Ok((String::new(), false)); };
+            if approved != offer.version { return Ok((offer.version, false)); }
+            let dir = crate::desktop::profile_dir().map_err(|_| "missing profile")?.join("updates");
+            let path = offer.download(dir)?;
+            #[cfg(target_os = "windows")]
+            std::process::Command::new(&path).spawn()?;
+            #[cfg(target_os = "macos")]
+            if !std::process::Command::new("open").arg(&path).status()?.success() {
+                return Err("cannot open disk image".into());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let appimage = path.extension().is_some_and(|ext| ext == "AppImage");
+                let target = if appimage { path.parent().unwrap() } else { &path };
+                if !std::process::Command::new("xdg-open").arg(target).status()?.success() {
+                    return Err("cannot open package".into());
+                }
+            }
+            #[cfg(target_os = "android")]
+            let _ = path;
+            Ok((String::new(), true))
+        });
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let settings = ui.global::<Settings>();
+            settings.set_update_busy(false);
+            settings.set_update_version("".into());
+            let message = match result {
+                Err(_) => "Could not check or install the update. Please retry.",
+                Ok((version, false)) if version.is_empty() => "Oryva is up to date.",
+                Ok((version, false)) => {
+                    settings.set_update_version(version.into());
+                    "Update available."
+                }
+                #[cfg(target_os = "android")]
+                Ok((_, true)) if !crate::android_media::install_update() => "Allow Oryva to install updates and retry.",
+                Ok((_, true)) => "Download verified. Finish installation outside Oryva.",
+            };
+            settings.set_about_message(message.into());
+        });
+    });
+    if worker.is_err() {
+        settings.set_update_busy(false);
+        settings.set_about_message("Could not start the update check.".into());
+    }
+}
+
 // Keep Slint repeaters alive during toggles, but rebuild after filtering or reordering.
 pub(super) fn sync_switches<T: Clone + PartialEq + 'static, K: PartialEq>(
     current: ModelRc<T>, rows: Vec<T>, key: impl Fn(&T) -> K,
@@ -2000,9 +2067,21 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         settings.set_version(format!("v{version}").into());
     }
     settings.set_device_phone(connect_device().kind == "phone");
-    let model_name = account_model();
-    oryva_platform::account::set_session_device_name(&model_name);
-    settings.set_account_model(model_name.into());
+    #[cfg(target_os = "android")]
+    {
+        let model_name = account_model();
+        oryva_platform::account::set_session_device_name(&model_name);
+        settings.set_account_model(model_name.into());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let weak = ui.as_weak();
+        let _ = std::thread::Builder::new().name("oryva-device-model".into()).spawn(move || {
+            let model = account_model();
+            oryva_platform::account::set_session_device_name(&model);
+            let _ = weak.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_account_model(model.into()));
+        });
+    }
     settings.set_account_platform(match std::env::consts::OS {
         "linux" => "Linux", "macos" => "macOS", "android" => "Android", "windows" => "Windows",
         "ios" => "iOS", other => other,
@@ -2020,10 +2099,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     2 => "https://github.com/OryvaMusicApp/Oryva-Native",
                     3 => "https://exportify.app/",
                     5 => "https://www.donationalerts.com/r/therikky_",
-                    4 if cfg!(target_os = "android") => "https://github.com/OryvaMusicApp/Oryva-Native/releases",
+                    6 => "https://oryva.ink/privacy/",
                     4 => {
                         if let Some(ui) = weak.upgrade() {
-                            ui.global::<Settings>().set_about_message("This development build has no automatic update channel.".into());
+                            update(&ui);
                         }
                         return;
                     }

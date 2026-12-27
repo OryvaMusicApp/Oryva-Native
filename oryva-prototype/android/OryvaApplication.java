@@ -49,20 +49,31 @@ public final class OryvaApplication extends Application {
 
     // Called on Rust account/provider workers. Serialize key creation and
     // AtomicFile access even when Android recreates the activity.
-    public byte[] credential(String id, byte[] value, boolean delete) throws Exception {
+    public byte[] credential(String id, byte[] value, boolean delete, boolean account) throws Exception {
         synchronized (OryvaApplication.class) {
             try {
                 if (!id.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
                 File path = new File(getNoBackupFilesDir(), ALIAS + "." + id);
                 AtomicFile file = new AtomicFile(path);
+                File migrated = new File(getNoBackupFilesDir(), "native-account-v2");
+                if (account && delete) migrated.createNewFile();
                 if (delete) {
                     file.delete();
                     if (path.exists() || new File(path + ".bak").exists())
                         throw new IOException("Credential deletion failed");
                     return null;
                 }
-                if (value == null && !path.exists() && !new File(path + ".bak").exists())
-                    return null;
+                if (value == null && !path.exists() && !new File(path + ".bak").exists()) {
+                    if (!account || migrated.exists() || !"com.therikky.lane".equals(getPackageName()))
+                        return null;
+                    byte[] imported = LegacySession.read(this);
+                    if (imported == null) {
+                        migrated.createNewFile();
+                        return null;
+                    }
+                    credential(id, imported, false, true);
+                    return credential(id, null, false, true);
+                }
                 KeyStore store = KeyStore.getInstance("AndroidKeyStore");
                 store.load(null);
                 SecretKey key = (SecretKey) store.getKey(ALIAS, null);
@@ -104,6 +115,7 @@ public final class OryvaApplication extends Application {
                     !Arrays.equals(iv, Arrays.copyOf(saved, 12)) ||
                     !Arrays.equals(encrypted, Arrays.copyOfRange(saved, 12, saved.length)))
                     throw new IOException("Credential commit failed");
+                if (account) migrated.createNewFile();
                 return null;
             } finally {
                 if (value != null) Arrays.fill(value, (byte) 0);

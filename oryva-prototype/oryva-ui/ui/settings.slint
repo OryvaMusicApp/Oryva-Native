@@ -106,6 +106,8 @@ export global Settings {
     pure callback initial(string) -> string;
     in property <bool> about-links-available;
     in property <string> about-message;
+    in property <bool> update-busy;
+    in property <string> update-version;
     in property <bool> autoplay;
     in property <bool> resume;
     in property <[HiddenItem]> hidden-tracks;
@@ -2058,7 +2060,7 @@ export component ProfileSettings inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 4px;
                 for choice[i] in ["Cancel", "Delete", "Keep"]: SettingButton {
-                    label: Language.t(choice); enabled: !Auth.busy; width: 94px;
+                    label: Language.t(choice); enabled: !Auth.busy || Auth.syncing; width: 94px;
                     clicked => {
                         root.ask-downloads = false;
                         if i != 0 { Auth.logout(i == 1); }
@@ -2071,7 +2073,7 @@ export component ProfileSettings inherits VerticalLayout {
         padding-top: 8px; spacing: 10px;
         SettingButton {
             horizontal-stretch: 1; preferred-width: 0px; height: 48px; corner-radius: 12px;
-            label: Language.t("Sign out"); enabled: !Auth.busy;
+            label: Language.t("Sign out"); enabled: !Auth.busy || Auth.syncing;
             font-size: 13px; font-weight: 600; wrap-label: true;
             background: Theme.ink.with-alpha(self.hovered ? 0.15 : 0.09);
             text-color: Theme.foreground;
@@ -3276,7 +3278,10 @@ export component SettingsDialog inherits Rectangle {
                                         Text {
                                             text: "Oryva Native"; color: Theme.foreground; font-size: 22px; font-weight: 600;
                                         }
-                                        if Shell.mobile: Text { text: "Android Preview"; color: Theme.tertiary; font-size: 13px; }
+                                        SettingButton {
+                                            height: 28px; label: Language.t("Privacy Policy");
+                                            clicked => { Settings.open-about-link(6); }
+                                        }
                                     }
                                     Rectangle { vertical-stretch: 1; }
                                     if Shell.mobile: VerticalLayout {
@@ -3285,7 +3290,7 @@ export component SettingsDialog inherits Rectangle {
                                             alignment: start;
                                             ActionButton {
                                                 width: min(Shell.window-width - 96px, mobile-measure.preferred-width + 62px);
-                                                label: Language.t("Check for updates");
+                                                label: Settings.update-version == "" ? Language.t("Check for updates") : Language.t("Install") + " " + Settings.update-version;
                                                 icon: @image-url("icons/reset.svg"); centered-icon: true;
                                                 clicked => { Settings.open-about-link(4); }
                                             }
@@ -3308,7 +3313,7 @@ export component SettingsDialog inherits Rectangle {
                                         spacing: 12px;
                                         update-button := ActionButton {
                                             width: max(188px, update-measure.preferred-width + 62px);
-                                            label: Language.t("Check for updates");
+                                            label: Settings.update-version == "" ? Language.t("Check for updates") : Language.t("Install") + " " + Settings.update-version;
                                             icon: @image-url("icons/reset.svg"); centered-icon: true;
                                             clicked => { Settings.open-about-link(4); }
                                         }

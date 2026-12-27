@@ -398,6 +398,20 @@ fn map(response: &Value) -> Vec<SearchResult> {
 }
 
 fn map_rows(response: &Value, import: bool) -> Vec<SearchResult> {
+    let parse = |row: &Value, card| {
+        let mut item = search_item(row, card);
+        // A related track can lead to the requested recording on the same album.
+        if import && let Some(SearchResult::Track { track, .. }) = &mut item
+            && track.album.is_none() {
+            track.album = values(&row["menu"]["menuRenderer"]["items"]).iter().find_map(|entry| {
+                let nav = &entry["menuNavigationItemRenderer"];
+                let id = nav["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?;
+                (nav["icon"]["iconType"] == "ALBUM" && id.starts_with("MPRE") && super::valid_id(id))
+                    .then(|| AlbumCredit { id: id.into(), title: String::new() })
+            });
+        }
+        item
+    };
     let sections = response.pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
         .map(values).unwrap_or_default();
     let mut out = Vec::new();
@@ -410,6 +424,7 @@ fn map_rows(response: &Value, import: bool) -> Vec<SearchResult> {
                 if let (SearchResult::Track { track: old, .. }, SearchResult::Track { track, .. }) =
                     (&mut out[index], &item) && old.duration_ms <= 0. {
                     old.duration_ms = track.duration_ms;
+                    if old.album.is_none() { old.album.clone_from(&track.album); }
                 }
             } else {
                 seen.insert(key, out.len());
@@ -419,7 +434,7 @@ fn map_rows(response: &Value, import: bool) -> Vec<SearchResult> {
     };
     for section in sections {
         let items = if let Some(card) = section.get("musicCardShelfRenderer") {
-            add(search_item(card, true));
+            add(parse(card, true));
             &card["contents"]
         } else if let Some(shelf) = section.get("musicShelfRenderer") {
             &shelf["contents"]
@@ -428,18 +443,7 @@ fn map_rows(response: &Value, import: bool) -> Vec<SearchResult> {
         };
         for item in values(items) {
             if let Some(row) = item.get("musicResponsiveListItemRenderer") {
-                let mut item = search_item(row, false);
-                // Import-only hint: the album menu has an ID but no title.
-                if import && let Some(SearchResult::Track { track, .. }) = &mut item
-                    && track.duration_ms == 0. && track.album.is_none() {
-                    track.album = values(&row["menu"]["menuRenderer"]["items"]).iter().find_map(|entry| {
-                        let nav = &entry["menuNavigationItemRenderer"];
-                        let id = nav["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?;
-                        (nav["icon"]["iconType"] == "ALBUM" && id.starts_with("MPRE") && super::valid_id(id))
-                            .then(|| AlbumCredit { id: id.into(), title: String::new() })
-                    });
-                }
-                add(item);
+                add(parse(row, false));
             }
         }
     }
@@ -680,10 +684,13 @@ mod tests {
     fn import_can_follow_album_menu_without_changing_normal_search() {
         let mut item = row("fixture0001", "Song", "Artist", "MUSIC_VIDEO_TYPE_ATV");
         let renderer = &mut item["musicResponsiveListItemRenderer"];
-        renderer["flexColumns"][1]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][2]["text"] = json!("");
         renderer["menu"] = json!({"menuRenderer":{"items":[{"menuNavigationItemRenderer":{
             "icon":{"iconType":"ALBUM"}, "navigationEndpoint":{"browseEndpoint":{"browseId":"MPREb_fixture"}}
         }}]}});
+        let timed = response(vec![item.clone()]);
+        let SearchResult::Track { track, .. } = &map_rows(&timed, true)[0] else { panic!() };
+        assert_eq!(track.album.as_ref().unwrap().id, "MPREb_fixture");
+        item["musicResponsiveListItemRenderer"]["flexColumns"][1]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][2]["text"] = json!("");
         let page = response(vec![item]);
         let SearchResult::Track { track, .. } = &map_rows(&page, true)[0] else { panic!() };
         assert_eq!(track.album.as_ref().unwrap().id, "MPREb_fixture");

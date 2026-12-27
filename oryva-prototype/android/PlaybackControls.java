@@ -33,6 +33,18 @@ final class PlaybackControls extends MediaSession.Callback {
     String appVersion() throws android.content.pm.PackageManager.NameNotFoundException {
         return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
     }
+    boolean installUpdate() {
+        if (!context.getPackageManager().canRequestPackageInstalls()) {
+            context.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                android.net.Uri.parse("package:" + context.getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return false;
+        }
+        context.startActivity(new Intent(Intent.ACTION_VIEW)
+            .setDataAndType(android.net.Uri.parse("content://" + context.getPackageName() + ".update/update.apk"),
+                "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        return true;
+    }
     String deviceModel() {
         // Local display only. Some Android builds put a model code in MODEL
         // but expose the familiar product name in the system device settings.

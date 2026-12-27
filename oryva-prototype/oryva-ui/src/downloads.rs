@@ -1,6 +1,29 @@
 //! Explicit downloads are separate from the evictable streaming cache.
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub(super) fn export(source: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(source)?;
+    let mut output = tempfile::NamedTempFile::new_in(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.as_file().sync_all()?;
+    output.persist_noclobber(path)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[test]
+fn export_never_overwrites_a_user_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let dest = dir.path().join("download");
+    std::fs::write(&input, b"first").unwrap();
+    export(&input, &dest).unwrap();
+    std::fs::write(&input, b"second").unwrap();
+    assert!(export(&input, &dest).is_err());
+    assert_eq!(std::fs::read(dest).unwrap(), b"first");
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub(super) fn encode_mp3(source: &std::path::Path) -> Result<tempfile::NamedTempFile, String> {
     let output = tempfile::Builder::new().suffix(".mp3").tempfile()
         .map_err(|_| "Unable to write the download.".to_owned())?;

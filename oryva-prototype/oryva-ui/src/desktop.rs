@@ -317,10 +317,12 @@ mod synthetic_fixture_tests {
         std::fs::create_dir_all(&directory).unwrap();
         let db_path = directory.join("snapshots.sqlite3");
         let storage = SqliteStorage::open(&db_path).unwrap();
-        let writer = SessionWriter::new(storage, None, Some("test:owner".into())).unwrap();
+        let mut writer = SessionWriter::new(storage, None, Some("test:owner".into())).unwrap();
         let mut desktop = Desktop::open(&directory, None, false, None, false).unwrap();
-        desktop.player.preferences.volume = 0.25;
-        writer.save(desktop.session_snapshot(false), false).unwrap();
+        for i in 0..100 {
+            desktop.player.preferences.volume = i as f64 / 100.;
+            writer.save(desktop.session_snapshot(false), false).unwrap();
+        }
         desktop.player.preferences.volume = 0.75;
         desktop.player.preferences.library_scroll[2] = 160;
         desktop.player.preferences.library_scroll[6] = 480;
@@ -567,15 +569,20 @@ struct SessionSnapshot {
 
 // A single connection and CAS version belong to the worker. Synchronous
 // barriers are reserved for shutdown, explicit fixture checks and sign-out.
+type SessionWrite = (SessionSnapshot, Option<mpsc::Sender<Result<(), String>>>);
 struct SessionWriter {
-    send: mpsc::Sender<(SessionSnapshot, Option<mpsc::Sender<Result<(), String>>>)>,
+    wake: mpsc::SyncSender<()>,
+    pending: Arc<std::sync::Mutex<Option<SessionWrite>>>,
 }
 impl SessionWriter {
     fn new(mut storage: SqliteStorage, mut version: Option<i64>, owner: Option<String>) -> Result<Self, Box<dyn Error>> {
-        let (send, receive) = mpsc::channel::<(SessionSnapshot, Option<mpsc::Sender<Result<(), String>>>)>();
+        let (wake, receive) = mpsc::sync_channel(1);
+        let pending = Arc::new(std::sync::Mutex::new(None::<SessionWrite>));
+        let next = pending.clone();
         std::thread::Builder::new().name("oryva-session-writer".into()).spawn(move || {
             let mut last = None;
-            while let Ok((snapshot, reply)) = receive.recv() {
+            while receive.recv().is_ok() {
+                let Some((snapshot, reply)) = next.lock().unwrap().take() else { continue };
                 let key = owner.as_deref().map_or(SnapshotKey::Player, |owner| SnapshotKey::AccountPlayer { owner });
                 let result = serde_json::to_vec(&snapshot).map_err(|error| error.to_string()).and_then(|bytes| {
                     if last.as_ref() == Some(&bytes) { return Ok(()); }
@@ -589,17 +596,19 @@ impl SessionWriter {
                 else if let Err(error) = result { eprintln!("Save playback checkpoint: {error}"); }
             }
         })?;
-        Ok(Self { send })
+        Ok(Self { wake, pending })
     }
-    fn save(&self, snapshot: SessionSnapshot, sync: bool) -> Result<(), Box<dyn Error>> {
-        if sync {
-            let (reply, result) = mpsc::channel();
-            self.send.send((snapshot, Some(reply))).map_err(|_| "Session writer stopped")?;
-            result.recv()?.map_err(Into::into)
-        } else {
-            self.send.send((snapshot, None)).map_err(|_| "Session writer stopped")?;
-            Ok(())
+    fn save(&mut self, snapshot: SessionSnapshot, sync: bool) -> Result<(), Box<dyn Error>> {
+        let (reply, result) = sync.then(mpsc::channel).unzip();
+        // Only the latest complete state matters. Exclusive access protects a waiting barrier.
+        *self.pending.lock().unwrap() = Some((snapshot, reply));
+        if let Err(mpsc::TrySendError::Disconnected(_)) = self.wake.try_send(()) {
+            return Err("Session writer stopped".into());
         }
+        if let Some(result) = result {
+            result.recv_timeout(Duration::from_secs(10))?.map_err(Box::<dyn Error>::from)?;
+        }
+        Ok(())
     }
 }
 
@@ -730,6 +739,45 @@ impl AudioDownloads {
     }
 }
 
+pub(crate) struct AccountPlayer {
+    owner: String,
+    writer: SessionWriter,
+    player: PlayerState,
+    sidebar_expanded: bool,
+    liked_view: i32,
+    vibe_memory: Arc<crate::vibe_session::Memory>,
+}
+
+impl AccountPlayer {
+    pub(crate) fn load(owner: &str) -> Result<Box<Self>, Box<dyn Error>> {
+        Self::load_with_legacy(owner, None)
+    }
+
+    pub(crate) fn load_with_legacy(owner: &str, legacy: Option<&[u8]>) -> Result<Box<Self>, Box<dyn Error>> {
+        let directory = profile_dir()?;
+        std::fs::create_dir_all(&directory)?;
+        let mut storage = SqliteStorage::open(directory.join("snapshots.sqlite3"))?;
+        if let Some(bytes) = legacy {
+            storage.import_account_player(owner, bytes)?;
+        }
+        let saved = storage.load(SnapshotKey::AccountPlayer { owner })?;
+        let (player, sidebar_expanded, liked_view, vibe_memory) = if let Some(snapshot) = &saved {
+            let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
+            let mut player = PlayerState::restore(stored.player);
+            crate::local_media::discard_missing(&mut player);
+            Desktop::prune_recommendations(&mut player, true);
+            (player, stored.sidebar_expanded, stored.liked_view.clamp(0, 1),
+                Arc::new(crate::vibe_session::Memory::restore(stored.vibe_memory)))
+        } else {
+            let mut player = PlayerState::default();
+            player.preferences.theme_preset = "system".into();
+            (player, false, 1, Arc::default())
+        };
+        let writer = SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.to_owned()))?;
+        Ok(Box::new(Self { owner: owner.to_owned(), writer, player, sidebar_expanded, liked_view, vibe_memory }))
+    }
+}
+
 impl Desktop {
     pub fn open(
         assets: &Path, audio_fixture: Option<PathBuf>, remember_session: bool, catalog: Option<Catalog>, fixture: bool,
@@ -841,8 +889,9 @@ impl Desktop {
     }
 
     fn write_session(&mut self, expanded: bool, sync: bool) -> Result<(), Box<dyn Error>> {
-        let Some(writer) = &self.session_storage else { return Ok(()) };
-        writer.save(self.session_snapshot(expanded), sync)
+        if self.session_storage.is_none() { return Ok(()) }
+        let snapshot = self.session_snapshot(expanded);
+        self.session_storage.as_mut().unwrap().save(snapshot, sync)
     }
 
     fn session_snapshot(&self, expanded: bool) -> SessionSnapshot {
@@ -876,40 +925,27 @@ impl Desktop {
 
     pub(crate) fn account_owner(&self) -> Option<&str> { self.player_owner.as_deref() }
 
-    pub fn restore_account_player(&mut self, owner: String) -> Result<bool, Box<dyn Error>> {
+    pub fn restore_account_player(&mut self, owner: String, prepared: Option<Result<Box<AccountPlayer>, String>>) -> Result<bool, Box<dyn Error>> {
         if self.player_owner.as_deref() == Some(&owner) { return Ok(false); }
+        let prepared = prepared.ok_or("missing account player")??;
+        if prepared.owner != owner { return Err("account player owner mismatch".into()); }
+        let directory = profile_dir()?;
         if let Some(catalog) = &self.catalog {catalog.element.reset();}
         self.cancel_vibe();
-        self.vibe_memory = Arc::default();
+        self.vibe_memory = prepared.vibe_memory;
         self.radio_refill = None;
         self.last_refill_session = None;
         self.refill_due = None;
-        let directory = profile_dir()?;
-        std::fs::create_dir_all(&directory)?;
-        let storage = SqliteStorage::open(directory.join("snapshots.sqlite3"))?;
-        let saved = storage.load(SnapshotKey::AccountPlayer { owner: &owner })?;
-        if let Some(snapshot) = &saved {
-            let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
-            self.sidebar_expanded = stored.sidebar_expanded;
-            self.liked_view = stored.liked_view.clamp(0, 1);
-            self.vibe_memory = Arc::new(crate::vibe_session::Memory::restore(stored.vibe_memory));
-            self.player = PlayerState::restore(stored.player);
-            crate::local_media::discard_missing(&mut self.player);
-            Self::prune_recommendations(&mut self.player, true);
-        } else {
-            self.sidebar_expanded = false;
-            self.liked_view = 1;
-            self.player = PlayerState::default();
-            // Electron starts new profiles on System. Saved accounts retain their own preset.
-            self.player.preferences.theme_preset = "system".into();
-        }
+        self.sidebar_expanded = prepared.sidebar_expanded;
+        self.liked_view = prepared.liked_view;
+        self.player = prepared.player;
         self.audio_cache = Some(AudioCache::new(
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
         ));
         self.downloads = crate::downloads::storage(&owner);
         if let Some(catalog) = &self.catalog {catalog.element.restore(&owner);}
         self.youtube = None;
-        self.session_storage = Some(SessionWriter::new(storage, saved.map(|entry| entry.version), Some(owner.clone()))?);
+        self.session_storage = Some(prepared.writer);
         self.player_owner = Some(owner);
         self.playback_diagnostics = Default::default();
         self.last_unmuted_volume = None;

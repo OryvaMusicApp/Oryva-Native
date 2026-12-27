@@ -21,9 +21,10 @@ use crate::{KeyringAdapter, KeyringImpl};
 
 // Deployed service origins, independent of the desktop product name.
 pub(crate) const ACCOUNT_API: &str = "https://api.oryva.ink";
+// Oryva's sharing worker still serves policy and public profiles on this origin.
 pub(crate) const LEGACY_API: &str = "https://lane-app.site";
-const VAULT_SERVICE: &str = "site.oryva-app.native";
-const VAULT_ENTRY: &str = "account-session-v1";
+pub(crate) const VAULT_SERVICE: &str = "site.oryva-app.native";
+pub(crate) const VAULT_ENTRY: &str = "account-session-v1";
 // Same version-client convention as 1.8.21. Development builds report the
 // actual crate version rather than claiming the pending stable release.
 pub const CLIENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
@@ -116,6 +117,8 @@ fn expiry_ms(value: &Value) -> Option<i64> {
 struct Session {
     backend: Backend,
     tokens: Tokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_player: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_deadline_ms: Option<i64>,
 }
@@ -425,6 +428,7 @@ impl AccountClient {
         self.session = Some(Session {
             backend,
             tokens: response.tokens,
+            legacy_player: None,
             recovery_deadline_ms: None,
         });
         self.session_dirty = true;
@@ -489,6 +493,17 @@ impl AccountClient {
         self.session
             .as_ref()
             .map(|session| format!("{}:{}", session.backend.name(), user.id))
+    }
+
+    pub fn legacy_player(&self, owner: &str) -> Option<&[u8]> {
+        let (expected, player) = self.session.as_ref()?.legacy_player.as_ref()?;
+        (expected == owner).then_some(player.as_bytes())
+    }
+
+    pub fn finish_player_import(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            self.session_dirty |= session.legacy_player.take().is_some();
+        }
     }
 
     fn login_at(
@@ -634,11 +649,9 @@ impl AccountClient {
         if tokens.refresh_token != session.tokens.refresh_token {
             self.recovery_until = None;
         }
-        self.session = Some(Session {
-            backend: session.backend,
-            recovery_deadline_ms: session.recovery_deadline_ms.filter(|_| self.recovery_until.is_some()),
-            tokens,
-        });
+        let session = self.session.as_mut().ok_or(Error::Expired)?;
+        session.recovery_deadline_ms = session.recovery_deadline_ms.filter(|_| self.recovery_until.is_some());
+        session.tokens = tokens;
         self.session_dirty = true;
         self.refresh_cooldown = None;
         // Keep the rotated tokens in memory even if the keyring is temporarily
@@ -1858,7 +1871,12 @@ mod tests {
         std::io::stdin().read_line(&mut email).unwrap();
         std::io::stdin().read_line(&mut password).unwrap();
         assert!(!email.trim().is_empty() && !password.trim().is_empty());
-        client.login(email.trim(), password.trim_end()).expect("test login");
+        let user = client.login(email.trim(), password.trim_end()).expect("test login");
+        client.refresh().expect("refresh test session");
+        client.save_session().expect("persist refreshed session");
+        let mut client = AccountClient::with_vault(client.vault).unwrap();
+        let restored = client.restore().expect("restore refreshed session").expect("saved login");
+        assert!(restored.id == user.id, "account changed after restore");
         eprintln!("Oryva login OK");
         let playlists = client.playlists().expect("library");
         eprintln!("Yandex import present: {}", playlists.iter().any(|p|
@@ -1883,12 +1901,27 @@ mod tests {
         let mut client = AccountClient::with_vault(Box::<TestVault>::default()).unwrap();
         client.session = Some(Session {
             backend: Backend::Hyprr,
+            legacy_player: None,
             tokens: serde_json::from_value(json!({"accessToken":"a","refreshToken":"r"})).unwrap(),
             recovery_deadline_ms: None,
         });
         client.session_dirty = true;
         client.save_session().unwrap();
         client
+    }
+
+    #[test]
+    fn pending_capacitor_player_is_bound_to_verified_account_and_survives_rotation() {
+        let mut client = fixture_client();
+        let legacy = r#"{"backend":"hyprr","tokens":{"accessToken":"a","refreshToken":"r"},"legacy_player":["hyprr:42","{}"]}"#;
+        client.restore_saved(legacy, now_ms(), Instant::now()).unwrap();
+        client.finish_refresh(Ok(serde_json::from_value(json!({"accessToken":"b","refreshToken":"s"})).unwrap()), Instant::now()).unwrap();
+        assert!(client.legacy_player("liner:42").is_none());
+        assert!(client.legacy_player("hyprr:43").is_none());
+        assert_eq!(client.legacy_player("hyprr:42"), Some(&b"{}"[..]));
+        client.finish_player_import();
+        assert!(client.legacy_player("hyprr:42").is_none());
+        assert!(client.session_dirty);
     }
 
     #[test]
@@ -2225,6 +2258,12 @@ mod tests {
     #[test]
     #[ignore = "makes live requests to production with no real account"]
     fn live_account_contract() {
+        assert!(crate::client_policy::fetch().is_some(), "invalid sharing policy");
+        let catalog = crate::catalog::Catalog::new().unwrap();
+        let found = catalog.public_profile("therikky", "hyprr", false).unwrap().expect("public search");
+        let exact = catalog.public_profile(&found.social.username, "hyprr", true).unwrap().expect("exact public profile");
+        assert!(found.social.id == exact.social.id, "profile lookup mismatch");
+        assert!(catalog.public_profile("oryva_nonexistent_test_2419", "hyprr", true).unwrap().is_none());
         let client = AccountClient::new().unwrap();
         let email = "oryva-smoke@example.invalid";
         for backend in [Backend::Hyprr, Backend::Liner] {

@@ -109,9 +109,8 @@ def background_and_resume():
     time.sleep(0.65)
     if foreground() == package:
         raise RuntimeError("Android Back did not minimize Home")
-    activity = ("android.app.NativeActivity" if package.startswith("app.oryva.nativepreview")
-                else "com.therikky.lane.MainActivity")
-    adb("shell", "am", "start", "-W", "-n", f"{package}/{activity}")
+    adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+        "-c", "android.intent.category.LAUNCHER", "-p", package)
     time.sleep(0.65)
     check_focus()
 

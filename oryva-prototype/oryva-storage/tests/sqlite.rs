@@ -6,6 +6,22 @@ use oryva_storage::{Error, SqliteStorage, decode_legacy_player};
 use rusqlite::Connection;
 
 #[test]
+fn capacitor_import_does_not_replace_native_data_or_enable_native_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStorage::open(dir.path().join("snapshots.sqlite3")).unwrap();
+    let owner = "hyprr:42";
+    let key = SnapshotKey::AccountPlayer { owner };
+    store.import_account_player(owner, b"{").unwrap();
+    assert!(store.load(key).unwrap().is_none());
+    store.import_account_player(owner, br#"{"state":{"volume":0.4,"sidebarExpanded":true,"positionMs":123}}"#).unwrap();
+    store.import_account_player(owner, br#"{"state":{"volume":0.9}}"#).unwrap();
+    let saved = store.load(key).unwrap().unwrap();
+    assert_eq!(saved.version, 1);
+    assert_eq!(saved.bytes, br#"{"volume":0.4}"#);
+    assert!(store.load(SnapshotKey::AccountPlayer { owner: "liner:42" }).unwrap().is_none());
+}
+
+#[test]
 fn upgrades_old_database_id_without_losing_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshots.sqlite3");
@@ -96,6 +112,23 @@ fn track_lyrics_survive_reopen_without_colliding_across_accounts_or_ids() {
     assert_eq!(reopened.load(collision).unwrap().unwrap().bytes, b"another text");
     assert!(reopened.load(other).unwrap().is_none());
     assert!(reopened.load(SnapshotKey::AccountPlayer { owner: "hyprr:alice" }).unwrap().is_none());
+}
+
+#[test]
+fn unsupported_current_track_does_not_transfer_its_position_to_another_song() {
+    let remote = serde_json::json!({"id":"remote","artists":"A","title":"B",
+        "coverUrl":"","durationMs":1000,"playCount":0});
+    let mut device = remote.clone();
+    device["onlyOnDevice"] = "Laptop".into();
+    let export = serde_json::json!({"state":{"defaultPlaybackContext":"resume",
+        "currentIndex":0,"currentTrack":device,"queue":[device,remote],
+        "volume":2,"positionMs":500,"durationMs":1000,"shuffle":true}});
+    let saved = decode_legacy_player(&serde_json::to_vec(&export).unwrap()).unwrap();
+    assert_eq!(saved.queue.queue.len(), 1);
+    assert_eq!(saved.queue.current_index, Some(-1));
+    assert!(saved.queue.current_track.is_none());
+    assert!(saved.queue.shuffle);
+    assert_eq!((saved.position_ms, saved.duration_ms), (0., 0.));
 }
 
 #[test]

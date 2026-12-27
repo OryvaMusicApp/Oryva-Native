@@ -2182,7 +2182,11 @@ pub fn start_local_screenshot(
     write_local_wav(&other)?;
     {
         let mut state = state.borrow_mut();
-        if lyrics_editor { state.desktop.restore_account_player("fixture:my-tracks".into())?; }
+        if lyrics_editor {
+            let owner = "fixture:my-tracks";
+            let player = crate::desktop::AccountPlayer::load(owner)?;
+            state.desktop.restore_account_player(owner.into(), Some(Ok(player)))?;
+        }
         state.local_media.start(root, vec![source, other]);
     }
     let weak = ui.as_weak();
@@ -2346,6 +2350,12 @@ pub fn start_window_state(ui: &MainWindow) -> Timer {
         }
         match step {
             0 if window.is_visible() && window.size().width > 0 => {
+                #[cfg(target_os = "linux")]
+                {
+                    use slint::winit_030::WinitWindowAccessor;
+                    // X11 can report a visible window before the window manager takes control.
+                    if window.with_winit_window(|w| w.has_focus()) != Some(true) { return; }
+                }
                 #[cfg(windows)]
                 assert_window_corners(window);
                 shell.invoke_window_action(1);
@@ -4315,6 +4325,37 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_liked_list_shows_track_sources() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(390, 900));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(1);
+        app.set_view_mode(1);
+        app.set_track_count(1);
+        app.set_visible_liked_count(1);
+        app.set_likes_ready(true);
+        app.set_liked_dates(slint::ModelRc::new(slint::VecModel::from(vec!["".into()])));
+        ui.show().unwrap();
+        let render = |id| {
+            ui.set_list_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+                origin: crate::track_origin(id), title: "Track".into(), artists: "Artist".into(),
+                ..Default::default()
+            }])));
+            clock.settled_frame(&ui);
+            clock.settled_frame(&ui)
+        };
+        let plain = render("abcdefghijk");
+        let cloud = render("sc:123");
+        let element = render("el:123");
+        assert!(cloud.as_slice().iter().zip(plain.as_slice()).any(|(a, b)|
+            a.r > 230 && a.g > 95 && a.g < 150 && a.b < 60 && a != b));
+        assert!(element.as_bytes() != plain.as_bytes());
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn desktop_artist_scrolls_with_wheel_but_not_mouse_drag() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -4360,14 +4401,22 @@ mod menu_tests {
             kind: 3, id: "artist".into(), title: "Север".into(), subtitle: "1,8 млн слушателей".into(), ..Default::default()
         });
         app.set_artist_sources("Источник: Wikipedia\nCreative Commons BY-SA".into());
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        let empty = clock.settled_frame(&ui);
+        app.set_artist_loading(true);
+        let loading = clock.settled_frame(&ui);
+        let tracks = 400 * 390 * 4..600 * 390 * 4;
+        assert!(empty.as_bytes()[tracks.clone()] != loading.as_bytes()[tracks.clone()]);
         app.set_detail_description("Группа из Санкт-Петербурга. Первый альбом вышел в 2021 году. Второй альбом записан в 2024 году. В состав группы входят три музыканта.".into());
         app.set_detail_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
             title: "Огни".into(), artists: "Север".into(), duration: "3:15".into(), ..Default::default()
         }; 8])));
         app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from((0..8).collect::<Vec<i32>>())));
-        ui.window().set_size(PhysicalSize::new(390, 800));
-        ui.show().unwrap();
-        clock.settled_frame(&ui);
+        let populated = clock.settled_frame(&ui);
+        app.set_artist_loading(false);
+        let ready = clock.settled_frame(&ui);
+        assert!(populated.as_bytes()[tracks.clone()] == ready.as_bytes()[tracks]);
         app.set_selection_scope(9);
         app.set_selecting(true);
         let frame = clock.settled_frame(&ui);
@@ -4727,6 +4776,38 @@ mod menu_tests {
             ui.set_playlist_sort(0);
             clock.settled_frame(&ui);
         }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_album_title_uses_the_space_after_the_number() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 920));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(9);
+        app.set_detail(crate::CollectionRow {
+            kind: crate::collections::ALBUM, title: "Album".into(), subtitle: "Artist".into(), ..Default::default()
+        });
+        app.set_detail_related(slint::ModelRc::new(slint::VecModel::from(vec![crate::CollectionRow {
+            kind: crate::collections::ARTIST, title: "Artist".into(), ..Default::default()
+        }])));
+        app.on_collection_matches(|_, _| slint::ModelRc::new(slint::VecModel::from(vec![0])));
+        ui.show().unwrap();
+        let frame = |title: &str| {
+            app.set_detail_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+                title: title.into(), artists: "Artist".into(), ..Default::default()
+            }])));
+            clock.settled_frame(&ui)
+        };
+        let blank = frame("");
+        let titled = frame("EVERLASTING");
+        assert!((600..820).any(|y| {
+            let start = y * 390 + 72;
+            blank.as_slice()[start..start + 45] != titled.as_slice()[start..start + 45]
+        }));
         ui.hide().unwrap();
     }
 

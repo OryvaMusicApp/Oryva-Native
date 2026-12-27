@@ -21,9 +21,13 @@ on:
         type: boolean
         default: true
       android_release:
-        description: Build one signed Oryva release APK for ARM64 and ARMv7
+        description: Build optimized Android APK for ARM64 and ARMv7
         type: boolean
         default: true
+      android_stable:
+        description: Sign Android release with production identity (requires android_release)
+        type: boolean
+        default: false
       authenticated_smoke:
         description: Run read-only account acceptance with configured test credentials
         type: boolean
@@ -180,6 +184,9 @@ jobs:
       - name: Install missing Android SDK tools
         run: |
           missing=()
+          if [[ '${{ inputs.android_stable }}' == 'true' && ! -s "$ANDROID_HOME/platforms/android-36/android.jar" ]]; then
+            missing+=("platforms;android-36")
+          fi
           for tool in d8 aapt2 zipalign apksigner; do
             if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/$tool" ]]; then
               missing+=("build-tools;35.0.0")
@@ -197,7 +204,8 @@ jobs:
         with:
           pattern: lib-*
           path: oryva-prototype/target/android-libs
-      - name: Sign and verify Android release with the pinned Oryva Native certificate
+      - name: Sign and verify isolated Android preview
+        if: ${{ !inputs.android_stable }}
         working-directory: oryva-prototype
         env:
           PREVIEW_KEYSTORE_B64: ${{ secrets.ORYVA_PREVIEW_KEYSTORE_B64 }}
@@ -212,6 +220,26 @@ jobs:
           printf '%s\n' "${PREVIEW_PASSWORD:?Missing preview password}" > "$ORYVA_PREVIEW_SIGNING_DIR/password"
           unset PREVIEW_KEYSTORE_B64 PREVIEW_PASSWORD
           ORYVA_PREVIEW_RELEASE=1 bash scripts/android-preview.sh --package-only
+          cd target/android-release
+          sha256sum -- *.apk > SHA256SUMS
+      - name: Sign and verify Oryva Stable
+        if: inputs.android_stable
+        working-directory: oryva-prototype
+        env:
+          KEYSTORE: ${{ secrets.LANE_ROTATED_KEYSTORE_B64 }}
+          PASSWORD_FILE_CONTENT: ${{ secrets.LANE_ROTATED_KEYSTORE_PASSWORD }}
+          LINEAGE: ${{ secrets.LANE_ROTATED_LINEAGE_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export ORYVA_RELEASE_SIGNING_DIR
+          ORYVA_RELEASE_SIGNING_DIR=$(mktemp -d "$RUNNER_TEMP/oryva-signing.XXXXXX")
+          trap 'rm -rf "$ORYVA_RELEASE_SIGNING_DIR"' EXIT
+          printf '%s' "${KEYSTORE:?Missing release keystore}" | base64 --decode > "$ORYVA_RELEASE_SIGNING_DIR/release.p12"
+          printf '%s' "${LINEAGE:?Missing release lineage}" | base64 --decode > "$ORYVA_RELEASE_SIGNING_DIR/lineage"
+          printf '%s\n' "${PASSWORD_FILE_CONTENT:?Missing release password}" > "$ORYVA_RELEASE_SIGNING_DIR/password"
+          unset KEYSTORE PASSWORD_FILE_CONTENT LINEAGE
+          ORYVA_ANDROID_STABLE=1 ORYVA_PREVIEW_RELEASE=1 bash scripts/android-preview.sh --package-only
           cd target/android-release
           sha256sum -- *.apk > SHA256SUMS
       - name: Upload Android release
@@ -374,8 +402,8 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          ORYVA_NATIVE_TEST_EMAIL: ${{ secrets.ORYVA_NATIVE_TEST_EMAIL }}
-          ORYVA_NATIVE_TEST_PASSWORD: ${{ secrets.ORYVA_NATIVE_TEST_PASSWORD }}
+          ORYVA_NATIVE_TEST_EMAIL: ${{ secrets.ORYVA_NATIVE_TEST_EMAIL || secrets.LANE_NATIVE_TEST_EMAIL }}
+          ORYVA_NATIVE_TEST_PASSWORD: ${{ secrets.ORYVA_NATIVE_TEST_EMAIL && secrets.ORYVA_NATIVE_TEST_PASSWORD || (!secrets.ORYVA_NATIVE_TEST_EMAIL && secrets.LANE_NATIVE_TEST_PASSWORD) || '' }}
           ORYVA_UI_SCENARIO: home-account-smoke
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
@@ -788,6 +816,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+  macos-update-metadata:
+    if: inputs.desktop_release && !inputs.authenticated_smoke
+    needs: rust
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Oryva-Native-release-macOS-*-${{ github.sha }}
+          path: mac-packages
+      - name: Stage both architectures for handoff verification only
+        run: |
+          set -euo pipefail
+          mkdir mac-feed
+          cp mac-packages/*/Oryva-2.0.0-*.zip mac-feed/
+          python3 - <<'PY'
+          import runpy
+          from pathlib import Path
+          package = runpy.run_path("oryva-prototype/scripts/desktop-preview.py")
+          package["electron_manifest"](Path("mac-feed"), "latest-mac.yml",
+              ["Oryva-2.0.0-x64.zip", "Oryva-2.0.0-arm64.zip"])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Oryva-macOS-staging-feed-${{ github.sha }}
+          path: mac-feed/latest-mac.yml
+          if-no-files-found: error
   windows-snap:
     runs-on: windows-2022
     env:

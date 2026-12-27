@@ -155,6 +155,11 @@ pub fn app_version() -> Option<String> {
     control_string("appVersion")
 }
 
+pub fn install_update() -> bool {
+    with_controls(|env, controls| env.call_method(controls, "installUpdate", "()Z", &[])?.z())
+        .unwrap_or(false)
+}
+
 pub fn device_model() -> Option<String> {
     control_string("deviceModel")
 }

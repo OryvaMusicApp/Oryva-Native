@@ -28,11 +28,13 @@ fn access(
             .call_method(
                 &application,
                 "credential",
-                "(Ljava/lang/String;[BZ)[B",
+                "(Ljava/lang/String;[BZZ)[B",
                 &[
                     JValue::Object(&id),
                     JValue::Object(&bytes),
                     JValue::Bool(delete.into()),
+                    JValue::Bool((service == crate::account::VAULT_SERVICE &&
+                        user == crate::account::VAULT_ENTRY).into()),
                 ],
             )?
             .l()?;

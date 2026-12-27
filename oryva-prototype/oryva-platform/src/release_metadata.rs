@@ -18,7 +18,8 @@ const MUR_ALBUMS: [&str; 4] = [
 #[test]
 #[ignore = "public YouTube Music playlist metadata only"]
 fn live_youtube_playlist_tracks() {
-    let id = std::env::var("ORYVA_TEST_PLAYLIST").unwrap();
+    let id = std::env::var("ORYVA_TEST_PLAYLIST")
+        .unwrap_or_else(|_| "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI".into());
     let tracks = Catalog::new().unwrap().youtube_playlist_tracks(&id).unwrap();
     eprintln!("Public playlist: {} tracks", tracks.len());
     assert!(!tracks.is_empty());

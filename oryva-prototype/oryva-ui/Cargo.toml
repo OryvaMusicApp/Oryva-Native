@@ -1,6 +1,6 @@
 [package]
 name = "oryva-ui"
-version = "2.0.0-dev"
+version = "2.0.0"
 description = "Oryva UI prototype: Slint-based native shell"
 publish = false
 edition = "2024"
@@ -82,8 +82,8 @@ tao = "0.38"
 wry = "0.58"
 [target.'cfg(target_os = "linux")'.dependencies]
 glib = "0.22"
-ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
-zbus = "5.19"
+ksni = { version = "0.4.0", default-features = false, features = ["zruntime", "blocking"] }
+zbus = "6.9.0"
 async-channel = "2"
 futures-lite = "2"
 wayland-client = { version = "0.31", features = ["system"] }

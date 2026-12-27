@@ -1,7 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.oryva.nativepreview" android:versionCode="252" android:versionName="2.0.0.252-local">
+    package="app.oryva.nativepreview" android:versionCode="253" android:versionName="2.0.0.253-local">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
@@ -29,5 +30,7 @@
         <service android:name="app.oryva.PlaybackService" android:exported="false"
             android:foregroundServiceType="mediaPlayback"/>
         <receiver android:name="app.oryva.MediaAction" android:exported="false"/>
+        <provider android:name="app.oryva.UpdateProvider" android:authorities="app.oryva.nativepreview.update"
+            android:exported="false" android:grantUriPermissions="true"/>
     </application>
 </manifest>

@@ -128,7 +128,7 @@ mod platform {
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
             vec![self.icon.clone()]
         }
-        fn activate(&mut self, _: i32, _: i32) {
+        fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
             let _ = self.events.send(Action::Open);
         }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -136,7 +136,7 @@ mod platform {
                 .map(|(action, key)| {
                     StandardItem {
                         label: locale::lookup(self.language, key).into(),
-                        activate: Box::new(move |item: &mut Self| {
+                        activate: Box::new(move |item: &mut Self, _| {
                             let _ = item.events.send(action);
                         }),
                         ..Default::default()
@@ -145,11 +145,11 @@ mod platform {
                 })
                 .collect()
         }
-        fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        fn tray_unavailable(&self, _: ksni::Error) -> bool {
             self.online.store(false, Ordering::Release);
             true
         }
-        fn watcher_online(&self) {
+        fn tray_available(&self) {
             self.online.store(true, Ordering::Release);
         }
     }
@@ -194,7 +194,7 @@ mod platform {
                 language = selected;
                 handle.update(|item| item.language = selected);
             }
-            online.load(Ordering::Acquire) && !handle.is_closed()
+            online.load(Ordering::Acquire) && !handle.is_stopped()
         }
     }
 }

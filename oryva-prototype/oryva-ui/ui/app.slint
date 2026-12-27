@@ -1585,7 +1585,11 @@ component PlaylistMenuButton inherits PlaylistToolbarButton {
 }
 
 component TrackListRow inherits Rectangle {
-    private property <bool> separate-artists: root.track.credits.length > 1 && !root.selecting
+    in property <bool> album-row;
+    private property <bool> show-artist: !root.album-row || root.track.only-on-device != ""
+        || root.track.credits.length > 1 || App.detail-related.length != 1
+        || root.track.artists != App.detail-related[0].title;
+    private property <bool> separate-artists: root.show-artist && root.track.credits.length > 1 && !root.selecting
         && root.artist-plays == "" && root.track.only-on-device == "" && root.playlist-marks.artists.length == 0;
     in property <bool> artist-row;
     in property <string> artist-plays;
@@ -1644,8 +1648,8 @@ component TrackListRow inherits Rectangle {
         cross-axis-alignment: center;
         if root.number > 0 && !root.playlist-row && !root.selecting: Text {
             text: root.number;
-            color: #52525b;
-            font-size: 12px;
+            color: root.album-row ? Theme.tertiary : #52525b;
+            font-size: root.album-row ? 14px : 12px;
             width: 30px;
             horizontal-alignment: end;
             vertical-alignment: center;
@@ -1658,7 +1662,7 @@ component TrackListRow inherits Rectangle {
                 horizontal-alignment: end; vertical-alignment: center;
             }
         }
-        CoverArt {
+        if !root.album-row: CoverArt {
             states [ comfortable when root.comfortable-type: { background: Theme.elevated; radius: 12px; } ]
             track-index: root.track.index;
             reveal: root.playlist-row;
@@ -1688,7 +1692,7 @@ component TrackListRow inherits Rectangle {
                     color: root.track.only-on-device != "" ? Theme.tertiary : root.current ? #ff4d4d : Theme.foreground;
                 } ]
             }
-            SourceLine {
+            if root.show-artist: SourceLine {
                 origin: root.track.origin;
                 if Shell.mobile && root.search-smoke-row && root.track.explicit: ExplicitMark {}
                 Text {
@@ -1717,7 +1721,7 @@ component TrackListRow inherits Rectangle {
                 text-color: root.track.only-on-device != "" ? Theme.tertiary : root.current && !root.selecting ? #ff4d4d : Theme.foreground;
             }
             SourceLine {
-                origin: Shell.mobile && root.liked-actions ? TrackOrigin.Unmarked : root.track.origin;
+                origin: root.track.origin;
                 if Shell.mobile && root.liked-actions && root.track.explicit: ExplicitMark {}
                 PlaylistMatchLabel {
                     opacity: root.separate-artists ? 0 : 1;
@@ -1734,6 +1738,7 @@ component TrackListRow inherits Rectangle {
             preferred-width: 180px; min-width: 0px; max-width: 360px;
             horizontal-stretch: 1; overflow: elide; vertical-alignment: center;
         }
+        if root.album-row && !root.selecting && App.cached(root.track.index): CacheBadge {}
         if root.local-actions: Rectangle { width: 24px; }
         if root.mix-row || root.search-smoke-row: Rectangle { width: 24px; }
         if !root.history-row && !root.playlist-row && !root.short-row: Text {
@@ -1854,12 +1859,12 @@ component TrackListRow inherits Rectangle {
         }
     }
     artist-hit := TouchArea {
-        visible: !root.separate-artists;
+        visible: root.show-artist && !root.separate-artists;
         enabled: root.artist-plays == "" && !root.selecting && (root.history-row || root.collection-row
             || root.search-smoke-row || (root.playlist-row && root.track-actions))
             && root.track.artists != "" && root.track.only-on-device == "";
         x: Shell.mobile && root.liked-actions && root.playlist-row ? 72px + (root.track.explicit ? 19px : 0px)
-            : (root.compact ? 60px : root.playlist-row && root.number > 0 ? 132px : root.number > 0 ? 118px : 72px)
+            : (root.album-row ? 50px : root.compact ? 60px : root.playlist-row && root.number > 0 ? 132px : root.number > 0 ? 118px : 72px)
             + (root.artist-row && root.identity < App.artist-downloaded.length && App.artist-downloaded[root.identity] ? (root.compact ? 24px : 32px) : 0px)
             + (root.track.origin == TrackOrigin.Unmarked ? 0px : 18px); y: 33px;
         width: min(artist-hit-label.preferred-width, max(0px, (root.playlist-row ? root.album-x - 12px : parent.width - (root.short-row ? 76px : root.mix-row ? 168px : 138px)) - self.x));
@@ -6591,6 +6596,8 @@ component CollectionSkeleton inherits Rectangle {
 }
 
 component HomeCollection inherits Rectangle {
+    out property <bool> linked-artist: Shell.mobile && !root.mix && App.detail-related.length == 1
+        && App.detail-related[0].kind == 3 && App.detail.subtitle != "";
     in property <length> status-inset;
     property <bool> stacked: Shell.mobile || self.mix;
     property <length> mobile-cover: min(340px, self.width * 0.82);
@@ -6667,6 +6674,11 @@ component HomeCollection inherits Rectangle {
                     text: root.mix ? Language.t("Country Mixes") : App.detail.subtitle != "" ? App.detail.subtitle : App.detail-description;
                     horizontal-alignment: Shell.mobile ? center : left;
                     font-size: Shell.mobile ? 13px : 15px; color: Theme.secondary; overflow: elide;
+                    if root.linked-artist: TouchArea {
+                        accessible-role: button; accessible-label: App.detail-related[0].title;
+                        mouse-cursor: pointer;
+                        clicked => { App.open-collection(App.detail-related[0]); }
+                    }
                 }
                 if root.ready && !Shell.mobile: HorizontalLayout {
                     height: 26px; alignment: Shell.mobile ? center : start;
@@ -6754,6 +6766,7 @@ component HomeCollection inherits Rectangle {
                 position: collection-rows.first + slot; identity: root.positions[self.position];
                 x: 8px; width: parent.width - 16px; y: 8px + self.position * 64px;
                 selectable: !root.daily; track: root.tracks[self.identity];
+                album-row: !root.mix;
                 number: !root.mix && App.detail.kind == 2 ? self.identity + 1 : 0;
                 current: self.track.index == App.now-index; song-card: true; track-actions: true;
                 comfortable-type: true; pointer-cursor: true; collection-row: true; mix-row: root.mix;
@@ -8376,8 +8389,9 @@ component ArtistPage inherits Rectangle {
     property <string> identity: App.detail.id;
     changed identity => { self.expanded = false; self.bio-expanded = false; self.sources-open = false; list.content-y = 0px; }
     property <int> count: App.detail-matches.length;
-    property <length> track-height: (expanded || App.selection-scope == 9 ? count : min(5, count)) * 64px;
-    animate track-height { duration: 280ms; easing: cubic-bezier(0.25, 1, 0.5, 1); }
+    private property <bool> loading-tracks: App.artist-loading && count == 0;
+    property <length> track-height: (loading-tracks ? 5 : expanded || App.selection-scope == 9 ? count : min(5, count)) * 64px;
+    animate track-height { duration: root.loading-tracks || App.reduced-motion ? 0ms : 280ms; easing: cubic-bezier(0.25, 1, 0.5, 1); }
     property <length> inset: self.width < 600px ? 16px : 32px;
     property <length> offset: -list.content-y;
     list := Flickable {
@@ -8519,6 +8533,17 @@ component ArtistPage inherits Rectangle {
         tracks := Rectangle {
             x: root.inset - 8px; width: root.width - 2 * self.x;
             y: status.y + status.height + 66px * root.selecting; height: root.track-height; clip: true;
+            if root.loading-tracks: placeholders := Rectangle {
+                accessible-role: progress-indicator;
+                accessible-label: Language.t("Loading…");
+                property <color> fill: Theme.ink.transparentize(0.92);
+                for fraction[i] in [0.55, 0.72, 0.46, 0.64, 0.52]: Rectangle {
+                    x: 8px; y: i * 64px; width: parent.width - 16px; height: 64px;
+                    Rectangle { x: 0px; width: 48px; height: 48px; border-radius: 6px; background: placeholders.fill; }
+                    Rectangle { x: 60px; y: 15px; width: (parent.width - 60px) * fraction; height: 14px; border-radius: 5px; background: placeholders.fill; }
+                    Rectangle { x: 60px; y: 38px; width: (parent.width - 60px) * 0.36; height: 10px; border-radius: 4px; background: placeholders.fill; }
+                }
+            }
             for position[i] in App.detail-matches: Rectangle {
                 x: 0px; y: i * 64px; width: tracks.width; height: 64px;
                 if self.y < root.track-height && tracks.y + self.y > root.offset - 192px
@@ -9836,9 +9861,9 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if App.collection-page: HomeCollection {
+                if App.collection-page: album-page := HomeCollection {
                     status-inset: root.scroll-top-inset;
-                    if App.detail-related.length > 0: Flickable {
+                    if App.detail-related.length > 0 && !album-page.linked-artist: Flickable {
                         height: 70px; content-width: max(self.width, App.detail-related.length * 216px); content-height: self.height;
                         for release[i] in App.detail-related: CollectionTile {
                             entry: release; list-layout: true; width: 208px; x: i * 216px;

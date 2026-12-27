@@ -10,8 +10,7 @@ use std::{
     time::Duration,
 };
 use zbus::{
-    blocking::connection::Builder,
-    zvariant::{ObjectPath, Value},
+    block_on, connection::Builder, ObjectPath, Variant as Value,
 };
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -167,17 +166,17 @@ fn serve(
         Err(_) => return Ok(()),
     };
     let song = Arc::new(Mutex::new(first.song.clone()));
-    let bus = Builder::session()?
-        .serve_at(PATH, Identity(commands.clone()))?
+    let bus = block_on(Builder::session()
+        .serve_at(PATH, Identity(commands.clone()))
         .serve_at(
             PATH,
             Player {
                 song: song.clone(),
                 commands,
             },
-        )?
-        .name(NAME)?
-        .build()?;
+        )
+        .name(NAME)
+        .build())?;
     let mut image: Option<tempfile::NamedTempFile> = None;
     let mut ready = Some(ready);
     for mut update in std::iter::once(first).chain(rx) {
@@ -202,13 +201,13 @@ fn serve(
             ("Metadata", Value::new(metadata)),
             ("PlaybackStatus", Value::new(status)),
         ]);
-        bus.emit_signal(
+        block_on(bus.emit_signal(
             None::<&str>,
             PATH,
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
             &(PLAYER, changed, Vec::<String>::new()),
-        )?;
+        ))?;
         if let Some(notify) = ready.take() {
             notify();
         }
@@ -350,10 +349,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
 #[test]
 #[ignore = "requires an isolated dbus-run-session"]
 fn desktop_card_round_trip() {
-    use zbus::{
-        blocking::{Connection, Proxy},
-        zvariant::OwnedValue,
-    };
+    use zbus::{Connection, Proxy, OwnedVariant};
     let (send, rx) = mpsc::sync_channel(2);
     let (commands, events) = mpsc::sync_channel(16);
     let (ready, wait) = mpsc::channel();
@@ -370,19 +366,19 @@ fn desktop_card_round_trip() {
     })
     .unwrap();
     wait.recv_timeout(Duration::from_secs(5)).unwrap();
-    let bus = Connection::session().unwrap();
-    let root = Proxy::new(&bus, NAME, PATH, "org.mpris.MediaPlayer2").unwrap();
+    let bus = block_on(Connection::session()).unwrap();
+    let root = block_on(Proxy::new(&bus, NAME, PATH, "org.mpris.MediaPlayer2")).unwrap();
     assert_eq!(
-        root.get_property::<String>("DesktopEntry").unwrap(),
+        block_on(root.get_property::<String>("DesktopEntry")).unwrap(),
         "oryva-native"
     );
-    let player = Proxy::new(&bus, NAME, PATH, PLAYER).unwrap();
+    let player = block_on(Proxy::new(&bus, NAME, PATH, PLAYER)).unwrap();
     assert_eq!(
-        player.get_property::<String>("PlaybackStatus").unwrap(),
+        block_on(player.get_property::<String>("PlaybackStatus")).unwrap(),
         "Playing"
     );
-    let mut data = player
-        .get_property::<HashMap<String, OwnedValue>>("Metadata")
+    let mut data = block_on(player
+        .get_property::<HashMap<String, OwnedVariant>>("Metadata"))
         .unwrap();
     assert_eq!(
         String::try_from(data.remove("xesam:title").unwrap()).unwrap(),
@@ -400,7 +396,7 @@ fn desktop_card_round_trip() {
         ("PlayPause", Command::Toggle),
         ("Next", Command::Next),
     ] {
-        player.call_method(name, &()).unwrap();
+        block_on(player.call_method(name, &())).unwrap();
         assert_eq!(
             events.recv_timeout(Duration::from_secs(2)).unwrap(),
             expected

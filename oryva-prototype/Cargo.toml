@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor-slint-skia", "vendor-slint-core"]
+exclude = ["vendor-slint-skia", "vendor-slint-core", "vendor-slint-winit"]
 members = [
     "oryva-core",
     "oryva-storage",
@@ -22,6 +22,8 @@ tracing = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [patch.crates-io]
+# Slint 1.19.1 pins zbus 5; use the fixed D-Bus client (RUSTSEC-2026-0724).
+i-slint-backend-winit = { path = "vendor-slint-winit" }
 # Slint 1.19.1: route nested touch drags by axis (input.rs, items/flickable.rs).
 i-slint-core = { path = "vendor-slint-core" }
 # Slint 1.19.1 with Android status and tab bar backdrop masks (see draw_backdrop_blur).
