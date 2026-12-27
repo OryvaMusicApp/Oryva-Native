@@ -6,7 +6,7 @@ mod music_search;
 mod artist_catalog;
 pub use artist_catalog::ArtistCatalog;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ArtistStat {
     Plays(f64),
     MonthlyListeners(f64),

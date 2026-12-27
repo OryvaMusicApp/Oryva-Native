@@ -4091,6 +4091,37 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_artist_sheet_opens_selected_artist_and_back_dismisses() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        let opened = Rc::new(RefCell::new(String::new()));
+        app.on_open_collection({ let opened = opened.clone(); move |row| *opened.borrow_mut() = row.id.to_string() });
+        let show = || {
+            app.set_sheet_artists(slint::ModelRc::new(slint::VecModel::from(vec![
+                crate::CollectionRow { id: "a".into(), title: "Main".into(), ..Default::default() },
+                crate::CollectionRow { id: "b".into(), title: "Guest".into(), ..Default::default() },
+            ])));
+            clock.settled_frame(&ui);
+        };
+        ui.show().unwrap();
+        show();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Back.into() });
+        assert_eq!(app.get_sheet_artists().row_count(), 0);
+        assert!(opened.borrow().is_empty());
+        show();
+        click(ui.window(), 190., 677.);
+        assert_eq!(&*opened.borrow(), "a");
+        show();
+        click(ui.window(), 120., 750.);
+        assert_eq!(&*opened.borrow(), "b");
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn mobile_player_artist_portrait_in_fullscreen() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -4312,13 +4343,27 @@ mod menu_tests {
         app.set_detail_tracks(tracks.clone());
         app.set_artist_saved(tracks);
         app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from(vec![0])));
+        app.on_preview_artist({
+            let weak = ui.as_weak();
+            move |index, selected| {
+                assert_eq!(index, 0);
+                let mut artists = crate::collections::player_credits(&song);
+                crate::collections::select_sheet_artist(&mut artists, &selected);
+                weak.unwrap().global::<App>().set_sheet_artists(slint::ModelRc::new(slint::VecModel::from(artists)));
+            }
+        });
         let opened = Rc::new(RefCell::new(Vec::new()));
         app.on_open_collection({ let opened = opened.clone(); move |row| opened.borrow_mut().push(row.title.to_string()) });
         ui.show().unwrap();
         clock.settled_frame(&ui);
         clock.settled_frame(&ui);
-        for (x, y) in [(115.,403.), (180.,403.), (48.,719.), (113.,719.)] {
+        for (x, y, expected) in [(115.,403., "BRANYA"), (180.,403., "MACAN"), (48.,719., "BRANYA"), (113.,719., "MACAN")] {
             click(ui.window(), x, y);
+            clock.settled_frame(&ui);
+            assert_eq!(app.get_sheet_artists().row_data(0).unwrap().title, expected);
+            click(ui.window(), 190., 777.);
+            clock.settled_frame(&ui);
+            assert_eq!(app.get_sheet_artists().row_count(), 0);
         }
         assert_eq!(*opened.borrow(), ["BRANYA", "MACAN", "BRANYA", "MACAN"]);
         ui.hide().unwrap();
@@ -4328,6 +4373,7 @@ mod menu_tests {
     fn mobile_liked_list_shows_track_sources() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
         ui.window().set_size(PhysicalSize::new(390, 900));
         ui.global::<Auth>().set_locked(false);
         let app = ui.global::<App>();
@@ -4352,6 +4398,33 @@ mod menu_tests {
         assert!(cloud.as_slice().iter().zip(plain.as_slice()).any(|(a, b)|
             a.r > 230 && a.g > 95 && a.g < 150 && a.b < 60 && a != b));
         assert!(element.as_bytes() != plain.as_bytes());
+        let y = cloud.as_slice().iter().zip(plain.as_slice()).position(|(a,b)|
+            a.r > 230 && a.g > 95 && a.g < 150 && a.b < 60 && a != b).unwrap() / 390;
+        let queued = Rc::new(Cell::new(0));
+        app.on_enqueue_track({ let count = queued.clone(); move |index, next| {
+            assert_eq!((index, next), (0, false));
+            count.set(count.get() + 1);
+        }});
+        app.on_play_index(|_| panic!("swipe started playback"));
+        let swipe = |distance: f32| {
+            let button = PointerEventButton::Left;
+            let position = LogicalPosition::new(240., y as f32);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            let position = LogicalPosition::new(240. - distance, y as f32);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            let before = queued.get();
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            clock.settled_frame(&ui);
+            before
+        };
+        assert_eq!(swipe(65.), 0);
+        assert_eq!(queued.get(), 0);
+        click(ui.window(), 345., y as f32);
+        assert_eq!(queued.get(), 1);
+        clock.settled_frame(&ui);
+        assert_eq!(swipe(190.), 1);
+        assert_eq!(queued.get(), 2);
         ui.hide().unwrap();
     }
 
@@ -4400,7 +4473,10 @@ mod menu_tests {
         app.set_detail(crate::CollectionRow {
             kind: 3, id: "artist".into(), title: "Север".into(), subtitle: "1,8 млн слушателей".into(), ..Default::default()
         });
-        app.set_artist_sources("Источник: Wikipedia\nCreative Commons BY-SA".into());
+        app.set_artist_sources(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::ArtistSource { title: "Источник: Wikipedia".into(), url: "https://ru.wikipedia.org/wiki/Test".into() },
+            crate::ArtistSource { title: "Creative Commons BY-SA".into(), ..Default::default() },
+        ])));
         ui.window().set_size(PhysicalSize::new(390, 800));
         ui.show().unwrap();
         let empty = clock.settled_frame(&ui);
@@ -4428,6 +4504,12 @@ mod menu_tests {
         app.set_selection_scope(-1);
         app.set_artist_sources_open(true);
         clock.settled_frame(&ui);
+        let opened = Rc::new(Cell::new(false));
+        app.on_open_artist_source({ let opened = opened.clone(); move |url| {
+            opened.set(url == "https://ru.wikipedia.org/wiki/Test");
+        }});
+        click(ui.window(), 150., 400.);
+        assert!(opened.get(), "tap on Wikipedia must open the full source URL");
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Back.into() });
         assert!(!app.get_artist_sources_open() && app.get_page() == 9);
         ui.hide().unwrap();

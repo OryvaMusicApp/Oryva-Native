@@ -151,6 +151,7 @@ export component ChromeButton inherits Rectangle {
     in property <length> icon-size: 18px;
     in property <length> icon-left: (self.width - icon-size) / 2;
     in property <length> radius: 8px;
+    in property <length> plate-inset;
     in property <bool> selected: false;
     in property <bool> enabled: true;
     in property <bool> primary: false;
@@ -180,6 +181,8 @@ export component ChromeButton inherits Rectangle {
     accessible-action-default => { if enabled { root.clicked(); } }
 
     plate := Rectangle {
+        x: root.plate-inset; y: root.plate-inset;
+        width: root.width - 2 * self.x; height: root.height - 2 * self.y;
         transform-scale-x: pointer.pressed ? 0.96 : root.expand-on-hover && root.hovered ? 1.05 : 1;
         transform-scale-y: self.transform-scale-x;
         border-radius: root.radius;
@@ -192,7 +195,7 @@ export component ChromeButton inherits Rectangle {
 
         property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected || root.frost ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : root.idle-icon-opacity;
         for alternate in [false, true]: Image {
-            x: root.icon-left; y: (parent.height - self.height) / 2;
+            x: root.icon-left - root.plate-inset; y: (parent.height - self.height) / 2;
             width: root.icon-size; height: root.icon-size;
             source: alternate ? root.alternate-icon : root.icon;
             colorize: root.preserve-icon-color ? transparent : root.primary ? (Theme.light ? #fff : #000) : root.tint;
@@ -200,7 +203,7 @@ export component ChromeButton inherits Rectangle {
             animate opacity { duration: root.icon-transition; }
         }
         caption-text := Text {
-            x: root.caption-left + (root.show-caption ? 0px : -4px);
+            x: root.caption-left - root.plate-inset + (root.show-caption ? 0px : -4px);
             width: root.nav ? 178px - self.x - 8px : max(0px, parent.width - self.x - 8px);
             text: root.caption;
             color: root.caption-color;

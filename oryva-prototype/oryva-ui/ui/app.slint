@@ -27,6 +27,8 @@ export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, Setti
 // Data structures
 // ---------------------------------------------------------------------------
 
+export struct ArtistSource { title: string, url: string }
+
 export struct CollectionRow {
     artist-origin-id: string,
     apple-artist-link: string,
@@ -274,6 +276,15 @@ export global App {
     in-out property <bool> release-album;
     in-out property <string> now-artists;
     in property <[CollectionRow]> now-credits;
+    in-out property <[CollectionRow]> sheet-artists;
+    callback preview-artist(int, CollectionRow);
+    public function artist-link(index: int, credit: CollectionRow) {
+        if Shell.mobile { self.preview-artist(index, credit); }
+        else {
+            if self.fullscreen-player { self.close-fullscreen(); }
+            self.open-collection(credit);
+        }
+    }
     in-out property <int> now-index: -1;
     in-out property <int> outgoing-cover;
     in-out property <float> crossfade-progress: 1;
@@ -555,7 +566,8 @@ export global App {
     callback expand-discography();
     in property <int> artist-banner;
     in property <int> artist-photo;
-    in property <string> artist-sources;
+    in property <[ArtistSource]> artist-sources;
+    callback open-artist-source(string);
     in-out property <bool> artist-sources-open;
     in-out property <bool> playlist-menu-open;
     in-out property <bool> adding-liked;
@@ -1282,7 +1294,7 @@ component TrackCard inherits Rectangle {
         visible: !App.selecting && root.track.only-on-device == "" && root.track.credits.length > 1;
         x: artist-label.x; y: byline.y; width: artist-label.width; height: byline.height;
         credits: root.track.credits;
-        navigate(credit) => { pending-play.stop(); App.open-collection(credit); }
+        navigate(credit) => { pending-play.stop(); App.artist-link(root.track.index, credit); }
         context-menu(x, y) => { pending-play.stop(); options.open-at(x, y, 0px); }
     }
     Rectangle {
@@ -1524,6 +1536,8 @@ component PlaylistMatchLabel inherits Rectangle {
 
 component PlaylistToolbarButton inherits ChromeButton {
     height: 32px;
+    // Keep the mobile touch target while matching the compact Electron controls.
+    plate-inset: Shell.mobile ? max(0px, (self.height - 36px) / 2) : 0px;
     radius: 10px;
     icon-size: 16px;
     caption-color: self.primary ? (Theme.light ? #fff : #000) : Theme.foreground;
@@ -1534,7 +1548,7 @@ component PlaylistToolbarButton inherits ChromeButton {
 
 component MobileQueueButton inherits PlaylistToolbarButton {
     callback enqueue();
-    width: 44px; height: 44px; icon-size: 19px;
+    width: 44px; height: 44px; icon-size: 16px;
     label: Language.t(feedback.running ? "Added to queue" : "Add to queue");
     icon: @image-url("icons/list-plus.svg"); alternate-icon: @image-url("icons/check.svg");
     show-alternate: feedback.running; idle-icon-opacity: 1;
@@ -1561,7 +1575,7 @@ component PlayAllButton inherits PlaylistToolbarButton {
 }
 
 component MobilePlayButton inherits PlaylistToolbarButton {
-    height: 44px; radius: 12px; primary: true;
+    height: 44px; radius: 9px; primary: true;
     icon: @image-url("icons/play.svg"); label: Language.t("Play all");
     caption: self.label; show-caption: self.width >= self.caption-width + 40px;
     icon-left: (self.width - (self.show-caption ? self.caption-width + 23px : self.icon-size)) / 2;
@@ -1584,7 +1598,60 @@ component PlaylistMenuButton inherits PlaylistToolbarButton {
     }
 }
 
-component TrackListRow inherits Rectangle {
+component QueueSwipe inherits Rectangle {
+    in property <int> queue-index: -1;
+    private property <bool> revealed;
+    changed queue-index => { self.revealed = false; }
+    clip: root.queue-index >= 0;
+    function enqueue() {
+        self.revealed = false;
+        if self.queue-index >= 0 { App.enqueue-track(self.queue-index, false); }
+    }
+    swipe := SwipeGestureHandler {
+        handle-swipe-left: root.queue-index >= 0;
+        handle-swipe-right: root.revealed;
+        property <length> base: root.revealed ? 76px : 0px;
+        property <length> dx: self.pressed-position.x - self.current-position.x;
+        property <bool> horizontal: abs(self.dx) >= 1.25 * abs(self.pressed-position.y - self.current-position.y);
+        property <length> distance: clamp(self.base + self.dx, 0px, self.width);
+        property <length> threshold: clamp(self.width * 0.45, 100px, 160px);
+        property <length> offset: self.swiping && self.horizontal ? self.distance : self.base;
+        animate offset { duration: self.swiping || App.reduced-motion ? 0ms : 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        cancelled => { root.revealed = false; }
+        swiped => {
+            if self.horizontal && self.distance >= self.threshold { root.enqueue(); }
+            else { root.revealed = self.horizontal && self.distance > 38px; }
+        }
+        Rectangle {
+            x: -swipe.offset; width: swipe.width;
+            @children
+        }
+        if root.revealed: TouchArea {
+            x: 0px; width: swipe.width - swipe.offset;
+            clicked => { root.revealed = false; }
+        }
+        if swipe.offset > 0px: Rectangle {
+            x: swipe.width - swipe.offset; width: max(76px, swipe.offset);
+            background: swipe.distance >= swipe.threshold && swipe.swiping ? #15803d : #22c55e;
+            border-top-right-radius: 12px; border-bottom-right-radius: 12px;
+            Image { y: 5px; width: 22px; height: 22px; source: @image-url("icons/add.svg"); colorize: white; }
+            Text {
+                y: 28px; height: 32px; width: parent.width - 6px;
+                text: Language.t("Add to queue"); font-size: 11px; font-weight: 500;
+                wrap: word-wrap; overflow: elide; color: white; horizontal-alignment: center;
+            }
+            if root.revealed: TouchArea {
+                accessible-role: button; accessible-label: Language.t("Add to queue");
+                accessible-action-default => { root.enqueue(); }
+                clicked => { root.enqueue(); }
+            }
+        }
+    }
+}
+
+component TrackListRow inherits QueueSwipe {
+    queue-index: Shell.mobile && !App.selecting && !App.mirroring && self.track.only-on-device == ""
+        && (self.liked-actions || self.track-actions || self.collection-row) ? self.track.index : -1;
     in property <bool> album-row;
     private property <bool> show-artist: !root.album-row || root.track.only-on-device != ""
         || root.track.credits.length > 1 || App.detail-related.length != 1
@@ -1889,7 +1956,7 @@ component TrackListRow inherits Rectangle {
         size: root.playlist-row ? 14px : root.comfortable-type || root.history-row || root.local-actions ? 15px : 12px;
         normal: Theme.secondary;
         credits: root.track.credits;
-        navigate(credit) => { play-single-click.stop(); App.open-collection(credit); }
+        navigate(credit) => { play-single-click.stop(); App.artist-link(root.track.index, credit); }
         context-menu(x, y) => { play-single-click.stop(); options.open-at(x, y, 0px); }
     }
     artist-hit-label := Text { visible: false; text: root.track.artists; font-size: 15px; font-weight: 350; }
@@ -2117,6 +2184,15 @@ component HistoryGroupCard inherits Rectangle {
     }
 }
 
+component SectionExpand inherits PlaylistToolbarButton {
+    in property <bool> expanded;
+    width: 36px; height: 36px;
+    label: Language.t(expanded ? "Show less" : "Show all");
+    icon: @image-url("icons/chevron-up.svg");
+    transform-rotation: expanded ? 0deg : 180deg;
+    animate transform-rotation { duration: 200ms; easing: ease-out; }
+}
+
 component HistoryPage inherits Rectangle {
     in property <length> status-inset;
     Flickable {
@@ -2158,9 +2234,13 @@ component HistoryPage inherits Rectangle {
             }
             if App.history-more || App.history-error != "": HorizontalLayout {
                 padding-top: 18px; alignment: center;
-                ChromeButton {
+                if App.history-error == "": SectionExpand {
+                    enabled: !App.history-loading; label: Language.t("Show more");
+                    clicked => { App.load-more-history(); }
+                }
+                if App.history-error != "": ChromeButton {
                     enabled: !App.history-loading;
-                    label: Language.t(App.history-error != "" ? "Retry" : "Show more");
+                    label: Language.t("Retry");
                     caption: self.label; caption-size: 14px; show-caption: true; icon-size: 0px; caption-left: 16px;
                     width: max(48px, more-label.preferred-width + 32px);
                     more-label := Text { visible: false; text: parent.label; font-size: 14px; }
@@ -3645,8 +3725,7 @@ component PlayerCredits inherits Rectangle {
                     accessible-role: button; accessible-label: credit.title;
                     function navigate() {
                         App.volume-open = false; App.speed-open = false; App.effects-open = false;
-                        if App.fullscreen-player { App.close-fullscreen(); }
-                        App.open-collection(credit);
+                        App.artist-link(-1, credit);
                     }
                     accessible-action-default => { self.navigate(); }
                     keys := FocusScope {
@@ -3971,7 +4050,7 @@ component PlayerActions inherits VerticalLayout {
     PlayerActionItem {
         text: Language.t("Go to artist"); icon: @image-url("icons/artists.svg");
         enabled: App.now-credits.length > 0;
-        clicked => { let credit = App.now-credits[0]; root.dismiss(); App.close-fullscreen(); App.open-collection(credit); }
+        clicked => { let credit = App.now-credits[0]; root.dismiss(); App.artist-link(-1, credit); }
     }
     PlayerActionItem {
         text: Language.t("Add to playlist"); icon: @image-url("icons/list-plus.svg");
@@ -5557,15 +5636,6 @@ component CarouselEdge inherits Rectangle {
     animate opacity { duration: 250ms; easing: ease; }
 }
 
-component SectionExpand inherits PlaylistToolbarButton {
-    in property <bool> expanded;
-    width: 36px; height: 36px;
-    label: Language.t(expanded ? "Show less" : "Show all");
-    icon: @image-url("icons/chevron-up.svg");
-    transform-rotation: expanded ? 0deg : 180deg;
-    animate transform-rotation { duration: 200ms; easing: ease-out; }
-}
-
 component DailyMixSection inherits Rectangle {
     in property <[MixRow]> mixes;
     in property <length> bleed;
@@ -5958,7 +6028,7 @@ component HomeShelfCard inherits Rectangle {
         visible: root.valid-track && root.entry.credits.length > 1;
         x: artist-caption.x; y: artist-caption.y; width: artist-caption.width; height: artist-caption.height;
         credits: root.entry.credits;
-        navigate(credit) => { pending-open.stop(); App.open-collection(credit); }
+        navigate(credit) => { pending-open.stop(); App.artist-link(root.entry.index, credit); }
         context-menu(x, y) => { root.open-track-menu(x, y); }
     }
     if root.busy: Rectangle {
@@ -8444,7 +8514,7 @@ component ArtistPage inherits Rectangle {
                     text: Language.t("In liked songs") + ": " + App.artist-saved.length;
                     font-size: 13px; color: Theme.secondary; height: 18px;
                 }
-                if App.detail-description != "" || App.artist-sources != "": VerticalLayout {
+                if App.detail-description != "" || App.artist-sources.length > 0: VerticalLayout {
                     width: min(560px, info.width); spacing: 2px;
                     bio := Text {
                         text: App.detail-description; wrap: word-wrap; overflow: elide;
@@ -8452,7 +8522,7 @@ component ArtistPage inherits Rectangle {
                         height: root.bio-expanded ? self.preferred-height : min(42px, self.preferred-height);
                         animate height { duration: Shell.mobile && !App.reduced-motion ? 280ms : 0ms; easing: ease-in-out; }
                     }
-                    if bio.preferred-height > 42px || App.artist-sources != "": HorizontalLayout {
+                    if bio.preferred-height > 42px || App.artist-sources.length > 0: HorizontalLayout {
                         height: Shell.mobile ? 30px : 18px; spacing: 18px; alignment: start;
                         if bio.preferred-height > 42px: Text {
                             font-size: 13px; font-weight: 600; vertical-alignment: center;
@@ -8460,7 +8530,7 @@ component ArtistPage inherits Rectangle {
                             color: Theme.foreground;
                             TouchArea { mouse-cursor: pointer; clicked => { root.bio-expanded = !root.bio-expanded; } }
                         }
-                        if App.artist-sources != "": Text {
+                        if App.artist-sources.length > 0: Text {
                             font-size: 12px; vertical-alignment: center;
                             text: Language.t("Sources"); color: Theme.secondary;
                             TouchArea { mouse-cursor: pointer; clicked => { root.sources-open = true; } }
@@ -8641,7 +8711,22 @@ component ArtistPage inherits Rectangle {
             Flickable {
                 x: 18px; y: 56px; width: parent.width - 36px; height: parent.height - 72px;
                 content-width: self.width; content-height: max(self.height, source-text.preferred-height);
-                source-text := Text { y: 0px; width: parent.width; text: App.artist-sources; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
+                source-text := VerticalLayout {
+                    y: 0px; width: parent.width; height: self.preferred-height; spacing: 4px;
+                    for entry in App.artist-sources: Rectangle {
+                        height: max(entry.url != "" ? 44px : 0px, title.preferred-height + 8px);
+                        title := Text {
+                            width: parent.width; text: entry.title + (entry.url != "" ? " ↗" : "");
+                            color: entry.url != "" ? Theme.heading-accent : Theme.secondary;
+                            font-size: 14px; wrap: word-wrap; vertical-alignment: center;
+                        }
+                        if entry.url != "": TouchArea {
+                            accessible-role: button; accessible-label: entry.title;
+                            accessible-action-default => { App.open-artist-source(entry.url); }
+                            mouse-cursor: pointer; clicked => { App.open-artist-source(entry.url); }
+                        }
+                    }
+                }
             }
         }
     }
@@ -9219,6 +9304,82 @@ component OryvaMiniPlayer inherits Rectangle {
     }
 }
 
+component ArtistSheet inherits Rectangle {
+    property <length> displacement;
+    property <bool> entered;
+    init => { root.entered = true; }
+    function dismiss() { App.sheet-artists = []; }
+    function go(artist: CollectionRow) {
+        root.dismiss();
+        if App.fullscreen-player { App.close-fullscreen(); }
+        App.open-collection(artist);
+    }
+    DialogBackdrop { origin: root.absolute-position; }
+    TouchArea { clicked => { root.dismiss(); } }
+    panel := Rectangle {
+        height: min(root.height * 0.9, content.preferred-height + 50px + Shell.bottom-inset);
+        y: root.height - (root.entered ? self.height : 0px) + root.displacement;
+        animate y { duration: App.reduced-motion || drag.pressed ? 0ms : 220ms; easing: ease-out; }
+        background: Theme.elevated;
+        border-top-left-radius: 20px; border-top-right-radius: 20px;
+        TouchArea {}
+        drag := SheetDrag {
+            y: 0px; height: 32px; threshold: 80px; fling-dismiss: true;
+            slide(value) => { root.displacement = value; }
+            commit => { root.dismiss(); }
+        }
+        Flickable {
+            y: 32px; height: parent.height - self.y - Shell.bottom-inset;
+            content-width: self.width; content-height: max(self.height, content.preferred-height + 18px);
+            content := VerticalLayout {
+                x: 18px; y: 0px; width: parent.width - 36px; height: self.preferred-height;
+                for artist[i] in App.sheet-artists: Rectangle {
+                    property <bool> main: i == 0;
+                    height: self.main ? 250px : 60px;
+                    portrait := CoverArt {
+                        x: parent.main ? (parent.width - self.width) / 2 : 6px;
+                        y: parent.main ? 0px : 8px; width: parent.main ? 112px : 44px;
+                        height: self.width; radius: self.width / 2;
+                        cover-slot: artist.cover-slot; background: Theme.hover; reveal: true;
+                        if portrait.missing: Image { source: @image-url("icons/artists.svg"); width: parent.width / 2; height: self.width; colorize: Theme.secondary; }
+                    }
+                    title := Text {
+                        x: parent.main ? 0px : 62px; y: parent.main ? 122px : 8px;
+                        width: parent.width - self.x - (parent.main ? 0px : 24px); height: parent.main ? 26px : 22px;
+                        text: artist.title; font-size: parent.main ? 20px : 15px; font-weight: parent.main ? 650 : 500;
+                        horizontal-alignment: parent.main ? center : left; color: Theme.foreground; overflow: elide;
+                    }
+                    Text {
+                        x: title.x; width: title.width; y: title.y + title.height + 2px; height: 20px;
+                        text: Language.t("In liked songs") + ": " + artist.count;
+                        horizontal-alignment: title.horizontal-alignment; font-size: 13px; color: Theme.secondary; overflow: elide;
+                    }
+                    if i != 0: Image {
+                        x: parent.width - 20px; width: 16px; height: 16px;
+                        source: @image-url("icons/chevron-right.svg"); colorize: Theme.secondary;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer; accessible-role: button; accessible-label: artist.title;
+                        accessible-action-default => { root.go(artist); }
+                        clicked => { root.go(artist); }
+                    }
+                    if i == 0: ChromeButton {
+                        y: 184px; width: parent.width; height: 44px; radius: 11px; primary: true;
+                        label: Language.t("Go to artist"); caption: self.label; caption-size: 15px; caption-weight: 600;
+                        show-caption: true; caption-left: max(10px, (self.width - self.caption-width - 22px) / 2);
+                        icon: @image-url("icons/chevron-right.svg"); icon-size: 16px;
+                        icon-left: min(self.width - 22px, self.caption-left + self.caption-width + 6px);
+                        clicked => { root.go(artist); }
+                    }
+                    if i == 0 && App.sheet-artists.length > 1: Rectangle {
+                        y: 242px; height: 1px; background: Theme.hover;
+                    }
+                }
+            }
+        }
+    }
+}
+
 component MobileAudioSheet inherits Rectangle {
     out property <length> displacement;
     in property <length> available;
@@ -9661,7 +9822,8 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape || (root.mobile && event.text == Key.Back) {
-                if App.favorite-open { App.favorite-open = false; App.find-favorite("", false); }
+                if App.sheet-artists.length > 0 { App.sheet-artists = []; }
+                else if App.favorite-open { App.favorite-open = false; App.find-favorite("", false); }
                 else if FollowList.open { FollowList.close(); }
                 else if App.queue-context-position >= 0 { App.queue-context-position = -1; }
                 else if App.daily-context-mix > 0 { App.daily-context-mix = -1; }
@@ -11567,6 +11729,7 @@ export component MainWindow inherits Window {
             animate x { duration: 120ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
         }
         if FollowList.open && !Auth.locked: FollowDialog { z: 8; }
+        if root.mobile && App.sheet-artists.length > 0 && !Auth.locked: ArtistSheet { z: 10; }
         if Shell.settings-open && !Auth.locked: settings-layer := Rectangle {
             z: self.donations || App.favorite-open ? 8 : 5;
             background: root.mobile ? Theme.canvas : transparent;

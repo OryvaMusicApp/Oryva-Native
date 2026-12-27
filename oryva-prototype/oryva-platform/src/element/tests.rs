@@ -373,15 +373,19 @@ fn mixed_queue_roundtrip_enrichment_and_navigation() {
         id: id.into(),
         ..Default::default()
     });
-    let mut queue = PlaybackQueue::from_selection(tracks.to_vec(), 2).unwrap();
+    let mut tracks = tracks.to_vec();
+    tracks[2].title = "Плачь, детка!".into();
+    let mut queue = PlaybackQueue::from_selection(tracks, 2).unwrap();
     queue.enrich_metadata(&Track {
         id: "el:123".into(),
+        title: "Plach`, Detka!".into(),
         duration_ms: 32000.,
         ..Default::default()
     });
     let bytes = serde_json::to_vec(&queue.snapshot()).unwrap();
     let mut queue = PlaybackQueue::restore(serde_json::from_slice(&bytes).unwrap());
     assert_eq!(queue.current().unwrap().duration_ms, 32000.);
+    assert_eq!(queue.current().unwrap().title, "Плачь, детка!");
     assert_eq!(queue.skip_next(false, false), PlaybackAction::Play);
     assert_eq!(queue.current().unwrap().id, "au:xyz");
     assert_eq!(queue.skip_previous(0., true), PlaybackAction::Play);

@@ -397,6 +397,24 @@ fn artist_card_distinguishes_plays_from_listeners() {
     assert_eq!(artist_stat(&json!({"viewCount":123})), None);
 }
 
+fn artist_description(description: &Value) -> Option<String> {
+    // YouTube shortens visible URLs in runs, but keeps the destination in the endpoint.
+    let mut description = description.clone();
+    if let Some(runs) = description["runs"].as_array_mut() {
+        for run in runs {
+            let Some(label) = run["text"].as_str() else { continue };
+            if !["https://", "http://", "www."].iter().any(|prefix| label.starts_with(prefix)) {
+                continue;
+            }
+            if let Some(url) = run.pointer("/navigationEndpoint/urlEndpoint/url").and_then(Value::as_str)
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://")) {
+                run["text"] = Value::String(url.to_owned());
+            }
+        }
+    }
+    text(&description)
+}
+
 fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)> {
     let header = artist_header(body)?;
     let artist = Artist {
@@ -438,7 +456,7 @@ fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)>
             tracks,
             albums,
             singles,
-            bio: text(&header["description"]),
+            bio: artist_description(&header["description"]),
             monthly_listeners: monthly,
             verified: popular
                 || values(&header["badges"]).iter().any(|b| {
@@ -1002,6 +1020,13 @@ mod tests {
         assert_eq!(shelf_index("Синглы и выпуски"), Some(1));
         assert!(explicit(&json!({"subtitleBadges":[{"musicInlineBadgeRenderer":{
             "icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}]})));
+    }
+
+    #[test]
+    fn artist_credit_uses_complete_link_destination() {
+        let bio = json!({"runs":[{"text":"Wikipedia ("},{"text":"https://ru.wikipedia.org/wiki/Big_Bab...",
+            "navigationEndpoint":{"urlEndpoint":{"url":"https://ru.wikipedia.org/wiki/Big_Baby_Tape"}}},{"text":")"}]});
+        assert_eq!(artist_description(&bio).as_deref(), Some("Wikipedia (https://ru.wikipedia.org/wiki/Big_Baby_Tape)"));
     }
 
     #[test]

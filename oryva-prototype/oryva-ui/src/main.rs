@@ -590,6 +590,7 @@ impl State {
         app.set_now_release_day(Default::default());
         app.set_now_artists("".into());
         app.set_now_credits(Default::default());
+        app.set_sheet_artists(Default::default());
         app.set_library_offset(0.0);
         app.set_now_liked(false);
         app.set_now_origin(TrackOrigin::Unmarked);
@@ -2239,10 +2240,11 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_outgoing_cover(slot.unwrap_or(0));
     }
     app.set_crossfade_progress(fade.unwrap_or(1.));
+    let title = current.map_or("", |track| track.title.as_str());
+    if app.get_now_title() != title { app.set_now_title(title.into()); }
     if artwork_changed {
         state.shown_index = index;
         app.set_now_index(index.map_or(-1, |index| index as i32));
-        app.set_now_title(current.map_or("", |track| track.title.as_str()).into());
         let stored = index.and_then(|i| state.track(i)).cloned();
         state.collections.releases.select(ui, current, stored.as_ref());
         app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
@@ -2254,7 +2256,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             }
         }
         let catalog = state.catalog.clone().filter(|_| current.is_some_and(|t| !t.id.starts_with("local:")));
-        state.collections.load_portraits(catalog, &mut credits, ui.global::<Language>().get_selected() as usize);
+        let n = credits.len().min(3);
+        state.collections.load_portraits(catalog, state.covers.disk.as_ref(), &mut credits[..n], ui.global::<Language>().get_selected() as usize);
         app.set_now_credits(ModelRc::new(VecModel::from(credits)));
         app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
         app.set_now_origin(current.map_or(TrackOrigin::Unmarked, |track| track_origin(&track.id)));

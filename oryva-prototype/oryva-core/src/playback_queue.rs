@@ -172,7 +172,9 @@ impl PlaybackQueue {
             if metadata.duration_ms > 0. { track.duration_ms = metadata.duration_ms; }
             if !metadata.cover_url.is_empty() { track.cover_url.clone_from(&metadata.cover_url); }
             if !metadata.artists.is_empty() { track.artists.clone_from(&metadata.artists); }
-            if !metadata.title.is_empty() { track.title.clone_from(&metadata.title); }
+            if (track.title.is_empty() || track.title == track.id) && !metadata.title.is_empty() {
+                track.title.clone_from(&metadata.title);
+            }
             if metadata.album.is_some() { track.album.clone_from(&metadata.album); }
             if metadata.release_date.is_some() { track.release_date.clone_from(&metadata.release_date); }
         }
