@@ -1,5 +1,46 @@
 # Oryva Native — план миграции на Rust / Slint
 
+### Genius — 27 декабря 2026
+
+- Release 237: подпись, ABI и целостность APK проверены. Белый ресурс LRCLIB найден побайтно в библиотеке из APK и Linux-бинарнике из `oryva-native --which`. Запуск Linux в Weston прошёл. 631 тест прошёл, 47 пропущено; смена цвета внесена после начала тестов. Размытие на физическом Android не проверено.
+- Workspace: 631 тест прошёл, 47 пропущено, включая в числе успешных две проверки Genius на тестовых данных. Android ARM64 release 236: проверены пакет, ABI, сертификат, ZIP и выравнивание. Linux release: `oryva-native --which` указывает на проверенную сборку main, выполнен запуск в Weston. Физический телефон, Windows и macOS не проверены.
+- Общий клиент Native: при открытии текста сетевого трека Genius получает название и основного исполнителя. Страницы проверяются по домену, исполнителю и названию; извлекается только текст из `data-lyrics-container`. Скрипты и медиа страницы не загружаются. Для локальных файлов и офлайн-режима запросы отключены.
+- Обычный текст Genius доступен в выборе источников при успешном совпадении. Сохраняются приоритет синхронизированного текста и ручной выбор. В текущей сети тестовый запрос к Genius получил HTTP 403. Пользователь подтвердил получение текста на телефоне в версии 236.
+- В версии 237 убраны обе ссылки «Genius ↗» и обработчик внешнего поиска. В кнопке и меню выбора текста используются белые логотипы Genius и YouTube Music (Simple Icons), LRCLIB (буквы из favicon сайта), Element и Oryva Flow (символ Oryva). Выбор отмечен полупрозрачным фоном и белой галочкой. Для мобильного профиля верхний отступ перенесён внутрь прокрутки, чтобы содержимое проходило под `MobileGlass`. Основной список настроек сохраняет скругления под поиском.
+
+### Библиотека профиля и уведомления Android — 27 декабря 2026
+
+- При открытии вкладки треков отображаются доступные для публикации любимые записи текущего аккаунта. Поиск по ним работает с первого символа, каталог дополняет список со второго. Идентификаторы проверяются повторно при выборе; локальные файлы и личные сведения о добавлении в библиотеку не публикуются.
+- Область прокрутки начинается ниже закреплённого поиска. Действия выхода и удаления аккаунта собраны в один ряд с раздельными фонами. Сохранены запросы подтверждения и выбор судьбы загрузок.
+- Android: отражённый через Connect плеер не передаётся в системную медиасессию, при переключении снимается карточка локального плеера. Остальные уведомления и управление через интерфейс Connect остаются доступными.
+- Верхние границы прокрутки меню и содержимого настроек скруглены под закреплёнными элементами. Для текущей сессии отображается системное имя Android или марка и модель, на Linux — модель DMI. С версии 235 клиент передаёт только новое поле имени через `X-Device-Name` (UTF-8, base64url, до 64 символов) при авторизованных GET `/v1/me`, `/v1/me/sessions`, `/v1/me/security-capabilities` на `api.oryva.ink`. Если `deviceName` отсутствует, сохраняются платформа, клиент и уточнение одинаковых названий.
+- Рабочая БД `oryva-db`: добавлен nullable `auth_sessions.device_name text`, транзакция завершена. Рабочий `lane-account-api` — 100% на `b82520b1-dde5-4ee3-98f2-f9d803f01e85`; для отката переключить на `29efb088-ccfd-47b1-b535-af0f4cb38426`, столбец совместим. Все пять модулей сверены с проверенной сборкой, привязки и расписание сохранены. На рабочем API проверены HTTP 200 для `email-capabilities` и 401 без входа для `sessions` и `security-capabilities`. Две авторизованные сессии проверены на изолированной копии с PostgreSQL 17.5. Исходные изменения — отдельная локальная копия `oryva-pass-device-name`.
+- Workspace: 629 тестов прошли, 47 пропущены. Реальный телефон, звук на устройствах, синхронизация двух рабочих сессий и CI Linux/Windows/macOS не проверены.
+
+### Профиль и выбор музыки на телефоне — 27 декабря 2026
+
+- На телефоне и ПК карточка профиля стоит сразу под поиском, перед всеми группами. Поиск по профилю и аккаунту ведёт к этой карточке. Дата регистрации размещена перед статистикой. Под профилем используются существующие настройки почты, пароля, устройств, завершения сеансов и удаления аккаунта.
+- По `ProfileMusicPicker.tsx`, `profile.css`, `useSearchTracks.ts`, `useSearchArtists.ts` и `clientCatalog.ts`: убрано повторное вычитание высоты клавиатуры, обновлены размеры окна и строк, задержка поиска 250 мс, раздельный кеш двух вкладок, до 20 результатов. Для телефона задан порядок основного каталога, SoundCloud и Audius; добавлен поиск исполнителей Apple. Сетевые клиенты остаются нативными.
+- В журнале Linux обнаружены отказы YouTube `UNPLAYABLE` без подходящих замен. В подборе по метаданным учтён формат «основной исполнитель, соисполнитель — название (From "фильм")» с допуском до секунды. Воспроизведение конкретной записи и работу на авторизованном телефоне нужно проверять отдельно.
+- Мобильная версия: 627 тестов прошли, 47 пропущены; отдельный сетевой тест `sha` вернул 20 треков и 4 исполнителя. Проверены снимки с тестовыми данными, включая окно 390×510. ARM64 release 233: `aapt2`, `apksigner`, `zipalign` и ZIP проверены в Downloads. В ADB нет устройств; установленная версия, экранная клавиатура и звук на устройстве не проверены. CI не запускался.
+
+### Мобильная шапка плейлистов и диагностика — 26 декабря 2026
+
+- По `EntitySidebar.tsx`, `CollectionPage.tsx` и `PlaylistPage.tsx` изменены мобильные размеры обложки, отступы, текст и расположение действий. В Linux зафиксированы два `UNPLAYABLE`; добавлена диагностика наличия метаданных и количества совпадений при поиске замены. Причина отказа и воспроизведение не подтверждены.
+- Workspace: 624 прошли, 47 пропущены. Linux release и `oryva-native --which` проверены. Android ARM64 release 232: проверены пакет, ABI, подпись (совпадает с 226 и 231), целостность ZIP. Для следующего CI смещение версии увеличено до 9. Устройство отсутствует в ADB: установленная версия, экран, звук и logcat не проверены. CI не запускался.
+
+### Страновые «Топ 25» — 26 декабря 2026
+
+- По `countryMixes.ts` и `vibeLanguages.ts`: чарт из 50 записей (4,5 с), сопоставление по 8 в пределах 9 с, затем английское название страны и локальные запросы для 85 стран. Результаты поиска чередуются по рангу, первые два плейлиста каждого запроса читаются группами по три. До 25 уникальных ID, длительность больше нуля и не более 15 минут. Неполная выдача открывается, в дисковый кеш попадают только полные свежие чарты.
+- Проверка `live_country_ukraine` с публичными источниками: 25 разных ID за 11,78 с с добором через поиск. Используется сопоставление записей Native, идентичность конкретных записей Electron, воспроизведение и другие страны в сети не проверены.
+- Workspace: 624 теста прошли, 47 пропущены. Linux release собран, путь `oryva-native --which` проверен на `main`. Межплатформенный CI не запускался.
+
+### Публичные плейлисты YouTube Music — 26 декабря 2026
+
+- При открытии коллекции Native сначала читает публичный список YouTube Music, как Electron. Если получить непустой список не удалось, остаётся запрос к Oryva. Сохраняются порядок, повторы и видео, недоступные позиции и рекомендации пропускаются. Авторизованные библиотеки и пользовательские серверы обрабатываются по прежним правилам.
+- Сетевая проверка по ID со скриншота: 10 доступных треков из 11, одна строка `GREY_OUT`. Воспроизведение и открытие в авторизованном окне не проверялись.
+- Workspace: 624 теста прошли, 46 пропущены. Linux release собран, `oryva-native --which` указывает на локальную сборку `main`. Межплатформенный CI не запускался.
+
 ### Профиль, обложки и «Волна» — 26 декабря 2026
 
 - Поиск любимой музыки использует те же источники, что вкладки треков и артистов в основном поиске. Пакеты добавляются по мере поступления, проверяются запрос, владелец, вкладка и состояние диалога. Локализованы подсказки и статусы. На запросе `sha` отдельный сетевой тест получил 20 подходящих треков и 4 исполнителя до удаления дублей; профиль не менялся. Workspace: 623 прошли, 45 пропущены. Linux release собран, путь запуска проверен, старый пользовательский процесс не перезапускался.
@@ -3003,6 +3044,44 @@ verified that the snapshot bytes and version survive the ID change.
   rendering, real playback, and compositor minimize/restore separately.
   Promotion still requires Linux, Windows and macOS CI on the exact commit.
 
+### Desktop overlay placement and playback settings — 2026-12-27
+
+- Linux, Windows and macOS share the top edge presets and optional per-account
+  drag location. Save monitor identity and relative coordinates, fall back
+  to the main display on disconnect, and clear the override on preset selection.
+  Settings retains the enable switch without a show/hide button. Desktop playback settings
+  and search omit the double-click selector; existing playback preferences remain.
+- In a Wayland session with DISPLAY, Slint uses XWayland for both windows.
+  `ORYVA_NATIVE_WAYLAND=1` opts out. Native xdg_toplevel leaves placement
+  and stacking to the compositor. Keep portal shortcuts on Wayland sessions.
+- Linux locked workspace tests: 633 passed, 47 ignored. After the test build
+  exceeded the initial memory limit, reran with one job, UI test debug info
+  off and 256 codegen units. Includes placement geometry and settings search.
+- Isolated X11 release check at 1600×960 before removing the preview button:
+  the 380×64 overlay opened at (610,24), moved to (1196,24) and (24,24),
+  reopened at (420,345) after a simulated drag and native move, and reset
+  to (24,24) on reselecting left. The artwork hover icon was also removed;
+  clicking artwork still restores the main window.
+- Rebuilt the Linux release after both removals. `oryva-native --which`
+  resolved to local main. Weston/XWayland `settings-smoke` passed, including
+  overlay open/close and reopening the saved preset and remember preference.
+  Inspected the final Russian overlay settings at 1200×780.
+- Pending: real multi-monitor drag, scale changes, compositor-specific behavior,
+  authenticated account switching and Linux/Windows/macOS CI on the exact commit.
+
+### Android profile music picker — 2026-12-27
+
+- Local version 238: match the playlist dialog's mobile backdrop, panel
+  and heading, with the selected type as subtitle. Collapse the subtitle
+  in a short keyboard viewport. CI run 224 must produce at least 239.
+  Device keyboard and live favorite saving still require verification.
+- Built and verified `Oryva-Native-release-arm64-238.apk` in Downloads:
+  app.oryva.nativepreview, 2.0.0.238-local, arm64-v8a, same preview signer
+  as 237. Badging, signature, ZIP and alignment checks passed. No ADB device.
+- Final locked workspace run: 634 passed, 47 ignored. Inspected Russian
+  fixture snapshots for both tabs at 390×510 and compact mode at 390×360.
+  Software snapshots do not establish device blur or physical keyboard behavior.
+
 ### Android Spotify: web-session login like Electron — 2026-12-22
 
 - Android no longer forces the OAuth PKCE application (`9ec2cf…`). That app
@@ -3095,3 +3174,109 @@ verified that the snapshot bytes and version survive the ID change.
 - Include Music catalog matches for unavailable SoundCloud originals and
   avoid overlapping failure messages on the desktop player. The saved
   source, authenticated playback and real Android output remain unverified.
+
+### Mobile player and playlist scrolling — 2026-12-27
+
+- Mobile fullscreen now has a devices/lyrics/queue footer, track details
+  with live previews, and a bottom action sheet. Player view switches the
+  existing square and full-bleed artwork preference.
+- Playlist artwork scales, blurs and fades with scroll position. Reduced
+  motion disables the artwork effects. Added mobile player interaction
+  coverage and updated the expected artwork bounds.
+- Slint code generation checked separately. ARM64 release 239 passed APK
+  badging, signature, ZIP and alignment checks. Release 238 already included
+  the same native library and DEX. Rust interaction tests, real
+  Android gestures, authenticated actions and rendering remain unverified.
+- ARM64 release 240 uses Oryva theme colors and menu surface, shows queue
+  source and playback device below Now playing, and anchors Connect above
+  the footer. Verified updated library, version, certificate, ZIP integrity
+  and alignment. No ADB device was available for visual or transfer tests.
+- ARM64 release 241 uses the library track sheet and shared settings card
+  styling. Details follow vertical swipes and contain queue, artist portraits
+  with available play counts or labelled monthly audience, and comments.
+  Lyrics remain accessible via the footer. Cover modes interpolate geometry
+  using a stable decoded image. Eight focused tests passed, including partial
+  drag, reversal, menu, transport and artist metadata checks. Package version,
+  signing certificate, alignment and ZIP integrity verified. Android rendering,
+  motion smoothness and live provider metadata still need device verification.
+- Mobile fullscreen uses the Library popup anchored to the top-right button.
+  The popup contains just three player controls and five track actions.
+  The artwork mode preference is now controlled only from the player.
+  ARM64 release 242 keeps fullscreen open during playlist selection, scrolls
+  details with playback controls and expands queue and comments inline.
+  Updated artwork shading, lyrics menu motion, Russian monthly audience labels
+  and mobile track row spacing and highlighting. Twelve focused tests passed,
+  including picker Back, queue reorder, card toggles and both cover modes.
+  Verified package, ARM64 ABI, certificate, ZIP integrity and alignment.
+  Device rendering, motion and authenticated writes remain unverified.
+- ARM64 release 243 anchors the fade to the artwork edge and the actions
+  popup to the unrotated page. Queue preview and expansion share one list
+  with fixed row metrics. Twelve focused tests passed, including menu taps
+  at 320 and 390 logical pixels and reorder in a longer queue. Verified
+  package, ABI, certificate, ZIP and alignment. Android visual checks pending.
+- ARM64 release 244 shares the swipe backdrop across the header and details,
+  keeps sharing in fullscreen, and uses system clipboard feedback on API 33+.
+  Equalizer and speed slide within the actions popup. Local cover blending
+  straddles the automatic queue handoff when upcoming artwork is available.
+  Connect timing is unchanged. Fifteen targeted tests passed, including
+  intermediate swipe pixel samples, popup navigation and timing calculations.
+  Verified package, ABI, certificate, ZIP and alignment. Real Android rendering,
+  clipboard feedback and audio-device transitions remain unverified.
+- Android ARM64 release 245: 29 targeted tests passed; package, preview
+  certificate, ZIP integrity and 16 KiB alignment verified. Device checks
+  remain pending, including system bars, gestures and animated gradient
+  text (software snapshots show only the first gradient stop).
+  Changes: mirrored audio navigation,
+  compact back arrows, a shared popup clip, fullscreen dialog handling,
+  artwork fade overlap at the seek bar and frost behind the like button.
+  Playlist-style mobile headers share scroll blur, including liked and
+  device tracks. Side artwork stays mounted during cover mode changes.
+  Modal backdrops extend under Android system bars. Background account checks
+  run quietly. Track details show a release year and optional localized day
+  from track metadata or a distributor lookup when details are open.
+  The Lobster year uses three artwork-derived gradient stops, with a light
+  fallback for grayscale covers. Reduced motion disables gradient movement.
+  Local artwork blending starts at first audio output and follows submitted
+  audio time. Physical speaker alignment still needs device testing.
+- Android ARM64 release 246 keeps the date card at a fixed height, starts
+  lookups on track selection and caches results for the account session.
+  Catalog, account and local tags supply dates; album fallback is labeled.
+  59 targeted tests passed, 7 ignored. Verified package, signer, ARM64 ABI,
+  ZIP integrity and 16 KiB alignment. Android device and live catalog
+  coverage remain unverified.
+- Android ARM64 release 247: shared scrolling header for device,
+  cached and public playlists, Android audio document import, inline
+  comment focus and gallery attachment, mobile player artist portraits.
+  26 targeted tests passed; authenticated comment check skipped. Package,
+  signer, ZIP integrity and 16 KiB alignment verified. Device keyboard,
+  document selection, photo posting and touch scrolling remain unverified.
+- Android ARM64 release 248: Electron-inspired playlist actions, queue
+  feedback and separate liked-track search. Artist header reveal follows
+  scroll; biography attribution is available under Sources. Selection bar
+  accounts for the mobile status inset. 26 targeted tests passed; checked
+  320/390 px playlist snapshots and artist selection. Verified package,
+  signer, ZIP integrity and alignment. Android gesture smoothness and
+  authenticated playlist changes still require device verification.
+- Android ARM64 249: single-row playback controls, compact selection
+  actions, in-page playlist menu, direct cover picker and larger track
+  targets. Restored search focus and list reordering when grid is selected.
+  26 targeted tests passed. At 320 and 390 px, synthetic pointer and key
+  events exercised More, Back, candidate search and add, sorting, moving
+  a row and restoring the previous sort. Action callbacks were mocked;
+  Android gestures, keyboard and authenticated writes remain unverified.
+  Verified release package, version, ARM64 ABI, signing certificate,
+  ZIP integrity and 16 KiB alignment.
+- Android ARM64 250: fullscreen player menu uses an 84% opaque themed
+  surface and 26 px backdrop blur. 13 targeted tests passed. Verified
+  package, version, ABI, certificate, ZIP integrity and 16 KiB alignment.
+  The visual effect on a physical Android device remains unverified.
+- Android ARM64 251: reduced player menu blur from 26 to 20 px and
+  opacity from 84% to 68%. 13 targeted tests passed. Physical device
+  appearance remains unverified.
+- Android ARM64 252: mobile artist pages keep the selected portrait for
+  the banner and compact header. Player and saved portraits can fill a
+  missing image by artist ID. Light theme uses dark speed and pitch
+  controls, a light details surface during swipes and a library-colored
+  status inset. 22 targeted tests passed; inspected the light speed panel.
+  Verified package, version, ARM64 ABI, signer, ZIP integrity and 16 KiB alignment.
+  Live artist images and physical Android status insets remain unverified.

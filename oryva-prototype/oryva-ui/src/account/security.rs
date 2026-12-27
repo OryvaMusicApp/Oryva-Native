@@ -273,6 +273,8 @@ pub(super) fn apply(auth: &Auth, reply: Reply) {
                     }
                     crate::SessionRow {
                         id: s.id.as_str().into(),
+                        device_model: s.device_name.as_deref().unwrap_or_default()
+                            .trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>().into(),
                         title: title.into(),
                         platform: platform.into(),
                         current: s.current,
@@ -340,6 +342,7 @@ fn panel_controls_require_the_current_owner_and_fresh_capabilities() {
     assert!(rx.try_recv().is_err());
     let row = |id: &str, current| AccountSession {
         id: id.into(), current, platform: Some("linux".into()),
+        device_name: Some("Test PC".into()),
         client_version: Some("2.0.0-dev-native".into()), online: current,
         issued_at: Some("2026-12-19T13:00:00Z".into()),
         last_seen_at: Some("2026-12-19T14:00:00Z".into()),
@@ -353,6 +356,7 @@ fn panel_controls_require_the_current_owner_and_fresh_capabilities() {
     let sessions = auth.get_sessions();
     assert!(sessions.iter().all(|row| row.title.starts_with("Linux · Oryva Native") && !row.title.contains("dev")));
     assert_ne!(sessions.row_data(0).unwrap().title, sessions.row_data(1).unwrap().title);
+    assert_eq!(sessions.row_data(1).unwrap().device_model, "Test PC");
     assert!(!sessions.row_data(1).unwrap().seen_date.is_empty());
     auth.invoke_manage_sessions(current.into());
     auth.invoke_manage_sessions("unknown".into());

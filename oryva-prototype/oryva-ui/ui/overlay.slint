@@ -32,6 +32,8 @@ export component OverlayWindow inherits Window {
     callback close-overlay();
     callback restore-main();
     callback drag-overlay();
+    in-out property <bool> moved-by-user;
+    callback save-location();
     forward-focus: keys;
     public function activate() { keys.focus(); }
 
@@ -77,14 +79,10 @@ export component OverlayWindow inherits Window {
                     if root.artwork.width == 0: Image {
                         width: 14px; height: 14px; source: @image-url("icons/music.svg"); colorize: #ffffff60;
                     }
-                    restore-hit := TouchArea {
+                    TouchArea {
                         mouse-cursor: pointer; clicked => { root.restore-main(); }
                         accessible-role: button; accessible-label: Language.t("Switch to main window");
                         accessible-action-default => { root.restore-main(); }
-                        if restore-hit.has-hover: Rectangle {
-                            background: #00000088;
-                            Image { width: 16px; height: 16px; source: @image-url("icons/maximize.svg"); colorize: white; }
-                        }
                     }
                 }
                 Rectangle {

@@ -118,6 +118,7 @@ impl Discussion {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Ok(Ok(Some((image, bytes)))) => {
+                    panel.set_error("".into());
                     panel.set_preview(crate::profile_media::display(&image));
                     self.photo = Some(bytes);
                     panel.set_attached(true);
@@ -245,7 +246,7 @@ impl Discussion {
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let panel = ui.global::<Comments>();
     let discussion = Rc::new(RefCell::new(Discussion::default()));
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     panel.on_attach({
         let discussion = discussion.clone();
         let weak = ui.as_weak();
@@ -261,10 +262,18 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 panel.set_preview(Default::default());
                 return;
             }
+            #[cfg(target_os = "android")]
+            let Some(activity) = crate::profile_media::PICKER_ACTIVITY.with_borrow(Clone::clone) else {
+                panel.set_error("Could not load or prepare the photo.".into());
+                return;
+            };
             let (send, receive) = mpsc::sync_channel(1);
             panel.set_busy(true);
             d.picker = Some(receive);
             std::thread::spawn(move || {
+                #[cfg(target_os = "android")]
+                let (picked, image) = crate::profile_media::pick_android(activity, 1024);
+                #[cfg(not(target_os = "android"))]
                 let (picked, image) = crate::profile_media::pick_image();
                 let result = if picked {
                     image.and_then(prepare_photo).map(Some).ok_or(())

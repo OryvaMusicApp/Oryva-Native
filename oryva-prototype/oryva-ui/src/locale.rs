@@ -109,6 +109,42 @@ fn release_date(language: usize, raw: &str) -> SharedString {
         .replace("{y}", &day.year().to_string()).into()
 }
 
+pub(super) fn player_release(language: usize, raw: &str) -> (SharedString, SharedString) {
+    use chrono::Datelike;
+    let normalized = raw.trim().split(['T', ' ']).next().unwrap_or_default().replace('/', "-");
+    let raw = normalized.as_str();
+    let empty = (SharedString::default(), SharedString::default());
+    if raw.len() == 4 && raw.parse::<u16>().is_ok_and(|y| y >= 1000) {
+        return (raw.into(), SharedString::default());
+    }
+    if raw.len() == 7 && raw.as_bytes()[4] == b'-'
+        && raw.get(5..).and_then(|s| s.parse::<u8>().ok()).is_some_and(|m| (1..=12).contains(&m)) {
+        return player_release(language, &raw[..4]);
+    }
+    let Ok(day) = raw.parse::<chrono::NaiveDate>() else { return empty };
+    if day.year() < 1000 { return empty; }
+    let year = day.year().to_string();
+    let label = if matches!(COPY.lines().next().unwrap().split('\t').nth(language), Some("ru" | "ru-x-flip")) {
+        let months = ["января", "февраля", "марта", "апреля", "мая", "июня",
+            "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+        format!("{} {}", day.day(), months[day.month0() as usize])
+    } else {
+        release_date(language, raw).split(&year).next().unwrap_or_default()
+            .trim_end_matches([' ', ',']).to_owned()
+    };
+    (year.into(), label.into())
+}
+
+#[test]
+fn player_release_labels() {
+    assert_eq!(player_release(2, "2024-02-29T00:00:00Z"), ("2024".into(), "29 февраля".into()));
+    assert_eq!(player_release(0, "1999-12-05"), ("1999".into(), "Dec 5".into()));
+    assert_eq!(player_release(2, "2001"), ("2001".into(), "".into()));
+    assert_eq!(player_release(2, "2001-09"), ("2001".into(), "".into()));
+    assert_eq!(player_release(2, "2001/09/07 00:00:00"), ("2001".into(), "7 сентября".into()));
+    assert_eq!(player_release(2, "2025-02-29"), Default::default());
+}
+
 fn member_since(language: usize, raw: &str) -> SharedString {
     let date = release_date(language, raw);
     if let Some((head, tail)) = date.split_once(' ') {
@@ -129,6 +165,41 @@ fn profile_stat(language: usize, raw: &str, duration: bool) -> SharedString {
 }
 
 enum Stat { Number, Minutes, Plays }
+
+pub(super) fn artist_stat(language: usize, stat: Option<oryva_platform::catalog::ArtistStat>) -> SharedString {
+    use oryva_platform::catalog::ArtistStat;
+    match stat {
+        Some(ArtistStat::Plays(n)) => artist_plays(language, n),
+        Some(ArtistStat::MonthlyListeners(n)) => {
+            if matches!(COPY.lines().next().unwrap().split('\t').nth(language), Some("ru" | "ru-x-flip")) {
+                for (unit, suffix) in [(1e9, "млрд"), (1e6, "млн"), (1e3, "тыс.")] {
+                    if n >= unit {
+                        let value = ((n / unit * 100.).round() / 100.).to_string().replace('.', ",");
+                        return format!("{value} {suffix} слушателей в месяц").into();
+                    }
+                }
+                let count = n as u64;
+                let noun = match (count % 100, count % 10) {
+                    (11..=14, _) => "слушателей",
+                    (_, 1) => "слушатель",
+                    (_, 2..=4) => "слушателя",
+                    _ => "слушателей",
+                };
+                return format!("{count} {noun} в месяц").into();
+            }
+            let number = format_stat(language, &(n as u64).to_string(), Stat::Number);
+            format!("{}: {number}", lookup(language, "Monthly listeners")).into()
+        }
+        None => SharedString::default(),
+    }
+}
+
+#[test]
+fn monthly_artist_label() {
+    use oryva_platform::catalog::ArtistStat;
+    assert_eq!(artist_stat(2, ArtistStat::monthly("1.87M monthly audience")), "1,87 млн слушателей в месяц");
+    assert_eq!(artist_stat(2, ArtistStat::monthly("22 monthly listeners")), "22 слушателя в месяц");
+}
 
 pub(super) fn artist_plays(language: usize, count: f64) -> SharedString {
     let units = match COPY.lines().next().unwrap().split('\t').nth(language) {

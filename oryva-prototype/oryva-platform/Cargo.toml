@@ -27,6 +27,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 zeroize = { version = "1", features = ["derive"] }
 rand = "0.8"
 regex = "1"
+html5ever = "0.40"
 sha2 = "0.10"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

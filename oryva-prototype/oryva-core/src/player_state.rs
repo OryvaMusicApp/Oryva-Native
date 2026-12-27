@@ -296,11 +296,22 @@ pub struct OverlayPreferences {
     pub topmost: bool,
     pub auto_show: bool,
     pub position: i32,
+    pub remember_position: bool,
+    pub saved_position: Option<OverlayLocation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlayLocation {
+    pub monitor: Option<String>,
+    pub origin: [i32; 2],
+    /// Fractions of the available travel on each axis, in millionths.
+    pub offset: [u32; 2],
 }
 
 impl Default for OverlayPreferences {
     fn default() -> Self {
-        Self { enabled: true, topmost: true, auto_show: false, position: 1 }
+        Self { enabled: true, topmost: true, auto_show: false, position: 1,
+            remember_position: false, saved_position: None }
     }
 }
 

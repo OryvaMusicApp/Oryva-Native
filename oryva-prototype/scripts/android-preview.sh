@@ -40,9 +40,9 @@ elif [[ ${1:-} == --package-only ]]; then
         echo "CI packaging requires release libraries and a numeric run number" >&2
         exit 1
     }
-    # Local releases reached 226 before workflow run 219. Keep this offset
+    # Local releases reached 252 before workflow run 224. Keep this offset
     # stable across runs and fail closed if local numbering overtakes CI again.
-    version_code=$((GITHUB_RUN_NUMBER + 8))
+    version_code=$((GITHUB_RUN_NUMBER + 29))
     local_code=$(sed -nE 's/.*android:versionCode="([0-9]+)".*/\1/p' android/AndroidManifest.xml)
     if [[ ! $local_code =~ ^[0-9]+$ ]] || (( version_code <= local_code )); then
         echo "CI version $version_code must exceed local version $local_code" >&2
@@ -101,7 +101,9 @@ if [[ ${1:-} == --package-only ]]; then
     sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$version_code\"/; s/android:versionName=\"[^\"]+\"/android:versionName=\"2.0.0.$version_code\"/" "$stage/AndroidManifest.xml"
 fi
 "$tools/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"
-"$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" \
+mkdir -p "$stage/assets/licenses"
+cp oryva-ui/assets/fonts/Lobster-OFL.txt "$stage/assets/licenses/"
+"$tools/aapt2" link -I "$sdk/platforms/android-35/android.jar" -A "$stage/assets" \
     --manifest "$stage/AndroidManifest.xml" -o "$stage/base.apk" "$stage/res.zip"
 cd "$stage"
 for abi in "${abis[@]}"; do

@@ -9,6 +9,11 @@ pub fn supported(id: &str) -> bool {
         s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
     };
+    let id = match id.strip_prefix("yt:") {
+        Some(video) if video.contains(':') => return false,
+        Some(video) => video,
+        None => id,
+    };
     match id.split_once(':') {
         Some(("el", _)) => crate::element::track_link(id).is_some(),
         Some(("sc", n)) => (1..=20).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit()),
@@ -62,6 +67,7 @@ impl AccountClient {
         if !supported(track) {
             return Err(Error::InvalidResponse);
         }
+        let track = track.strip_prefix("yt:").unwrap_or(track);
         let mut url = endpoint(LEGACY_API, &["v1", "track-comments", track]);
         if matches!(
             self.session.as_ref().ok_or(Error::Expired)?.backend,
@@ -161,7 +167,7 @@ fn live_comment_routes() {
 
 #[test]
 fn comment_routes_match_supported_track_ids_only() {
-    for id in ["ABCDEFGHI_1", "sc:1", "au:abc-123", "el:42"] {
+    for id in ["ABCDEFGHI_1", "yt:ABCDEFGHI_1", "sc:1", "au:abc-123", "el:42"] {
         assert!(supported(id));
     }
     for id in [
@@ -173,6 +179,8 @@ fn comment_routes_match_supported_track_ids_only() {
         "au:x/y",
         "el:0", "el:01", "el:1/2", "el_artist:7",
         "local:abc",
+        "yt:sc:1",
+        "yt:yt:ABCDEFGHI_1",
     ] {
         assert!(!supported(id));
     }

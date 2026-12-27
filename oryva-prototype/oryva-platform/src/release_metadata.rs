@@ -1,6 +1,6 @@
 //! Public Music release shelves and distributor dates, independent of login.
 use super::{cover, explicit, linked_artist, search_item, text, values};
-use crate::catalog::{Catalog, ORYVA_API, read_json, send, valid_id};
+use crate::catalog::{ArtistStat, Catalog, ORYVA_API, read_json, send, valid_id};
 use oryva_core::catalog::{
     Album, AlbumCredit, AlbumDetails, ApiTrack, Artist, ArtistCredit, ArtistDetails, ArtistRelease,
     DetailKind, Details, SearchResult,
@@ -14,6 +14,38 @@ type Shelves = [Vec<ArtistRelease>; 2];
 const MUR_ALBUMS: [&str; 4] = [
     "MPREb_EcjgDBnP6g2", "MPREb_2LjSNdCBqcd", "MPREb_s2NHbPlCMzt", "MPREb_8SljicktkFd",
 ];
+
+#[test]
+#[ignore = "public YouTube Music playlist metadata only"]
+fn live_youtube_playlist_tracks() {
+    let id = std::env::var("ORYVA_TEST_PLAYLIST").unwrap();
+    let tracks = Catalog::new().unwrap().youtube_playlist_tracks(&id).unwrap();
+    eprintln!("Public playlist: {} tracks", tracks.len());
+    assert!(!tracks.is_empty());
+}
+
+#[test]
+fn youtube_playlist_keeps_videos_and_order() {
+    let item = json!({"musicResponsiveListItemRenderer":{
+        "playlistItemData":{"videoId":"abcdefghijk"},
+        "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"}]}}}],
+        "navigationEndpoint":{"watchEndpoint":{"videoId":"abcdefghijk",
+            "watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"musicVideoType":"MUSIC_VIDEO_TYPE_UGC"}}}}
+    }});
+    let mut hidden = item.clone();
+    hidden["musicResponsiveListItemRenderer"]["isPlayable"] = false.into();
+    let body = json!({"contents":{"twoColumnBrowseResultsRenderer":{"secondaryContents":{
+        "sectionListRenderer":{"contents":[{"musicPlaylistShelfRenderer":{"contents":[item, hidden],
+            "continuations":[{"nextContinuationData":{"continuation":"next"}}]}},
+            {"musicShelfRenderer":{"contents":[item]}}]}}}}});
+    let mut tracks = Vec::new();
+    assert_eq!(playlist_page(&body, &mut tracks), Some(Some("next".into())));
+    assert_eq!(tracks.len(), 1);
+    let more = json!({"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[item]}}]});
+    assert_eq!(playlist_page(&more, &mut tracks), Some(None));
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[1].id, "abcdefghijk");
+}
 
 #[test]
 fn artist_alias_and_continuation() {
@@ -112,6 +144,7 @@ fn sc_album(id: u64, raw: &Value) -> Option<AlbumDetails> {
                     explicit: None,
                     music_video_type: None,
                     catalog_unavailable: None,
+                    release_date: row["release_date"].as_str().map(str::to_owned),
                 },
                 viewer: None,
                 kind: None,
@@ -320,15 +353,51 @@ fn artist_tracks(shelf: &Value, artist: &Artist) -> Vec<ApiTrack> {
         .collect()
 }
 
-fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)> {
-    let header = [
+fn artist_header(body: &Value) -> Option<&Value> {
+    [
         "musicImmersiveHeaderRenderer",
         "musicVisualHeaderRenderer",
         "musicHeaderRenderer",
         "musicResponsiveHeaderRenderer",
     ]
     .iter()
-    .find_map(|key| body["header"].get(key))?;
+    .find_map(|key| body["header"].get(key))
+}
+
+impl ArtistStat {
+    pub fn monthly(label: &str) -> Option<Self> {
+        let label = catalog_count(label);
+        label.parse::<f64>().ok().or_else(|| compact_count(&label))
+            .filter(|n| n.is_finite() && *n >= 0.).map(Self::MonthlyListeners)
+    }
+}
+
+fn artist_stat(header: &Value) -> Option<ArtistStat> {
+    let count = |field: &Value| {
+        field.as_f64().or_else(|| {
+            let raw = field.as_str().map(str::to_owned).or_else(|| text(field))?;
+            let label = catalog_count(&raw);
+            label.parse().ok().or_else(|| compact_count(&label))
+        }).filter(|v| v.is_finite() && *v >= 0.)
+    };
+    ["totalPlayCount", "playCount"].iter().find_map(|key| count(&header[*key]))
+        .map(ArtistStat::Plays)
+        .or_else(|| count(&header["monthlyListenerCount"]).map(ArtistStat::MonthlyListeners))
+        .or_else(|| text(&header["subtitle"]).filter(|s| s.contains("monthly listeners") || s.contains("monthly audience"))
+            .and_then(|s| ArtistStat::monthly(&s)))
+}
+
+#[test]
+fn artist_card_distinguishes_plays_from_listeners() {
+    let mut header = json!({"monthlyListenerCount":{"simpleText":"1,2 млн слушателей в месяц"}});
+    assert_eq!(artist_stat(&header), Some(ArtistStat::MonthlyListeners(1_200_000.)));
+    header["playCount"] = json!(98765);
+    assert_eq!(artist_stat(&header), Some(ArtistStat::Plays(98765.)));
+    assert_eq!(artist_stat(&json!({"viewCount":123})), None);
+}
+
+fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)> {
+    let header = artist_header(body)?;
     let artist = Artist {
         id: id.into(),
         name: text(&header["title"])?,
@@ -389,7 +458,7 @@ fn artist_page(id: &str, body: &Value) -> Option<(ArtistDetails, Option<Value>)>
 fn description_day(description: &str) -> Option<String> {
     description.lines().find_map(|line| {
         let (label, day) = line.split_once(':')?;
-        (label.eq_ignore_ascii_case("Released on") && day.trim().len() == 10)
+        (label.trim().eq_ignore_ascii_case("Released on") && day.trim().len() == 10)
             .then(|| day.trim().to_owned())
     })
 }
@@ -500,7 +569,51 @@ fn distributor_date(body: &Value) -> Option<String> {
     date
 }
 
+fn playlist_page(body: &Value, tracks: &mut Vec<oryva_core::catalog::Track>) -> Option<Option<String>> {
+    let contents = &body["contents"];
+    let two = &contents["twoColumnBrowseResultsRenderer"]["secondaryContents"];
+    let single = &contents["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"];
+    let shelf = [two, single].into_iter()
+        .flat_map(|column| values(&column["sectionListRenderer"]["contents"]))
+        .find_map(|section| section.get("musicPlaylistShelfRenderer"))
+        .or_else(|| body.pointer("/continuationContents/musicPlaylistShelfContinuation"))
+        .or_else(|| body.pointer("/continuationContents/musicShelfContinuation"))
+        .or_else(|| values(&body["onResponseReceivedActions"]).iter()
+            .find_map(|action| action.get("appendContinuationItemsAction")))?;
+    let rows = shelf.get("contents").or_else(|| shelf.get("continuationItems"))?.as_array()?;
+    for item in rows {
+        let row = &item["musicResponsiveListItemRenderer"];
+        if row["musicItemRendererDisplayPolicy"] == "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
+            || row["isPlayable"] == false { continue; }
+        // A user playlist may deliberately include videos and repeated tracks.
+        if let Some(SearchResult::Track { track, .. }) = super::parse_music_item(row, false, false, true) {
+            tracks.push(track);
+        }
+    }
+    Some(continuation(shelf))
+}
+
 impl Catalog {
+    pub fn youtube_playlist_tracks(&self, id: &str) -> Option<Vec<oryva_core::client_track::Track>> {
+        if self.oryva.as_str().trim_end_matches('/') != ORYVA_API || !valid_id(id) || id.len() > 200
+            || !["VL", "PL", "RD", "OLAK5uy_"].iter().any(|prefix| id.starts_with(prefix)) {
+            return None;
+        }
+        let browse = if id.starts_with("VL") { id.to_owned() } else { format!("VL{id}") };
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut body = self.public_browse(&browse).or_else(|_| self.vibe_music("browse",
+            json!({"browseId": browse, "context": super::music_context()}), deadline)).ok()?;
+        let mut tracks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(token) = playlist_page(&body, &mut tracks)? {
+            if seen.len() >= 100 || !seen.insert(token.clone()) { return None; }
+            body = self.vibe_music("browse", json!({
+                "continuation": token, "context": super::music_context()
+            }), deadline).ok()?;
+        }
+        (!tracks.is_empty()).then(|| tracks.into_iter().map(|track| self.oryva_track(track)).collect())
+    }
+
     pub(in crate::catalog) fn soundcloud_album(&self, id: u64) -> Result<Details, String> {
         sc_album(id, &self.soundcloud.album(id)?)
             .map(Details::Album)
@@ -573,13 +686,18 @@ impl Catalog {
 
     /// Fetch only the artist header, without expanding songs or release shelves.
     pub fn artist_image(&self, id: &str) -> Option<String> {
+        self.artist_preview(id).0
+    }
+
+    pub fn artist_preview(&self, id: &str) -> (Option<String>, Option<ArtistStat>) {
         if let Some(user) = id.strip_prefix("sc_user_") {
-            return self.soundcloud.artist_image(user.parse().ok()?);
+            return (user.parse().ok().and_then(|id| self.soundcloud.artist_image(id)), None);
         }
-        if !id.starts_with("UC") || !valid_id(id) || id.len() > 64 { return None; }
-        let body = self.browse_release(id).ok()?;
-        let (page, _) = artist_page(id, &body)?;
-        Some(self.media_url(&page.artist.cover?.url))
+        if !id.starts_with("UC") || !valid_id(id) || id.len() > 64 { return (None, None); }
+        let Ok(body) = self.browse_release(id) else { return (None, None) };
+        let Some(header) = artist_header(&body) else { return (None, None) };
+        let avatar = cover(&header["thumbnail"]).or_else(|| cover(&header["foregroundThumbnail"]));
+        (avatar.map(|c| self.media_url(&c.url)), artist_stat(header))
     }
 
     fn next_music_page(&self, token: &str) -> Result<Value, String> {

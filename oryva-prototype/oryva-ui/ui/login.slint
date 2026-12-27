@@ -12,6 +12,7 @@ export struct PrivacyOption {
 export enum AuthStep { Login, Register, Profile, Verify, Code, NewPassword, RestoreAccount }
 
 export struct SessionRow {
+    device-model: string,
     id: string, title: string, platform: string, current: bool, online: bool,
     time: string, seen-date: string, seen-time: string,
 }

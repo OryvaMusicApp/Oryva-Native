@@ -389,12 +389,35 @@ fn selectable_track(t: &oryva_core::client_track::Track) -> bool {
         && t.only_on_device.is_none() && t.duration_ms > 0.0 && t.duration_ms.is_finite()
 }
 
+fn liked_matches<'a>(
+    tracks: impl Iterator<Item = (usize, &'a oryva_core::client_track::Track)>,
+    query: &str,
+) -> impl Iterator<Item = (usize, &'a oryva_core::client_track::Track)> {
+    let filter = crate::track_search::Query::new(query);
+    let mut seen = std::collections::HashSet::new();
+    tracks.filter(move |&(_, t)| selectable_track(t) && filter.matches(t) && seen.insert(t.id.as_str()))
+}
+
+#[test]
+fn profile_starts_with_shareable_likes_and_matches_the_first_character() {
+    use oryva_core::client_track::Track;
+    let song = Track { id: "yt:song".into(), title: "Звёзды".into(), artists: "Singer".into(),
+        duration_ms: 144000., ..Default::default() };
+    let tracks = [song.clone(), song.clone(), Track { id: "local:file".into(), ..song.clone() },
+        Track { id: "other".into(), title: "Rain".into(), ..song }];
+    let indices = |q: &str| liked_matches(tracks.iter().enumerate(), q).map(|(i, _)| i).collect::<Vec<_>>();
+    assert_eq!(indices(""), [0, 3]);
+    assert_eq!(indices("з"), [0]);
+    assert_eq!(indices("SINGER rain"), [3]);
+    assert!(indices("missing").is_empty());
+}
+
 #[test]
 #[ignore = "public profile picker search; requires network access"]
 fn live_profile_picker_sha() {
     let catalog = oryva_platform::catalog::Catalog::new().unwrap();
     for artists in [false, true] {
-        let batches = crate::remote::profile_music_search(catalog.clone(), "sha".into(), artists);
+        let batches = crate::remote::profile_music_search(catalog.clone(), "sha".into(), artists, true);
         let mut count = 0;
         let mut complete = false;
         for batch in batches {
@@ -412,33 +435,81 @@ fn live_profile_picker_sha() {
 fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     use oryva_core::catalog::SearchResult;
     use serde_json::json;
+    #[derive(Clone)]
+    enum Choice {
+        Liked(usize, String),
+        Catalog(serde_json::Value),
+    }
     let app = ui.global::<App>();
     let generation = Rc::new(std::cell::Cell::new(0u64));
     let choices = Rc::new(RefCell::new(Vec::new()));
+    type Cached = (String, String, Vec<CollectionRow>, Vec<(String, Choice)>);
+    let cache: Rc<RefCell<[Option<Cached>; 2]>> = Default::default();
+    let last = cache.clone();
     let (tx, rx) = mpsc::channel();
     let weak = ui.as_weak();
     let model = state.clone();
     let request = generation.clone();
     let pending = choices.clone();
-    app.on_find_favorite(move |query| {
+    app.on_find_favorite(move |query, online| {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         let id = request.get() + 1;
         request.set(id);
         pending.borrow_mut().clear();
-        app.set_favorite_results(ModelRc::default());
-        app.set_favorite_status("Enter at least two characters to search.".into());
+        app.set_favorite_status("".into());
+        if !app.get_favorite_open() || ui.global::<Auth>().get_locked() {
+            *last.borrow_mut() = Default::default();
+            app.set_favorite_results(ModelRc::default());
+            return;
+        }
         let query: String = query.trim().chars().take(200).collect();
         let state = model.borrow();
-        let (Some(owner), Some(catalog)) = (state.desktop.account_owner(), state.catalog.clone()) else { return };
-        if query.chars().count() < 2 || ui.global::<Auth>().get_locked() { return; }
-        let (weak, tx, owner) = (weak.clone(), tx.clone(), owner.to_owned());
-        app.set_favorite_status("Searching…".into());
+        let Some(owner) = state.desktop.account_owner() else {
+            app.set_favorite_results(ModelRc::default());
+            return;
+        };
         let artists = app.get_favorite_artists();
-        let batches = crate::remote::profile_music_search(catalog, query, artists);
+        let mut rows = Vec::new();
+        if !artists {
+            let mut values = pending.borrow_mut();
+            let tracks = state.liked_rows().filter_map(|i| Some((i, state.track(i)?)));
+            for (index, t) in liked_matches(tracks, &query) {
+                values.push((owner.to_owned(), Choice::Liked(index, t.id.clone())));
+                rows.push(CollectionRow {
+                    id: t.id.as_str().into(), title: t.title.as_str().into(), subtitle: t.artists.as_str().into(),
+                    cover_slot: state.track_cover_slots.row_data(index).unwrap_or_default(), ..Default::default()
+                });
+            }
+        }
+        if ui.get_mobile() && let Some((viewer, text, cached, values)) = &last.borrow()[artists as usize]
+            && viewer == owner && text == &query {
+            for (row, value) in cached.iter().zip(values) {
+                if !rows.iter().any(|saved| saved.id == row.id) {
+                    rows.push(row.clone());
+                    pending.borrow_mut().push(value.clone());
+                }
+            }
+            app.set_favorite_results(ModelRc::new(VecModel::from(rows)));
+            return;
+        }
+        let empty = rows.is_empty();
+        app.set_favorite_results(ModelRc::new(VecModel::from(rows)));
+        if query.encode_utf16().count() < 2 {
+            if empty { app.set_favorite_status("Enter at least two characters to search.".into()); }
+            return;
+        }
+        if empty { app.set_favorite_status("Searching…".into()); }
+        if !online { return; }
+        let Some(catalog) = state.catalog.clone() else {
+            if empty { app.set_favorite_status("Search is unavailable. Try another query or try again later.".into()); }
+            return;
+        };
+        let (weak, tx, owner) = (weak.clone(), tx.clone(), owner.to_owned());
+        let batches = crate::remote::profile_music_search(catalog, query.clone(), artists, ui.get_mobile());
         std::thread::spawn(move || {
             for batch in batches {
-                if tx.send((id, owner.clone(), artists, batch)).is_err() { break; }
+                if tx.send((id, owner.clone(), artists, query.clone(), batch)).is_err() { break; }
                 if weak.upgrade_in_event_loop(|ui| ui.global::<App>().invoke_favorites_ready()).is_err() { break; }
             }
         });
@@ -450,7 +521,7 @@ fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
         let mut state = model.borrow_mut();
-        for (id, owner, artists, batch) in rx.try_iter() {
+        for (id, owner, artists, query, batch) in rx.try_iter() {
             if generation.get() != id || !app.get_favorite_open() || artists != app.get_favorite_artists()
                 || ui.global::<Auth>().get_locked()
                 || state.desktop.account_owner() != Some(&owner) { continue; }
@@ -461,20 +532,23 @@ fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
                 SearchResult::Artist(a) if artists && !a.id.is_empty() => Some(a), _ => None,
             }) {
                 if rows.len() >= 20 { break; }
-                if values.iter().any(|(_, patch): &(String, serde_json::Value)| patch["artist"]["id"] == artist.id) { continue; }
+                if rows.iter().any(|row| row.id.as_str() == artist.id) { continue; }
                 let cover = artist.cover.map(|c| c.url).unwrap_or_default();
-                values.push((owner.clone(), json!({"artist":{"id":artist.id,"name":artist.name,"coverUrl":cover},"tracks":[]})));
-                rows.push(CollectionRow { title: artist.name.into(), kind: collections::ARTIST,
+                values.push((owner.clone(), Choice::Catalog(json!({"artist":{"id":artist.id,"name":artist.name,"coverUrl":cover},"tracks":[]}))));
+                rows.push(CollectionRow { id: artist.id.into(), title: artist.name.into(), kind: collections::ARTIST,
                     cover_slot: state.register_cover(&cover), ..Default::default() });
             }
             for t in batch.tracks.into_iter().filter(|t| !artists && selectable_track(t)) {
-                if rows.len() >= 20 { break; }
-                if values.iter().any(|(_, patch)| patch["tracks"][0]["id"] == t.id) { continue; }
-                values.push((owner.clone(), json!({"artist":null,"tracks":[t]})));
-                rows.push(CollectionRow { title: t.title.into(), subtitle: t.artists.into(),
+                if rows.len() - before >= 20 { break; }
+                if rows.iter().any(|row| row.id.as_str() == t.id) { continue; }
+                values.push((owner.clone(), Choice::Catalog(json!({"artist":null,"tracks":[t]}))));
+                rows.push(CollectionRow { id: t.id.into(), title: t.title.into(), subtitle: t.artists.into(),
                     cover_slot: state.register_cover(&t.cover_url), ..Default::default() });
             }
             if rows.len() > before {
+                if ui.get_mobile() && batch.complete {
+                    cache.borrow_mut()[artists as usize] = Some((owner, query, rows[before..].to_vec(), values[before..].to_vec()));
+                }
                 app.set_favorite_status("".into());
                 app.set_favorite_results(ModelRc::new(VecModel::from(rows)));
             } else if rows.is_empty() && batch.complete {
@@ -495,7 +569,22 @@ fn install_picker(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         let patch = if index == -1 { json!({"artist":null,"tracks":[]}) } else {
             let Some((viewer, patch)) = choices.borrow().get(index as usize).cloned() else { return };
             if viewer != owner { return; }
-            patch
+            let card = ui.global::<App>().get_account_profile();
+            if card.tracks.row_count() > 0 || !card.artist.id.is_empty() { return; }
+            match patch {
+                Choice::Catalog(patch) => patch,
+                Choice::Liked(index, id) => {
+                    let Some(track) = state.track(index).filter(|t| t.id == id && selectable_track(t)) else { return };
+                    let mut public = track.clone();
+                    public.playlist_item_id = None;
+                    public.playlist_added_at = None;
+                    public.liked_at = None;
+                    public.queued_by_user = None;
+                    public.recommended = None;
+                    public.play_count = 0.;
+                    json!({"artist":null,"tracks":[public]})
+                }
+            }
         };
         account::begin(&auth, commands, account::Command::SaveMusic(owner.into(), patch), "Saving…");
     });

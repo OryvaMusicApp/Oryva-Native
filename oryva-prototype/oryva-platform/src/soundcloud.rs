@@ -82,6 +82,7 @@ struct Stream {
 
 #[derive(Deserialize)]
 struct SearchTrack {
+    release_date: Option<String>,
     #[serde(flatten)]
     audio: Track,
     title: String,
@@ -116,6 +117,7 @@ impl SearchTrack {
             Url::parse(url).is_ok_and(|url| allowed(&url))).unwrap_or_default();
         Some(oryva_core::client_track::Track {
             id: format!("sc:{}", self.audio.id), title: self.title, artists: name.clone(),
+            release_date: self.release_date,
             artist_id: Some(artist_id.clone()), artist_list: Some(credits),
             cover_url, duration_ms: duration as f64, play_count: self.playback_count.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or_default(),
             ..Default::default()
@@ -411,6 +413,35 @@ impl SoundCloud {
         }
         if !response.status().is_success() { return Err(format!("SoundCloud catalog HTTP {}", response.status())); }
         serde_json::from_str(&bounded_text(response, MAX_JSON)?).map_err(|_| "Invalid SoundCloud catalog response".into())
+    }
+
+    pub(crate) fn profile_link(&self, query: &str) -> Option<serde_json::Value> {
+        let mut link = Url::parse(query).ok()?;
+        if !public_https(&link) || !matches!(link.host_str()?, "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" | "on.soundcloud.com") {
+            return None;
+        }
+        link.set_query(None);
+        link.set_fragment(None);
+        let mut url = api_url("/resolve")?;
+        url.query_pairs_mut().append_pair("url", link.as_str());
+        let row: serde_json::Value = self.catalog_json(url, Instant::now() + RESOLVE_BUDGET, &AtomicBool::new(false))
+            .unwrap_or_default();
+        Some(if row["sharing"] == "private" { serde_json::Value::Null } else { row })
+    }
+
+    pub(crate) fn profile_track(row: serde_json::Value) -> Option<oryva_core::client_track::Track> {
+        if row["kind"] != "track" { return None; }
+        serde_json::from_value::<SearchTrack>(row).ok()?.into_client()
+    }
+
+    pub(crate) fn profile_artist(row: serde_json::Value) -> Option<oryva_core::catalog::Artist> {
+        if row["kind"] != "user" { return None; }
+        let user: SearchUser = serde_json::from_value(row).ok()?;
+        let cover = user.avatar_url.filter(|s| Url::parse(s).is_ok_and(|url| allowed(&url)))
+            .map(|url| oryva_core::catalog::Cover { url, width: 0., height: 0., fallback_url: None });
+        Some(oryva_core::catalog::Artist {
+            id: format!("sc_user_{}", user.id), name: user.username.or(user.full_name)?, cover,
+        })
     }
 
     pub(crate) fn artist_image(&self, user: u64) -> Option<String> {

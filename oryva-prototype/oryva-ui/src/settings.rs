@@ -67,6 +67,39 @@ pub(super) fn connect_device() -> ConnectDevice {
     connect_device_for(std::env::consts::OS)
 }
 
+// Only the display label, never a serial number or hardware identifier.
+fn account_model() -> String {
+    #[cfg(target_os = "android")]
+    let name = crate::android_media::device_model().unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let name = {
+        let field = |key: &str| std::fs::read_to_string(format!("/sys/class/dmi/id/{key}")).ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !matches!(s.to_ascii_lowercase().as_str(), "" | "none" | "default string"
+                | "system product name" | "system manufacturer" | "to be filled by o.e.m."));
+        let model = field("product_name").or_else(|| field("board_name")).unwrap_or_default();
+        match field("sys_vendor") {
+            Some(brand) if !model.is_empty() && !model.to_lowercase().starts_with(&brand.to_lowercase()) =>
+                format!("{brand} {model}"),
+            _ => model,
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.model"])
+        .output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    let name = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("reg.exe").creation_flags(0x08000000)
+            .args(["query", r"HKLM\HARDWARE\DESCRIPTION\System\BIOS", "/v", "SystemProductName"])
+            .output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8_lossy(&o.stdout)
+                .split_once("REG_SZ").map(|(_, model)| model.trim().to_owned())).unwrap_or_default()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")))]
+    let name = String::new();
+    name.trim().chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
 #[test]
 fn android_connect_identifies_as_a_phone_without_linux_distribution_detection() {
     let device = connect_device_for("android");
@@ -199,6 +232,7 @@ const PLAYBACK: &[Entry] = &[
         "Automatically add similar songs when your queue ends.",
         "",
     ),
+    #[cfg(target_os = "android")]
     (
         SettingId::TrackClick,
         "Double-click on track",
@@ -291,6 +325,12 @@ const OVERLAY: &[Entry] = &[
         "Position",
         "Choose where the overlay appears on your desktop.",
         "позиция left center right",
+    ),
+    (
+        SettingId::OverlayRemember,
+        "Remember position",
+        "Reopen the mini player where you dragged it.",
+        "сохранить место положение",
     ),
     (
         SettingId::OverlayGlobal,
@@ -1010,7 +1050,7 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
             || crate::locale::matches(title, query),
         SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
-        SettingId::CloseToTray | SettingId::Exclusions | SettingId::Output | SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
+        SettingId::OverlayRemember | SettingId::CloseToTray | SettingId::Exclusions | SettingId::Output | SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
         | SettingId::Crossfade | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
         | SettingId::Cached | SettingId::CacheLimit | SettingId::LocalFiles | SettingId::AudioCache => {
             matches(query, &[title, description, keywords])
@@ -1108,18 +1148,22 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
+pub(super) fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
     let query = query.trim().to_lowercase();
     let translated_tabs: Vec<&str> = if query.is_empty() {
         Vec::new()
     } else {
         include_str!("../assets/settings-nav-search.tsv").lines()
             .filter_map(|line| line.split_once('\t'))
+            // The shared navigation index also contains the mobile-only row.
+            .filter(|(tab, _)| cfg!(target_os = "android") || *tab != "Playback"
+                || !matches_playback_translation(2, &query))
             .filter(|(_, texts)| texts.split('\t').any(|text| text.contains(query.as_str())))
             .map(|(tab, _)| tab)
             .collect()
     };
-    GROUPS
+    let mut profile = None;
+    let mut groups: Vec<_> = GROUPS
         .iter()
         .filter_map(|(group, pages)| {
             let tabs: Vec<_> = pages
@@ -1143,18 +1187,21 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                         SettingsPage::Playback => matches_playback_translation(0, &query),
                         SettingsPage::Overlay => matches_settings_translation(OVERLAY_SEARCH, 1..3, &query),
                         SettingsPage::Audio => matches_settings_translation(AUDIO_SEARCH, 1..7, &query),
-                        SettingsPage::Account => matches(&query, &[title, description, keywords])
+                        SettingsPage::Account => matches(&query, &[title, description, keywords, "sessions сессии"])
                             || [title, description, "Registration date", "Change email", "Password", "Reset password", "Delete account", "Devices"]
                                 .iter().any(|text| crate::locale::matches(text, &query)),
                         _ => matches(&query, &[title, description, keywords]),
                     };
-                    (tab_matches || translated_tabs.contains(&title)
+                    let found = tab_matches || translated_tabs.contains(&title)
                         || entries.iter().any(|entry| entry_matches(entry, &query))
-                        || page == SettingsPage::Shortcuts && (has_shortcuts || volume_keys_match(&query)))
-                    .then(|| SettingsTab {
-                        page,
-                        title: title.into(),
-                    })
+                        || page == SettingsPage::Shortcuts && (has_shortcuts || volume_keys_match(&query));
+                    if !found { return None; }
+                    if matches!(page, SettingsPage::Account | SettingsPage::Profile) {
+                        let page = SettingsPage::Profile;
+                        profile = Some(SettingsTab { page, title: tab(page).0.into() });
+                        return None;
+                    }
+                    Some(SettingsTab { page, title: title.into() })
                 })
                 .collect();
             (!tabs.is_empty()).then(|| SettingsGroup {
@@ -1162,7 +1209,11 @@ fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                 tabs: model(tabs),
             })
         })
-        .collect()
+        .collect();
+    if let Some(tab) = profile {
+        groups.insert(0, SettingsGroup { title: "".into(), tabs: model(vec![tab]) });
+    }
+    groups
 }
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -1268,6 +1319,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_custom_color(format!("#{color:06X}").into());
     settings.set_overlay_enabled(prefs.overlay.enabled);
     settings.set_overlay_position(prefs.overlay.position.clamp(0, 2));
+    settings.set_overlay_remember(prefs.overlay.remember_position);
     settings.set_overlay_topmost(prefs.overlay.topmost);
     settings.set_overlay_auto_show(prefs.overlay.auto_show);
     settings.set_cache_limit(i32::from(crate::desktop::cache_limit_gb(prefs.audio_cache_limit_gb)));
@@ -1948,6 +2000,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         settings.set_version(format!("v{version}").into());
     }
     settings.set_device_phone(connect_device().kind == "phone");
+    let model_name = account_model();
+    oryva_platform::account::set_session_device_name(&model_name);
+    settings.set_account_model(model_name.into());
     settings.set_account_platform(match std::env::consts::OS {
         "linux" => "Linux", "macos" => "macOS", "android" => "Android", "windows" => "Windows",
         "ios" => "iOS", other => other,
@@ -2177,6 +2232,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 crate::SettingsToggle::RememberLayout => prefs.remember_library_layout != value,
                 crate::SettingsToggle::ClassicCover => prefs.classic_mobile_cover != value,
                 crate::SettingsToggle::OverlayEnabled => prefs.overlay.enabled != value,
+                crate::SettingsToggle::OverlayRemember => prefs.overlay.remember_position != value,
                 crate::SettingsToggle::OverlayTopmost => prefs.overlay.topmost != value,
                 crate::SettingsToggle::OverlayAutoShow => prefs.overlay.auto_show != value,
             };
@@ -2208,6 +2264,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 }
                 crate::SettingsToggle::VolumeRepeats => prefs.volume_shortcut_repeats = value,
                 crate::SettingsToggle::OverlayEnabled => prefs.overlay.enabled = value,
+                crate::SettingsToggle::OverlayRemember => {
+                    prefs.overlay.remember_position = value;
+                    if !value { prefs.overlay.saved_position = None; }
+                }
                 crate::SettingsToggle::OverlayTopmost => prefs.overlay.topmost = value,
                 crate::SettingsToggle::OverlayAutoShow => prefs.overlay.auto_show = value,
                 crate::SettingsToggle::GlobalShortcuts => prefs.global_shortcuts_enabled = value,
@@ -2306,10 +2366,13 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(ui) = weak.upgrade() else { return };
             if (0..=2).contains(&position) {
                 let mut state = state.borrow_mut();
-                if state.desktop.player.preferences.overlay.position == position { return; }
-                state.desktop.player.preferences.overlay.position = position;
+                let prefs = &mut state.desktop.player.preferences.overlay;
+                prefs.position = position;
+                prefs.saved_position = None;
                 ui.global::<Settings>().set_overlay_position(position);
                 state.save_playback_preferences(&ui);
+                drop(state);
+                ui.global::<Settings>().invoke_align_overlay();
             }
         }
     });
@@ -2518,16 +2581,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_search_opens_a_single_profile() {
+        for query in ["", "сменить почту", "сессии", "password", "профиль"] {
+            let groups = groups(query, false);
+            assert!(groups[0].title.is_empty());
+            assert_eq!(groups[0].tabs.row_count(), 1);
+            assert_eq!(groups[0].tabs.row_data(0).unwrap().page, SettingsPage::Profile);
+            let pages = groups.iter().flat_map(|group| group.tabs.iter())
+                .filter(|tab| matches!(tab.page, SettingsPage::Profile | SettingsPage::Account))
+                .map(|tab| tab.page).collect::<Vec<_>>();
+            assert_eq!(pages, [SettingsPage::Profile], "{query}");
+        }
+    }
+
+    #[test]
     fn search_keeps_reference_group_order_and_matches_russian_keywords() {
         assert_eq!(
             groups(" ", true)
                 .iter()
                 .map(|group| group.tabs.row_count())
                 .collect::<Vec<_>>(),
-            [3, 2, 6, 4]
+            [1, 3, 2, 6, 2]
         );
         assert_eq!(groups("elemsocial.com", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Element);
-        assert_eq!(groups("сменить почту", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Account);
+        assert_eq!(groups("сменить почту", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Profile);
         assert_eq!(groups("из препорука", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);
         let matched = groups("  ЭКВАЛАЙЗЕР  ", false);
         assert_eq!(matched.len(), 1);
@@ -2544,9 +2621,12 @@ mod tests {
 
     #[test]
     fn search_matches_individual_controls_and_hides_other_rows() {
-        let rows = matching_entries(PLAYBACK, "двойной клик");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, SettingId::TrackClick);
+        #[cfg(not(target_os = "android"))]
+        {
+            assert!(matching_entries(PLAYBACK, "двойной клик").is_empty());
+            assert!(groups("двойной клик", false).is_empty());
+        }
+        assert_eq!(matching_entries(OVERLAY, "запоминать положение")[0].id, SettingId::OverlayRemember);
         assert_eq!(matching_entries(PLAYBACK, "audio output device").iter().map(|row| row.id).collect::<Vec<_>>(), [SettingId::Output, SettingId::PauseOnDeviceChange]);
         assert!(matching_entries(PLAYBACK, "play instantly").is_empty());
         assert!(matching_entries(PLAYBACK, "queue behavior").is_empty());

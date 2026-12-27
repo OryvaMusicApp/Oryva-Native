@@ -18,15 +18,23 @@ fn window(seconds: u8, duration: f64, position: f64, rate: f64) -> Option<(f64, 
     if !matches!(seconds, 5 | 10 | 15 | 20) || rate <= 0.0 { return None; }
     let remaining = (duration - position) / rate;
     let length = (seconds as f64 * 1000.).min(duration / rate / 2.);
-    (remaining >= 100. && remaining <= length + 3000.).then_some((remaining, length))
+    (remaining >= 100. && remaining <= length + 3000_f64.max(length / 2.)).then_some((remaining, length))
+}
+
+// Both gain ramps run on output frames, even when playback speed changes.
+fn artwork_progress(output_ms: f64, duration_ms: f64) -> f32 {
+    let t = (output_ms / duration_ms.max(1.)).clamp(0., 1.);
+    // Keep each cover legible on its side of the equal-gain midpoint.
+    (t * t * t * (t * (6. * t - 15.) + 10.)) as f32
 }
 
 impl Desktop {
-    // The incoming source starts at zero. Its media clock also stops on pause.
     pub(crate) fn crossfade_progress(&self) -> Option<f32> {
         self.outgoing.as_ref()?;
-        let elapsed = self.audio.as_ref()?.position().as_secs_f64() * 1000.;
-        Some((elapsed / self.crossfade_media_ms).clamp(0., 1.) as f32)
+        let audio = self.audio.as_ref()?;
+        let Some(start) = audio.first_output_at() else { return Some(0.) };
+        let elapsed = (audio.submitted_ms() as f64).min(start.elapsed().as_secs_f64() * 1000.);
+        Some(artwork_progress(elapsed, self.crossfade_output_ms))
     }
 
     fn cancel_preparation(&mut self) {
@@ -137,7 +145,7 @@ impl Desktop {
                     let old = self.audio.take().unwrap();
                     old.set_fade_ms(-(remaining as i32));
                     ready.audio.set_fade_ms(remaining as i32);
-                    self.crossfade_media_ms = remaining * self.player.preferences.playback_rate;
+                    self.crossfade_output_ms = remaining.trunc();
                     self.outgoing = Some(AudioReady { audio: old, file: self.remote_file.take() });
                     self.source_retry_new_history = None;
                     self.output_retried = false;
@@ -193,6 +201,12 @@ fn timing_respects_speed_and_short_tracks() {
     assert_eq!(window(0, 60000., 59000., 1.), None);
     for s in [5, 10, 15, 20] {
         let ms = s as f64 * 1000.;
+        assert_eq!(artwork_progress(0., ms), 0.);
+        assert!(artwork_progress(ms / 4., ms) < 0.15);
+        assert_eq!(artwork_progress(ms / 2., ms), 0.5);
+        assert!(artwork_progress(ms * 0.75, ms) > 0.85);
+        assert_eq!(artwork_progress(ms, ms), 1.);
+        assert!(window(s, 120000., 120000. - ms * 1.5, 1.).is_some());
         assert_eq!(window(s, 120000., 120000. - ms * 2., 2.), Some((ms, ms)));
     }
     assert_eq!(window(20, 8000., 4000., 1.), Some((4000., 4000.)));

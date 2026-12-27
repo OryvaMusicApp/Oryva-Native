@@ -4585,6 +4585,7 @@ dependencies = [
  "cpal",
  "flate2",
  "futures-util",
+ "html5ever",
  "httparse",
  "jni 0.21.1",
  "keyring",

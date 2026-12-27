@@ -6,6 +6,12 @@ mod music_search;
 mod artist_catalog;
 pub use artist_catalog::ArtistCatalog;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArtistStat {
+    Plays(f64),
+    MonthlyListeners(f64),
+}
+
 pub const MUR_ARTIST: &str = "UCZOPr9ufsJ_KWEdUMXyEE6g";
 
 pub fn canonical_artist_id(id: &str) -> &str {
@@ -138,17 +144,28 @@ fn load_apple(request: RequestBuilder, size: usize) -> Result<AppleFeed, String>
     }
 }
 
-fn require_country_tracks(mut tracks: Vec<Track>) -> Result<Vec<Track>, String> {
-    let mut seen = HashSet::new();
-    tracks.retain(|track| !track.id.is_empty()
-        && track.catalog_unavailable != Some(true)
-        && track.only_on_device.is_none()
-        && seen.insert(track.id.clone()));
-    if tracks.len() < COUNTRY_TRACKS {
-        return Err(format!("Only {} of {COUNTRY_TRACKS} playable tracks found", tracks.len()));
+// Electron countryMixes.ts: quick flags, OTHER_VIBE_LANGUAGES and VIBE_REGION_LANGUAGES.
+fn country_queries(code: &str, name: &str) -> Vec<String> {
+    let mut queries = vec![format!("popular songs {name}")];
+    if let Some((_, local)) = include_str!("country_queries.tsv").lines()
+        .filter_map(|line| line.split_once('\t')).find(|(id, _)| id.eq_ignore_ascii_case(code)) {
+        queries.extend(local.split('\t').map(str::to_owned));
     }
-    tracks.truncate(COUNTRY_TRACKS);
-    Ok(tracks)
+    queries
+}
+
+fn merge_country_search(tracks: &mut Vec<Track>, results: Vec<(Vec<Track>, Vec<String>)>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    let mut songs = Vec::new();
+    for (rows, playlists) in results {
+        songs.push(rows.into_iter());
+        ids.extend(playlists.into_iter().filter(|id| seen.insert(id.clone())));
+    }
+    while tracks.len() < COUNTRY_TRACKS && songs.iter().any(|rows| rows.len() > 0) {
+        extend_country(tracks, songs.iter_mut().filter_map(Iterator::next));
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -156,24 +173,36 @@ mod country_mix_tests {
     use super::*;
 
     #[test]
-    fn country_mix_requires_thirty_tracks_and_caps_extra_results() {
-        let tracks = |count| (0..count).map(|n| Track {
-            id: n.to_string(), ..Track::default()
-        }).collect::<Vec<_>>();
-        assert!(require_country_tracks(tracks(COUNTRY_TRACKS - 1)).is_err());
-        assert_eq!(require_country_tracks(tracks(COUNTRY_TRACKS)).unwrap().len(), COUNTRY_TRACKS);
-        assert_eq!(require_country_tracks(tracks(COUNTRY_TRACKS + 2)).unwrap().len(), COUNTRY_TRACKS);
-        let mut duplicates = tracks(COUNTRY_TRACKS);
-        let first_id = duplicates[0].id.clone();
-        duplicates[1].id = first_id;
-        assert!(require_country_tracks(duplicates).is_err());
+    fn country_mix_preserves_partial_chart_and_interleaves_languages() {
+        assert_eq!(country_queries("ua", "Ukraine"), ["popular songs Ukraine", "українські пісні"]);
+        assert_eq!(country_queries("IN", "India").len(), 8);
+        assert_eq!(country_queries("ID", "Indonesia").len(), 4);
+        let song = |id: &str| Track { id: id.into(), duration_ms: 900_000., ..Default::default() };
+        let mut tracks = vec![song("chart")];
+        let ids = merge_country_search(&mut tracks, vec![
+            (vec![song("a"), song("chart"), song("b")], vec!["x".into()]),
+            (vec![song("c"), song("d")], vec!["x".into(), "y".into()]),
+        ]);
+        assert_eq!(ids, ["x", "y"]);
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["chart", "a", "c", "d", "b"]);
+    }
+
+    #[test]
+    #[ignore = "live public chart and catalog metadata"]
+    fn live_country_ukraine() {
+        let catalog = Catalog::new().unwrap();
+        let (tracks, source) = catalog.country_mix_with_source("UA", "Ukraine").unwrap();
+        eprintln!("UA: {} tracks, {source:?}", tracks.len());
+        assert_eq!(tracks.len(), COUNTRY_TRACKS);
+        assert_eq!(tracks.iter().map(|t| &t.id).collect::<HashSet<_>>().len(), COUNTRY_TRACKS);
     }
 }
 
 fn extend_country(tracks: &mut Vec<Track>, candidates: impl IntoIterator<Item = Track>) {
     let mut seen: HashSet<_> = tracks.iter().map(|track| track.id.clone()).collect();
     tracks.extend(candidates.into_iter()
-        .filter(|track| chart_match::is_playable(track) && track.duration_ms <= 900_000.0 && seen.insert(track.id.clone()))
+        .filter(|track| !track.id.is_empty() && track.duration_ms > 0. && track.duration_ms <= 900_000.
+            && track.catalog_unavailable != Some(true) && track.only_on_device.is_none() && seen.insert(track.id.clone()))
         .take(COUNTRY_TRACKS.saturating_sub(tracks.len())));
 }
 
@@ -586,6 +615,10 @@ impl Catalog {
     }
 
     pub fn apple_feed(&self, country: &str, size: usize) -> Result<AppleFeed, String> {
+        self.apple_feed_until(country, size, None)
+    }
+
+    fn apple_feed_until(&self, country: &str, size: usize, deadline: Option<Instant>) -> Result<AppleFeed, String> {
         if country.len() != 2
             || !country.bytes().all(|c| c.is_ascii_lowercase())
             || !matches!(size, 50 | 100)
@@ -604,8 +637,11 @@ impl Catalog {
                 )
                 .query(&[("country", country), ("size", &size.to_string())])
         };
-        let load =
-            |request: RequestBuilder| load_apple(request.timeout(Duration::from_secs(12)), size);
+        let load = |request: RequestBuilder| {
+            let timeout = deadline.map_or(Duration::from_secs(12), |end| end.saturating_duration_since(Instant::now()));
+            if timeout.is_zero() { return Err("Chart lookup timed out".into()); }
+            load_apple(request.timeout(timeout), size)
+        };
         let primary_direct = self.oryva.as_str().trim_end_matches('/') == ORYVA_API;
         let primary = load(if primary_direct { direct() } else { proxy() });
         match primary {
@@ -681,23 +717,28 @@ impl Catalog {
         self.audius_tracks("trending", &[("limit", "12")], 12)
     }
 
-    fn country_fallback_tracks(&self, query: &str) -> Result<Vec<Track>, String> {
-        let oryva = self.search_catalog(query, "track").map(|items| {
-            items.into_iter().filter_map(|item| match item {
-                catalog::SearchResult::Track { track, .. } if track.catalog_unavailable != Some(true) => Some(self.oryva_track(track)),
-                _ => None,
-            }).collect::<Vec<_>>()
-        });
-        let audius = self.audius_tracks("search", &[("query", query), ("limit", "30")], COUNTRY_TRACKS);
-        let mut tracks = match (oryva, audius) {
-            (Ok(mut oryva), Ok(audius)) => { oryva.extend(audius); oryva }
-            (Ok(tracks), Err(_)) | (Err(_), Ok(tracks)) if !tracks.is_empty() => tracks,
-            (Ok(_), Err(error)) | (Err(error), Ok(_)) => return Err(error),
-            (Err(oryva), Err(audius)) => return Err(format!("{oryva}; {audius}")),
-        };
-        let mut seen = HashSet::new();
-        tracks.retain(|track| seen.insert(track.id.clone()));
-        Ok(tracks)
+    fn country_search(&self, query: &str) -> (Vec<Track>, Vec<String>) {
+        std::thread::scope(|scope| {
+            let lists = scope.spawn(|| self.search_catalog(query, "playlist").unwrap_or_default()
+                .into_iter().filter_map(|item| match item {
+                    catalog::SearchResult::Playlist(list) => Some(list.id),
+                    _ => None,
+                }).take(2).collect());
+            let songs = self.search_catalog(query, "track").unwrap_or_default().into_iter()
+                .filter_map(|item| match item {
+                    catalog::SearchResult::Track { track, .. } => Some(self.oryva_track(track)),
+                    _ => None,
+                }).collect();
+            (songs, lists.join().unwrap_or_default())
+        })
+    }
+
+    fn country_playlist(&self, id: &str) -> Vec<Track> {
+        if let Some(tracks) = self.youtube_playlist_tracks(id) { return tracks; }
+        match self.details(catalog::DetailKind::Playlist, id) {
+            Ok(catalog::Details::Playlist(list)) => list.tracks.into_iter().map(|item| self.oryva_track(item.track)).collect(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn search_music(&self, query: &str, mixed: bool) -> Result<(Vec<Track>, Vec<catalog::SearchResult>), String> {
@@ -866,6 +907,37 @@ impl Catalog {
 
     pub fn search_audius(&self, query: &str) -> Result<Vec<Track>, String> {
         self.audius_tracks("search", &[("query", query), ("limit", "8")], 8)
+    }
+
+    pub fn profile_tracks(&self, query: &str) -> Result<Vec<Track>, String> {
+        if ArtistCatalog::apple_link(query).is_some() { return Ok(Vec::new()); }
+        if let Some(row) = self.soundcloud.profile_link(query) {
+            return Ok(crate::soundcloud::SoundCloud::profile_track(row).into_iter().collect());
+        }
+        std::thread::scope(|scope| {
+            let sc = scope.spawn(|| self.search_soundcloud(query));
+            let au = scope.spawn(|| self.search_audius(query));
+            let primary = self.search_catalog(query, "track");
+            let sc = sc.join().ok().and_then(Result::ok);
+            let au = au.join().ok().and_then(Result::ok);
+            let items = match primary {
+                Err(error) if sc.is_none() && au.is_none() => return Err(error),
+                result => result.unwrap_or_default(),
+            };
+            let mut tracks: Vec<_> = items.into_iter().filter_map(|item| match item {
+                catalog::SearchResult::Track { track, .. }
+                    if !music_search::is_video(track.music_video_type.as_deref(), track.cover.as_ref()) =>
+                        Some(self.oryva_track(track)),
+                _ => None,
+            }).collect();
+            let mut ids: std::collections::HashSet<_> = tracks.iter().map(|t| t.id.clone()).collect();
+            tracks.extend(sc.into_iter().flatten().filter(|t| ids.insert(t.id.clone())).take(15));
+            let key = |t: &Track| format!("{} {}", t.title, t.artists).to_lowercase()
+                .split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            let names: std::collections::HashSet<_> = tracks.iter().map(key).collect();
+            tracks.extend(au.into_iter().flatten().filter(|t| !names.contains(&key(t)) && ids.insert(t.id.clone())).take(5));
+            Ok(tracks)
+        })
     }
 
     pub fn search_typed_collections(&self, query: &str, kind: &str) -> Result<Vec<catalog::SearchResult>, String> {
@@ -1147,7 +1219,7 @@ impl Catalog {
         let code = code.to_ascii_lowercase();
         let mut tracks = Vec::new();
         let mut source = MixSource::Chart;
-        if let Ok(chart) = self.apple_feed(&code, 50) {
+        if let Ok(chart) = self.apple_feed_until(&code, 50, Some(Instant::now() + Duration::from_millis(4500))) {
             if chart.stale {
                 source = MixSource::Stale;
             }
@@ -1156,66 +1228,46 @@ impl Catalog {
                 if tracks.len() == COUNTRY_TRACKS || std::time::Instant::now() >= deadline {
                     break;
                 }
-                let matches = std::thread::scope(|scope| {
-                    let jobs: Vec<_> = batch
-                        .iter()
-                        .map(|song| {
-                            scope.spawn(move || {
-                                let mut track = self
-                                    .chart_track_until(&song.title, &song.artist, deadline)
-                                    .ok()??;
-                                if track.cover_url.is_empty() {
-                                    track.cover_url = song.cover.clone();
-                                }
-                                Some(track)
-                            })
-                        })
-                        .collect();
-                    jobs.into_iter()
-                        .filter_map(|job| job.join().ok().flatten())
-                        .collect::<Vec<_>>()
-                });
-                extend_country(&mut tracks, matches);
+                // A slow provider must not hold up the whole mix past the match budget.
+                let (tx, rx) = std::sync::mpsc::channel();
+                for (rank, song) in batch.iter().enumerate() {
+                    let (catalog, tx) = (self.clone(), tx.clone());
+                    let (title, artist) = (song.title.clone(), song.artist.clone());
+                    std::thread::spawn(move || {
+                        if let Ok(Some(track)) = catalog.chart_track_until(&title, &artist, deadline) {
+                            let _ = tx.send((rank, track));
+                        }
+                    });
+                }
+                drop(tx);
+                let mut matches = vec![None; batch.len()];
+                while let Ok((rank, mut track)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    if track.cover_url.is_empty() { track.cover_url.clone_from(&batch[rank].cover); }
+                    matches[rank] = Some(track);
+                }
+                extend_country(&mut tracks, matches.into_iter().flatten());
             }
         }
         if tracks.len() < COUNTRY_TRACKS {
             source = MixSource::Search;
-            let query = if code == "ru" {
-                "популярные русские песни".into()
-            } else {
-                format!("popular songs {name}")
-            };
-            if let Ok(results) = self.country_fallback_tracks(&query) {
-                extend_country(&mut tracks, results);
-            }
-            if tracks.len() < COUNTRY_TRACKS
-                && let Ok(results) = self.search_catalog(&format!("Top 50 {name}"), "playlist")
-            {
-                for item in results.into_iter().take(2) {
-                    if tracks.len() == COUNTRY_TRACKS {
-                        break;
+            let queries = country_queries(&code, name);
+            let results = std::thread::scope(|scope| {
+                let jobs: Vec<_> = queries.iter().map(|q| scope.spawn(|| self.country_search(q))).collect();
+                jobs.into_iter().filter_map(|job| job.join().ok()).collect()
+            });
+            let playlists = merge_country_search(&mut tracks, results);
+            for batch in playlists.chunks(3) {
+                if tracks.len() == COUNTRY_TRACKS { break; }
+                std::thread::scope(|scope| {
+                    let jobs: Vec<_> = batch.iter().map(|id| scope.spawn(|| self.country_playlist(id))).collect();
+                    for job in jobs {
+                        extend_country(&mut tracks, job.join().unwrap_or_default());
                     }
-                    if let catalog::SearchResult::Playlist(playlist) = item
-                        && let Ok(catalog::Details::Playlist(details)) =
-                            self.details(catalog::DetailKind::Playlist, &playlist.id)
-                    {
-                        extend_country(
-                            &mut tracks,
-                            details
-                                .tracks
-                                .into_iter()
-                                .map(|item| self.oryva_track(item.track)),
-                        );
-                    }
-                }
-            }
-            if tracks.len() < COUNTRY_TRACKS
-                && let Ok(results) = self.country_fallback_tracks(&format!("{name} top hits"))
-            {
-                extend_country(&mut tracks, results);
+                });
             }
         }
-        require_country_tracks(tracks).map(|tracks| (tracks, source))
+        if tracks.is_empty() { return Err("Country mix unavailable".into()); }
+        Ok((tracks, source))
     }
 
     pub fn soundcloud_artist_tracks(&self, id: &str) -> Result<(String, Vec<Track>), String> {
@@ -1514,6 +1566,11 @@ impl Catalog {
         let query = chart_match::playback_search_query(track);
         if track.title.trim().is_empty() || track.artists.trim().is_empty()
             || !track.duration_ms.is_finite() || track.duration_ms <= 0. {
+            if mode.interactive() && youtube_unplayable(&primary_error) {
+                eprintln!("Playback match skipped: title_present={} artist_present={} duration_known={}",
+                    !track.title.trim().is_empty(), !track.artists.trim().is_empty(),
+                    track.duration_ms.is_finite() && track.duration_ms > 0.);
+            }
             return fallback(None);
         }
         // Keep a final relay window even if discovery stalls. The relay is
@@ -1595,6 +1652,9 @@ impl Catalog {
             _ => return fallback(None),
         };
         let matches = chart_match::playback_candidates(track, candidates);
+        if mode.interactive() && youtube_unplayable(&primary_error) {
+            eprintln!("Playback match: source=SoundCloud candidates={} elapsed_ms={}", matches.len(), now.elapsed().as_millis());
+        }
         playback_debug(format_args!("stage=alternate_matches track={:?} count={}", track.id, matches.len()));
         let count = matches.len();
         for (index, candidate) in matches.into_iter().enumerate() {
@@ -1703,6 +1763,10 @@ impl Catalog {
                 }
             };
             let releases = youtube_releases(track, tracks, &tried);
+            if youtube_video_id(&track.id).is_some() && mode.interactive() {
+                eprintln!("Playback match: source={index} candidates={} remaining_ms={}",
+                    releases.len(), deadline.saturating_duration_since(Instant::now()).as_millis());
+            }
             playback_debug(format_args!("stage=alternate_matches provider={index} count={}", releases.len()));
             let count = releases.len().min(3 - tried.len());
             for (position, other) in releases.into_iter().take(count).enumerate() {
@@ -2690,6 +2754,7 @@ fn read_json<T: DeserializeOwned>(response: Response) -> serde_json::Result<T> {
 
 #[derive(Deserialize)]
 struct AudiusTrack {
+    release_date: Option<String>,
     id: String,
     title: String,
     duration: Option<f64>,
@@ -2775,6 +2840,7 @@ impl AudiusTrack {
         let artists = artist.unwrap_or_else(|| "Audius".into());
         Some(Track {
             id: format!("au:{}", self.id),
+            release_date: self.release_date,
             title: self.title,
             artist_list: Some(vec![oryva_core::client_track::ArtistCredit {
                 id: artist_id.clone(),

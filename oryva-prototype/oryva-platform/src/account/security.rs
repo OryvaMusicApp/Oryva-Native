@@ -30,6 +30,7 @@ pub struct AccountSession {
     pub current: bool,
     pub platform: Option<String>,
     pub client_version: Option<String>,
+    pub device_name: Option<String>,
     pub issued_at: Option<String>,
     pub last_seen_at: Option<String>,
     pub online: bool,

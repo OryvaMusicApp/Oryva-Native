@@ -1642,6 +1642,13 @@ pub(super) fn install_picker_search(ui: &MainWindow) {
 
 pub(super) fn install_playlist_page(ui: &MainWindow, state: Rc<RefCell<State>>) {
     install_picker_search(ui);
+    let candidates = state.clone();
+    ui.on_liked_candidates(move |text| {
+        let state = candidates.borrow();
+        let query = track_search::Query::new(&text);
+        model(state.liked_rows().filter(|&i| state.track(i).is_some_and(|t| query.matches(t)))
+            .map(|i| state.track_row(i)).collect())
+    });
     install_selection(ui, state.clone());
     let weak = ui.as_weak();
     let search_state = state.clone();
@@ -1840,7 +1847,7 @@ pub fn install(
                 } else {
                     Command::Sync
                 };
-                begin(&auth, &commands, command, "Syncing account…");
+                begin(&auth, &commands, command, "");
             }
         }
     });
@@ -2329,9 +2336,9 @@ pub fn install(
         let auth = ui.global::<Auth>();
         if auth.get_locked() || auth.get_busy() || auth.get_loading_sessions() { return; }
         let settings = ui.global::<crate::Settings>();
-        let account_open = ui.global::<Shell>().get_settings_open() && settings.get_page() == crate::SettingsPage::Account;
+        let account_open = ui.global::<Shell>().get_settings_open() && settings.get_account_open();
         if Instant::now() >= next_sync.get() && !account_open {
-            begin(&auth, &commands, Command::Sync, "Syncing account…");
+            begin(&auth, &commands, Command::Sync, "");
             next_sync.set(Instant::now() + Duration::from_secs(120));
             next_check = Instant::now() + Duration::from_secs(30);
         } else if auth.get_can_reset() && !checking.get() && Instant::now() >= next_check
@@ -2475,7 +2482,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             }
             auth.set_locked(false);
             auth.set_recoverable(false);
-            auth.set_message("Syncing account…".into());
+            auth.set_message(Default::default());
         }
         Event::Likes(likes, write) => {
             let pulse = write && state.desktop.player.queue().current().is_some_and(|track|
@@ -2868,6 +2875,10 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             let mut card = app.get_account_profile();
             profile::music(state, &mut card, music);
             app.set_account_profile(card);
+            if ui.get_mobile() && app.get_favorite_open() {
+                app.set_favorite_open(false);
+                app.set_favorite_results(Default::default());
+            }
             auth.set_busy(false);
             auth.set_message("".into());
         }

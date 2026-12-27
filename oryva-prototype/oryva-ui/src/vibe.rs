@@ -168,6 +168,10 @@ fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
 
 /// `paletteFromPixels` from vibePalette.ts: the two most present vivid hues.
 fn palette_from_pixels(rgba: &[u8], width: u32, height: u32) -> [Rgb; 3] {
+    cover_palette(rgba, width, height, false)
+}
+
+fn cover_palette(rgba: &[u8], width: u32, height: u32, release: bool) -> [Rgb; 3] {
     let mut bins = [0.0f32; 72];
     let mut hue_sum = [0.0f32; 72];
     let mut saturation_sum = [0.0f32; 72];
@@ -203,6 +207,9 @@ fn palette_from_pixels(rgba: &[u8], width: u32, height: u32) -> [Rgb; 3] {
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     if ranked.is_empty() {
+        if release {
+            return [Rgb([0.63, 0.84, 1.]), Rgb([1., 0.96, 0.91]), Rgb([0.8, 0.68, 1.])];
+        }
         return if opaque > 0 {
             [Rgb([245.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0]),
              Rgb([155.0 / 255.0, 155.0 / 255.0, 168.0 / 255.0]),
@@ -221,11 +228,44 @@ fn palette_from_pixels(rgba: &[u8], width: u32, height: u32) -> [Rgb; 3] {
         let mean = saturation_sum[ranked[0].0] / ranked[0].1;
         (mean * 1.1).clamp(0.3, 0.96)
     };
+    if release {
+        let third = ranked.iter().map(|(i, weight)| hue_sum[*i] / *weight)
+            .find(|h| hue_distance(*h, main) >= 25. && hue_distance(*h, second) >= 25.)
+            .unwrap_or_else(|| {
+                let left = (main + 318.) % 360.;
+                if hue_distance(left, second) >= 25. { left } else { main + 42. }
+            });
+        let s = saturation.max(0.65);
+        return [hsl(third, s, 0.78), hsl(main, s, 0.72), hsl(second, s, 0.76)];
+    }
     [
         hsl(main + 12.0, saturation, 0.82),
         hsl(main, saturation, 0.56),
         hsl(second, saturation * 0.95, 0.48),
     ]
+}
+
+pub(crate) fn release_palette(image: Image) -> crate::ReleasePalette {
+    let pixels = image.to_rgba8().unwrap_or_else(|| SharedPixelBuffer::new(0, 0));
+    let [start, middle, end] = cover_palette(pixels.as_bytes(), pixels.width(), pixels.height(), true)
+        .map(|rgb| {
+            let [r, g, b] = rgb.0.map(|v| (v * 255.).round() as u8);
+            slint::Color::from_rgb_u8(r, g, b)
+        });
+    crate::ReleasePalette { start, middle, end }
+}
+
+#[test]
+fn release_palette_three_hues() {
+    let rgb = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+    let colors = cover_palette(&rgb, 3, 1, true);
+    for channel in 0..3 {
+        assert!(colors.iter().any(|c| c.0[channel] > 0.95 && c.0[(channel+1)%3] < 0.65));
+    }
+    for pixel in [[128,128,128,255], [255,0,0,255]] {
+        let [a,b,c] = cover_palette(&pixel, 1, 1, true);
+        assert!(a.0 != b.0 && b.0 != c.0 && a.0 != c.0);
+    }
 }
 
 /// The conic light function: two slowly rotating lobes, exactly the stop

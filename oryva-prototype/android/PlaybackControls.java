@@ -33,6 +33,17 @@ final class PlaybackControls extends MediaSession.Callback {
     String appVersion() throws android.content.pm.PackageManager.NameNotFoundException {
         return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
     }
+    String deviceModel() {
+        // Local display only. Some Android builds put a model code in MODEL
+        // but expose the familiar product name in the system device settings.
+        try {
+            String name = android.provider.Settings.Global.getString(context.getContentResolver(), "device_name");
+            if (name != null && !name.trim().isEmpty()) return name.trim();
+        } catch (SecurityException ignored) {}
+        String brand = Build.BRAND.trim();
+        String model = Build.MODEL.trim();
+        return model.regionMatches(true, 0, brand, 0, brand.length()) ? model : brand + " " + model;
+    }
     private final AudioManager audio;
     private final MediaSession session;
     private final AudioFocusRequest focus;
@@ -279,10 +290,14 @@ final class PlaybackControls extends MediaSession.Callback {
     }
 
     synchronized void clear() {
+        notifications.cancel(1003);
+        clearPlayback();
+    }
+
+    private void clearPlayback() {
         stopService();
         notifications.cancel(PlaybackService.ID);
         notifications.cancel(SESSION_ID);
-        notifications.cancel(1003);
         abandon();
         session.setActive(false);
         routeVolume(false, 0);
@@ -336,8 +351,8 @@ final class PlaybackControls extends MediaSession.Callback {
             else context.registerReceiver(noisy, filter);
             listening = true;
         } else if (!playing || remote) abandon();
-        if (state == PlaybackState.STATE_NONE) {
-            clear();
+        if (remote || state == PlaybackState.STATE_NONE) {
+            clearPlayback();
             return true;
         }
         routeVolume(remote, level);

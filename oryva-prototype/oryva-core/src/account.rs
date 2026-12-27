@@ -191,6 +191,8 @@ pub struct TrackSnapshot {
     #[serde(alias = "cover_url")]
     cover_url: Option<String>,
     catalog_unavailable: Option<bool>,
+    #[serde(alias = "release_date")]
+    release_date: Option<String>,
     album: Option<catalog::AlbumCredit>,
     explicit: Option<bool>,
     music_video_type: Option<String>,
@@ -278,6 +280,7 @@ impl From<AccountTrack> for client_track::Track {
             play_count: track.play_count,
             album: track.album,
             catalog_unavailable: track.catalog_unavailable,
+            release_date: track.release_date,
             explicit: track.explicit,
             music_video_type: track.music_video_type,
             plays: track.plays,
@@ -325,6 +328,7 @@ mod tests {
         let mut track: AccountTrack = serde_json::from_value(serde_json::json!({
             "id": "yt:test", "title": "Title", "artists": "First, Second",
             "artistId": "first", "duration_ms": 40_000, "cover": "/test.jpg",
+            "release_date": "2021-07-12",
         }))
         .unwrap();
         track.map_cover_url(|path| format!("https://example.invalid{path}"));
@@ -333,6 +337,7 @@ mod tests {
         assert_eq!(track.artist_id.as_deref(), Some("first"));
         assert_eq!(track.duration_ms, 40_000.0);
         assert_eq!(track.cover_url, "https://example.invalid/test.jpg");
+        assert_eq!(track.release_date.as_deref(), Some("2021-07-12"));
     }
 
     #[test]

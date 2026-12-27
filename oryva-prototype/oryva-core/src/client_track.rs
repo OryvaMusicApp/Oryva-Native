@@ -108,6 +108,7 @@ impl From<crate::catalog::Track> for Track {
             explicit: track.explicit,
             music_video_type: track.music_video_type,
             catalog_unavailable: track.catalog_unavailable,
+            release_date: track.release_date,
             ..Self::default()
         }
     }

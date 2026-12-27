@@ -268,7 +268,24 @@ fn embedded_playback_credit(title: &str, artist: &str, track: &Track, delta: f64
     let expected = base_title(title);
     if expected.is_empty() { return None; }
     let matches = |name: &str, song: &str| {
-        artist_name_matches(artist, name.trim()) && expected == base_title(song)
+        // Soundtrack videos can credit the entire cast before the dash,
+        // while the player only lists the lead. Require the same lead and
+        // all original credits, even when the channel is a publisher.
+        let source = split_artists(artist);
+        let credits = split_artists(name);
+        if !artist_name_matches(artist, name.trim()) && !(source.first().zip(credits.first())
+            .is_some_and(|(a, b)| artist_name_matches(a, b))
+            && source.iter().all(|a| credits.iter().any(|b| artist_name_matches(a, b)))) {
+            return false;
+        }
+        let song = song.trim();
+        if expected == base_title(song) { return true; }
+        let Some((head, suffix)) = song.rsplit_once(" (") else { return false };
+        let suffix = suffix.to_lowercase();
+        ["from \"", "lyrics from the movie \""]
+            .iter().any(|prefix| suffix.strip_prefix(prefix).and_then(|s| s.strip_suffix("\")"))
+                .is_some_and(|film| !film.is_empty() && !film.contains('"')))
+            && expected == base_title(head)
     };
     for sep in ["- ", "– ", "— ", " -", " –", " —"] {
         if track.title.split_once(sep).is_some_and(|(name, song)| matches(name, song)) {
@@ -319,6 +336,20 @@ mod tests {
         assert_eq!(review_score("Вперёд", "Группа", &track("1", "Вперед", "Другая")), None);
         assert_eq!(review_score("One Two Three", "A", &track("2", "One Two Three (Live)", "A")), None);
         assert_eq!(review_score("Вперёд", "Группа, Гость", &track("3", "Вперед", "Группа")), Some(65));
+    }
+
+    #[test]
+    fn soundtrack_credits_preserve_lead_version_and_duration() {
+        let source = track("1", "Song", "Lead");
+        let mut long = track("2", "Lead, Guest - Song (From \"Film\")", "Publisher");
+        long.duration_ms += 1_001.;
+        let hits = playback_candidates(&source, [
+            long, track("3", "Lead, Guest - Song (From \"Film\")", "Publisher"),
+            track("4", "Other, Lead - Song (From \"Film\")", "Publisher"),
+            track("5", "Lead, Guest - Song (Live)", "Publisher"),
+            track("6", "Lead, Guest - Song (Other)", "Publisher"),
+        ]);
+        assert_eq!(hits.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3"]);
     }
 
     #[test]

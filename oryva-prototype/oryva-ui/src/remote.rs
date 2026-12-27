@@ -86,11 +86,22 @@ fn poll_search_jobs(jobs: &mut Vec<SearchJob>, revision: u64) -> Option<Search> 
     latest
 }
 
-pub(super) fn profile_music_search(catalog: Catalog, query: String, artists: bool) -> Receiver<Search> {
+pub(super) fn profile_music_search(catalog: Catalog, query: String, artists: bool, mobile: bool) -> Receiver<Search> {
     let (send, results) = mpsc::channel();
-    let filter = if artists { SearchFilter::Artists } else { SearchFilter::Songs };
-    let revision = catalog.element.revision();
-    std::thread::spawn(move || run_search(catalog, &query, "", filter, send, revision));
+    if !mobile {
+        let filter = if artists { SearchFilter::Artists } else { SearchFilter::Songs };
+        let revision = catalog.element.revision();
+        std::thread::spawn(move || run_search(catalog, &query, "", filter, send, revision));
+        return results;
+    }
+    std::thread::spawn(move || {
+        let result = if artists {
+            catalog.profile_artists(&query).map(|items| (Vec::new(), items))
+        } else {
+            catalog.profile_tracks(&query).map(|items| (items, Vec::new()))
+        };
+        let _ = send.send(Search::catalog(result));
+    });
     results
 }
 

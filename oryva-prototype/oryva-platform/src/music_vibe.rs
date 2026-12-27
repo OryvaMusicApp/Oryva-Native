@@ -83,6 +83,7 @@ fn panel_song(raw: &Value) -> Option<catalog::Track> {
         album: runs.iter().find_map(linked_album), cover: cover(&row["thumbnail"]),
         explicit: Some(explicit(row)), music_video_type: Some(kind.into()),
         plays: None, catalog_unavailable: None,
+        release_date: row["releaseDate"].as_str().map(str::to_owned),
     })
 }
 
@@ -151,7 +152,7 @@ impl Catalog {
         self.oryva.as_str().trim_end_matches('/') == ORYVA_API
     }
 
-    fn vibe_music(&self, endpoint: &str, body: Value, deadline: Instant) -> Result<Value, String> {
+    pub(super) fn vibe_music(&self, endpoint: &str, body: Value, deadline: Instant) -> Result<Value, String> {
         let request = self.youtube_direct
             .post(format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header("origin", "https://music.youtube.com")

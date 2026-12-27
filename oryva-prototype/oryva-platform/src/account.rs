@@ -28,6 +28,29 @@ const VAULT_ENTRY: &str = "account-session-v1";
 // actual crate version rather than claiming the pending stable release.
 pub const CLIENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
 
+static SESSION_DEVICE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_session_device_name(label: &str) {
+    let name: String = label.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+    if !name.is_empty() {
+        let _ = SESSION_DEVICE_NAME.set(general_purpose::URL_SAFE_NO_PAD.encode(name));
+    }
+}
+
+fn reports_device_name(url: &Url, authenticated: bool) -> bool {
+    authenticated && matches!(url.as_str().strip_prefix(ACCOUNT_API),
+        Some("/v1/me" | "/v1/me/sessions" | "/v1/me/security-capabilities"))
+}
+
+#[test]
+fn session_label_is_limited_to_authenticated_account_calls() {
+    let me = endpoint(ACCOUNT_API, &["v1", "me"]);
+    assert!(reports_device_name(&me, true));
+    assert!(!reports_device_name(&me, false));
+    assert!(!reports_device_name(&endpoint(LEGACY_API, &["v1", "me"]), true));
+    assert!(!reports_device_name(&endpoint(ACCOUNT_API, &["v1", "auth", "login"]), true));
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Backend {
@@ -1560,6 +1583,7 @@ fn track_snapshot(track: &Track) -> oryva_core::catalog::Track {
         explicit: track.explicit,
         music_video_type: track.music_video_type.clone(),
         catalog_unavailable: track.catalog_unavailable,
+        release_date: track.release_date.clone(),
     }
 }
 
@@ -1613,11 +1637,15 @@ fn send_status<T: DeserializeOwned>(
     let likes_page = method == Method::GET && url.path() == "/v1/me/library/tracks";
     let new_account_login = method == Method::POST
         && url.as_str().strip_prefix(ACCOUNT_API) == Some("/v1/auth/login");
+    let label = method == Method::GET && reports_device_name(&url, bearer.is_some());
     let mut request = client
         .request(method, url)
         .header("Accept", "application/json")
         .header("x-client-version", CLIENT_VERSION)
         .header("x-platform", std::env::consts::OS);
+    if label && let Some(name) = SESSION_DEVICE_NAME.get() {
+        request = request.header("x-device-name", name);
+    }
     if let Some(bearer) = bearer {
         request = request.bearer_auth(bearer);
     }

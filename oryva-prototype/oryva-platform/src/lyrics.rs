@@ -7,6 +7,8 @@ use oryva_core::client_track::Track;
 use reqwest::{blocking::Client, StatusCode};
 use serde::Deserialize;
 
+pub mod genius;
+
 const BASE: &str = "https://lrclib.net/api";
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 const MAX_LINES: usize = 600;

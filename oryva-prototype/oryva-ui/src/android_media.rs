@@ -1,4 +1,4 @@
-//! Project the active player into Android without taking audio focus for Connect.
+//! Only local playback owns Android media controls. Connect stays in the app.
 use super::{App, Auth, MainWindow, State, Status};
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM, NativeMethod};
@@ -21,8 +21,6 @@ struct Snapshot {
     art_sent: bool,
     like: i32,
     repeat: i32,
-    remote: bool,
-    level: i32,
     id: String,
     title: String,
     artist: String,
@@ -43,6 +41,8 @@ pub fn install(activity: &slint::android::AndroidApp, ui: &MainWindow) -> Option
     let mut env = vm.attach_current_thread().ok()?;
     let controls = env
         .with_local_frame(8, |env| -> jni::errors::Result<_> {
+            let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
+            ui.set_system_clipboard_feedback(sdk >= 33);
             let app = env
                 .call_method(
                     &object,
@@ -116,12 +116,12 @@ extern "system" fn command(env: JNIEnv, source: JObject, key: i32, ms: i64) {
             return;
         };
         let app = ui.global::<App>();
-        if ui.global::<Auth>().get_locked() || app.get_now_index() < 0 {
+        if ui.global::<Auth>().get_locked() || app.get_mirroring() || app.get_now_index() < 0 {
             return;
         }
         let active = app.get_playing() || app.get_player_loading();
         match key {
-            -1 if !app.get_mirroring() => app.invoke_cycle_repeat(),
+            -1 => app.invoke_cycle_repeat(),
             -2 => {
                 let speed = app.get_playback_rate();
                 let next = [0.5, 0.75, 1., 1.25, 1.5, 1.75, 2.].into_iter()
@@ -130,10 +130,6 @@ extern "system" fn command(env: JNIEnv, source: JObject, key: i32, ms: i64) {
             }
             174 if app.get_likes_ready() && !ui.global::<Auth>().get_busy() => {
                 app.invoke_toggle_like(app.get_now_index());
-            }
-            24 if app.get_playing_context() == "connect" => {
-                let level = ms.clamp(0, 100) as f32 / 100.;
-                app.invoke_set_volume(level * level);
             }
             126 if !active => app.invoke_play_pause(),
             127 if active => app.invoke_play_pause(),
@@ -156,8 +152,16 @@ fn with_controls<T>(f: impl FnOnce(&mut JNIEnv, &GlobalRef) -> jni::errors::Resu
 }
 
 pub fn app_version() -> Option<String> {
+    control_string("appVersion")
+}
+
+pub fn device_model() -> Option<String> {
+    control_string("deviceModel")
+}
+
+fn control_string(method: &str) -> Option<String> {
     with_controls(|env, controls| env.with_local_frame(4, |env| {
-        let version = jni::objects::JString::from(env.call_method(controls, "appVersion", "()Ljava/lang/String;", &[])?.l()?);
+        let version = jni::objects::JString::from(env.call_method(controls, method, "()Ljava/lang/String;", &[])?.l()?);
         let text = env.get_string(&version)?.into();
         Ok(text)
     }))
@@ -205,8 +209,8 @@ pub fn publish(ui: &MainWindow, state: &mut State) {
     SESSION.with_borrow_mut(|slot| {
         let Some(session) = slot else { return };
         let app = ui.global::<App>();
-        let current = state.mirror.as_ref().map(|r| &r.queue[0])
-            .or_else(|| state.desktop.player.queue().current());
+        let local = state.mirror.is_none() && !ui.global::<Auth>().get_locked();
+        let current = state.desktop.player.queue().current().filter(|_| local);
         let index = current.and_then(|t| state.index_of(&t.id));
         let like = if app.get_likes_ready() && !ui.global::<Auth>().get_locked() && index.is_some() {
             i32::from(current.is_some_and(|t| state.liked_ids.contains(&t.id)))
@@ -223,24 +227,17 @@ pub fn publish(ui: &MainWindow, state: &mut State) {
         } else { None };
         let player = &state.desktop.player;
         let active = matches!(player.status, Status::Playing | Status::Loading);
-        let remote = state.mirror.as_ref().filter(|_| !active);
-        let track = remote.map(|r| &r.queue[0]).or_else(|| player.queue().current());
-        let mut status = match (track.is_some(), player.status) {
+        let track = player.queue().current().filter(|_| local);
+        let status = match (track.is_some(), player.status) {
             (false, _) => 0,
             (_, Status::Playing) => 3,
             (_, Status::Loading) => 6,
             _ => 2,
         };
-        let (duration, position, speed) = if let Some(peer) = remote {
-            let (_, playing, loading, position, rate) = peer.now_playing();
-            status = if loading { 6 } else if playing { 3 } else { 2 };
-            (peer.queue[0].duration_ms as i64, position as i64, rate)
-        } else {
-            (player.timeline_duration_ms() as i64, player.position_ms as i64, player.preferences.playback_rate as f32)
-        };
-        let level = remote.map_or(0, |peer| peer.volume_percent());
-        let remote = remote.is_some();
-        let repeat = if remote { -1 } else { state.desktop.repeat_index() };
+        let duration = player.timeline_duration_ms() as i64;
+        let position = player.position_ms as i64;
+        let speed = player.preferences.playback_rate as f32;
+        let repeat = state.desktop.repeat_index();
         let (id, title, artist) = track.map_or(("", "", ""), |t| {
             (t.id.as_str(), t.title.as_str(), t.artists.as_str())
         });
@@ -251,7 +248,7 @@ pub fn publish(ui: &MainWindow, state: &mut State) {
             } else {
                 0.0
             };
-            if last.remote == remote && last.level == level && last.status == status
+            if last.status == status
                 && (status == 0
                     || (last.id == id
                         && !reset_art && pixels.is_none() && last.like == like && last.repeat == repeat
@@ -287,8 +284,8 @@ pub fn publish(ui: &MainWindow, state: &mut State) {
                     JValue::Long(position),
                     JValue::Int(status),
                     JValue::Float(speed),
-                    JValue::Bool(remote.into()),
-                    JValue::Int(level),
+                    JValue::Bool(false.into()),
+                    JValue::Int(0),
                     JValue::Bool(reset_art.into()),
                     JValue::Object(&art),
                     JValue::Int(like),
@@ -304,8 +301,6 @@ pub fn publish(ui: &MainWindow, state: &mut State) {
                     art_sent: sent || pixels.is_some(),
                     like,
                     repeat,
-                    remote,
-                    level,
                     id: id.into(),
                     title: title.into(),
                     artist: artist.into(),

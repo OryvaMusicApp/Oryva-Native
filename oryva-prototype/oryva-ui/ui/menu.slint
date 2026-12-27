@@ -184,6 +184,9 @@ export component OryvaMenu inherits PopupWindow {
 }
 
 export component LibraryPopup inherits PopupWindow {
+    in property <bool> borderless;
+    in property <bool> can-go-back;
+    callback go-back();
     in property <Point> origin;
     in property <Point> button;
     in property <length> panel-width;
@@ -209,7 +212,8 @@ export component LibraryPopup inherits PopupWindow {
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Back || event.text == Key.Escape {
-                root.dismiss(); return accept;
+                if root.can-go-back { root.go-back(); } else { root.dismiss(); }
+                return accept;
             }
             return reject;
         }
@@ -234,9 +238,15 @@ export component LibraryPopup inherits PopupWindow {
             x: root.dropdown ? clamp(root.button.x + (root.align-left ? 0px : root.trigger-width - self.width), 8px, root.width - self.width - 8px) : root.button.x + 42px - self.width;
             y: root.dropdown ? root.button.y + (self.upwards ? -self.height - 4px : root.trigger-height + 4px) : root.button.y + 2px;
             border-radius: root.dropdown ? 12px : 20px;
-            background: root.dropdown ? Theme.elevated.with-alpha(0.94) : Theme.canvas.with-alpha(0.52);
-            backdrop-blur: 12px;
+            border-width: root.borderless ? 0px : 1px;
+            background: root.borderless ? transparent : root.dropdown ? Theme.elevated.with-alpha(0.94) : Theme.canvas.with-alpha(0.52);
+            backdrop-blur: root.borderless ? 0px : 12px;
             opacity: clamp(self.progress * 6, 0, 1);
+            if root.borderless: Rectangle {
+                border-radius: panel.border-radius;
+                background: Theme.elevated.with-alpha(0.68);
+                backdrop-blur: 20px;
+            }
             TouchArea {}
             Flickable {
                 width: root.panel-width; height: panel.full-height;
@@ -284,6 +294,7 @@ export component SortPopup inherits PopupWindow {
     }
     surface := MenuSurface {
         property <bool> above: root.origin.y + root.trigger-height + self.height + 12px > Shell.window-height;
+        states [ mobile when Shell.mobile: { background: Theme.elevated; } ]
         property <bool> closing;
         property <bool> entered;
         width: 252px; height: rows.preferred-height;

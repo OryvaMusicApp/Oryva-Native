@@ -218,6 +218,10 @@ fn search_item(row: &Value, is_card: bool) -> Option<SearchResult> {
 }
 
 fn music_item(row: &Value, is_card: bool, album_track: bool) -> Option<SearchResult> {
+    parse_music_item(row, is_card, album_track, false)
+}
+
+fn parse_music_item(row: &Value, is_card: bool, album_track: bool, playlist: bool) -> Option<SearchResult> {
     let columns = &row["flexColumns"];
     let title_field = if is_card {
         &row["title"]
@@ -312,7 +316,7 @@ fn music_item(row: &Value, is_card: bool, album_track: bool) -> Option<SearchRes
     });
     // Some official releases (e.g. BORN PINK) are served entirely as
     // official videos in the album's numbered track list.
-    if is_video(video_type, artwork.as_ref()) && !(album_track && video_type == Some("MUSIC_VIDEO_TYPE_OMV")) {
+    if !playlist && is_video(video_type, artwork.as_ref()) && !(album_track && video_type == Some("MUSIC_VIDEO_TYPE_OMV")) {
         return None;
     }
     if artists.is_empty()
@@ -356,6 +360,7 @@ fn music_item(row: &Value, is_card: bool, album_track: bool) -> Option<SearchRes
             explicit: Some(explicit(row)),
             music_video_type: video_type.map(str::to_owned),
             catalog_unavailable: None,
+            release_date: row["releaseDate"].as_str().map(str::to_owned),
         },
         viewer: None,
     })

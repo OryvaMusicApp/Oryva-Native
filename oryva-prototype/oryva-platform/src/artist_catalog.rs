@@ -494,6 +494,43 @@ impl Catalog {
         ids
     }
 
+    pub fn profile_artists(&self, query: &str) -> Result<Vec<oryva_core::catalog::SearchResult>, String> {
+        use oryva_core::catalog::{Artist, SearchResult};
+        if let Some(row) = self.soundcloud.profile_link(query) {
+            return Ok(crate::soundcloud::SoundCloud::profile_artist(row).map(SearchResult::Artist).into_iter().collect());
+        }
+        let link = ArtistCatalog::apple_link(query);
+        let base = if link.is_some() { Vec::new() } else { self.search_typed_collections(query, "artist")? };
+        let key = query.trim().to_lowercase();
+        let short = key.strip_prefix(['a', 'а']).is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
+        if self.oryva.as_str().trim_end_matches('/') != super::ORYVA_API ||
+            (!short && base.iter().any(|r| matches!(r, SearchResult::Artist(a) if a.name.trim().to_lowercase() == key))) {
+            return Ok(base);
+        }
+        let id = link.as_deref().and_then(|s| s.rsplit('/').next());
+        let data = match id {
+            Some(id) => self.artist_json("https://itunes.apple.com/lookup", &[("id", id)]),
+            None => self.artist_json("https://itunes.apple.com/search",
+                &[("term", query), ("entity", "musicArtist"), ("media", "music"), ("limit", "12")]),
+        };
+        let Some(data) = data else { return Ok(base) };
+        let mut extra: Vec<_> = data["results"].as_array().into_iter().flatten().filter_map(|row| {
+            let number = row["artistId"].as_u64()?;
+            if row["wrapperType"] != "artist" || id.is_some_and(|s| s != number.to_string()) { return None; }
+            Some(Artist { id: format!("apple-artist:{number}"), name: row["artistName"].as_str()?.into(), cover: None })
+        }).collect();
+        if short {
+            extra.retain(|a| a.name.to_lowercase().replacen('а', "a", 1) == key.replacen('а', "a", 1));
+            extra.sort_by_key(|a| !a.name.to_lowercase().starts_with('а'));
+            extra.truncate(6);
+        } else if id.is_none() && extra.len() > 1 {
+            let exact = extra.iter().any(|a| a.name.to_lowercase() == key);
+            extra.retain(|a| if exact { a.name.to_lowercase() == key }
+                else { key.split_whitespace().any(|word| word == a.name.to_lowercase()) });
+        }
+        Ok(extra.into_iter().map(SearchResult::Artist).chain(base).collect())
+    }
+
     fn apple_artists(&self, name: &str) -> Vec<ArtistCatalog> {
         let ids = self.artist_ids(name, true);
         if ids.is_empty() {

@@ -28,6 +28,8 @@ pub fn seed_profile(ui: &MainWindow, state: &State, own: bool) {
     if own {
         let auth = ui.global::<Auth>();
         auth.set_enabled(true);
+        auth.set_name(card.display_name.clone());
+        auth.set_username(card.username.clone());
         auth.set_privacy(slint::ModelRc::new(slint::VecModel::from(vec![crate::PrivacyOption {
             key: 0, title: "Public profile".into(), description: "Allow others to search for your profile and view your public information.".into(), checked: true,
         }])));
@@ -127,9 +129,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             }
             2 => {
                 assert_eq!(app.get_scroll_offset(), 0.0, "scrolling the backdrop moved Home");
+                assert!(!settings.get_playback_entries().iter().any(|e| e.id == crate::SettingId::TrackClick));
                 click(window, right - 85.0, top + 299.0);
-                assert!(app.get_double_click_queues(), "track click mode did not change");
-                click(window, right - 85.0, top + 357.0);
                 assert!(!settings.get_resume(), "startup mode did not change");
             }
             3 => {
@@ -197,7 +198,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, right - 182.0, top + 123.0);
                 assert!(app.get_eq_enabled(), "equalizer switch did not change");
                 click(window, left + 222.0, top + 34.0);
-                click(window, left + 102.0, top + 183.0);
+                click(window, left + 102.0, top + 282.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
                 assert_eq!(settings.get_shortcut_counts().iter().collect::<Vec<_>>(), [12, 9, 11]);
                 settings.invoke_set_logout_downloads(0);
@@ -277,7 +278,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     .expect("reopen fixture before a playback checkpoint");
                 let prefs = &restored.player.preferences;
                 assert!(!prefs.autoplay_similar);
-                assert_eq!(prefs.track_double_click_behavior, "queue");
+                assert_eq!(prefs.track_double_click_behavior, "play");
                 assert_eq!(prefs.default_playback_context, oryva_core::player_state::DefaultPlaybackContext::Empty);
                 assert!(!prefs.pause_on_device_change);
                 assert_eq!(
@@ -286,7 +287,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     "quality selection was not written to the scoped snapshot",
                 );
                 click(window, left + 222.0, top + 34.0);
-                click(window, left + 102.0, top + 183.0);
+                click(window, left + 102.0, top + 282.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
                 click(window, left + 420.0, top + 161.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Toggle audio mute".into() });
@@ -345,8 +346,11 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_set_theme(2);
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 {
+                    settings.invoke_set_toggle(crate::SettingsToggle::OverlayRemember, true);
+                    settings.invoke_set_overlay_position(2);
                     settings.invoke_show_overlay();
                     assert!(settings.get_overlay_open(), "overlay window did not open");
+                    settings.invoke_set_overlay_position(0);
                     settings.invoke_show_overlay();
                     assert!(!settings.get_overlay_open());
 
@@ -368,7 +372,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     .expect("reopen fixture settings");
                 let prefs = &restored.player.preferences;
                 assert!(!prefs.autoplay_similar);
-                assert_eq!(prefs.track_double_click_behavior, "queue");
+                assert_eq!(prefs.track_double_click_behavior, "play");
+                assert!(prefs.overlay.remember_position);
+                assert_eq!(prefs.overlay.position, 0);
                 assert_eq!(prefs.default_playback_context, oryva_core::player_state::DefaultPlaybackContext::Empty);
                 assert_eq!(prefs.theme_preset, "violet");
                 assert_eq!(prefs.custom_color, "#1234ab");
@@ -542,7 +548,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(prefs.download_limit_gb, 20);
                 assert!(prefs.yandex_also_like && !prefs.youtube_library);
                 settings.invoke_search("сменить почту".into());
-                assert_eq!(settings.get_page(), crate::SettingsPage::Account);
+                assert_eq!(settings.get_page(), crate::SettingsPage::Profile);
                 settings.invoke_search("скрыто из рекомендаций".into());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
                 let track = state.borrow().track(0).expect("fixture track").clone();
@@ -2444,7 +2450,7 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
                 if expected_security.is_some() {
                     assert!(auth.get_can_reset() && !auth.get_joined().is_empty());
                     settings.invoke_search("change email".into());
-                    assert_eq!(settings.get_page(), crate::SettingsPage::Account);
+                    assert_eq!(settings.get_page(), crate::SettingsPage::Profile);
                     // The view may initialize on the next frame. The callback
                     // coalesces this read with any already pending panel load.
                     auth.invoke_manage_sessions("".into());
@@ -2664,7 +2670,9 @@ mod menu_tests {
         clock.settled_frame(&ui);
         app.set_fullscreen_queue_open(true);
         clock.settled_frame(&ui);
-        click(window, 120., 90.);
+        clock.settled_frame(&ui);
+        assert!(app.get_player_details());
+        click(window, 120., 145.);
         assert!(!app.get_fullscreen_queue_open());
         clock.settled_frame(&ui);
         assert!(app.get_fullscreen_player());
@@ -3203,6 +3211,87 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_profile_opens_sessions_and_music_in_reduced_viewport() {
+        use crate::{Settings, SettingsPage};
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 844));
+        let auth = ui.global::<Auth>();
+        auth.set_enabled(true);
+        auth.set_locked(false);
+        auth.set_can_reset(true);
+        auth.set_name("Alex".into());
+        auth.set_username("alex".into());
+        auth.set_joined("2025-03-10".into());
+        ui.global::<Settings>().set_account_model("Redmi Note 12S".into());
+        ui.global::<Settings>().set_account_platform("Android".into());
+        let language = ui.global::<crate::Language>();
+        language.set_selected(2);
+        language.on_translate(|i, source, _| crate::locale::lookup(i as usize, &source).into());
+        language.on_member_since(|_, _| "В Oryva с марта 2025 г.".into());
+        ui.global::<App>().set_account_profile(crate::ProfileCard {
+            display_name: auth.get_name(), username: auth.get_username(), ..Default::default()
+        });
+        let settings = ui.global::<Settings>();
+        settings.on_initial(|_| "A".into());
+        settings.set_groups(slint::ModelRc::new(slint::VecModel::from(
+            crate::settings::groups("", false))));
+        settings.set_page(SettingsPage::Profile);
+        settings.set_title("Profile".into());
+        ui.global::<Shell>().set_settings_open(true);
+        ui.show().unwrap();
+        let render = |name: &str| {
+            let frame = clock.settled_frame(&ui);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::RgbaImage::from_raw(frame.width(), frame.height(), frame.as_bytes().to_vec())
+                    .unwrap().save(std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+            }
+        };
+        render("mobile-settings");
+        assert!(!settings.get_account_open());
+        let scroll = |dy| ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(175., 335.), delta_x: 0., delta_y: dy,
+        });
+        scroll(-50.);
+        render("mobile-settings-scrolled");
+        scroll(400.);
+        clock.settled_frame(&ui);
+        click(ui.window(), 170., 175.);
+        render("mobile-profile");
+        assert!(settings.get_account_open());
+        let app = ui.global::<App>();
+        app.set_favorite_open(true);
+        app.set_favorite_results(slint::ModelRc::new(slint::VecModel::from(
+            (1..=12).map(|i| crate::CollectionRow {
+                title: format!("Track {i}").into(), subtitle: "Artist".into(), ..Default::default()
+            }).collect::<Vec<_>>())));
+        ui.window().set_size(PhysicalSize::new(390, 510));
+        render("mobile-music");
+        click(ui.window(), 265., 125.);
+        assert!(app.get_favorite_artists());
+        render("mobile-music-artists");
+        ui.window().set_size(PhysicalSize::new(390, 360));
+        render("mobile-music-compact");
+        click(ui.window(), 120., 77.);
+        assert!(!app.get_favorite_artists());
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        assert!(!app.get_favorite_open());
+        assert!(settings.get_account_open());
+        ui.window().set_size(PhysicalSize::new(390, 844));
+        clock.settled_frame(&ui);
+        scroll(-1400.);
+        render("mobile-profile-actions");
+        scroll(1400.);
+        clock.settled_frame(&ui);
+        settings.set_mobile_detail(false);
+        ui.set_mobile(false);
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        render("desktop-profile");
+        assert!(settings.get_account_open());
+    }
+
+    #[test]
     fn profile_music_picker_switches_tabs_and_escape_preserves_settings() {
         use crate::{Settings, SettingsPage};
         let clock = SnapshotClock::install();
@@ -3631,7 +3720,8 @@ mod menu_tests {
             let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
             let y = bounds[1] + bounds[3] - (if classic { 0. } else { 92. }) + 24. + 97. + 28.;
             let center = w as f32 / 2.;
-            let size = (w as f32 * 0.8).min(h as f32 - 264.);
+            let footer = (h as f32 - 334.).clamp(44., 108.);
+            let size = (w as f32 * 0.8).min(h as f32 - footer - 264.);
             if classic {
                 assert!((bounds[2] - size).abs() < 1. && bounds[2] == bounds[3], "{bounds:?}");
                 assert!((bounds[0] + size / 2. - center).abs() < 1.);
@@ -3639,9 +3729,9 @@ mod menu_tests {
             } else {
                 assert!(bounds[0].abs() < 1. && bounds[1].abs() < 1.);
                 assert_eq!(bounds[2], w as f32);
-                assert_eq!(bounds[3], h as f32 - 113.);
+                assert_eq!(bounds[3], h as f32 - footer - 113.);
             }
-            assert!(y + 28. <= h as f32, "{bounds:?}");
+            assert!(y + 28. <= h as f32 - footer, "{bounds:?}");
             let queue = Rc::new(RefCell::new(PlaybackQueue::default()));
             app.set_shuffle(false);
             app.set_repeat(0);
@@ -3682,6 +3772,273 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_player_side_covers_fade_in_together() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.global::<Auth>().set_locked(false);
+        let settings = ui.global::<crate::Settings>();
+        settings.set_classic_cover(false);
+        let app = ui.global::<App>();
+        app.set_now_index(1);
+        app.set_queue_position(1);
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..3).map(|index| {
+            crate::QueueRow { index, current: index == 1, ..Default::default() }
+        }).collect::<Vec<_>>())));
+        app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![2, 1, 2])));
+        app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0, 0, 0])));
+        app.on_cover_for(|slot, _, _, _, _, _| {
+            let rgb = if slot == 2 { [0u8, 255, 0] } else { [0u8, 0, 0] };
+            slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&rgb, 1, 1))
+        });
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        let sample = |ms| {
+            clock.0.set(clock.0.get() + Duration::from_millis(ms));
+            slint::platform::update_timers_and_animations();
+            let frame = ui.window().take_snapshot().unwrap();
+            [3, 386].map(|x| frame.as_bytes()[(270 * 390 + x) * 4 + 1])
+        };
+        settings.set_classic_cover(true);
+        let before = sample(0);
+        let during = sample(235);
+        let after = sample(240);
+        for i in 0..2 {
+            assert!(before[i] < during[i] && during[i] < after[i], "{before:?} {during:?} {after:?}");
+        }
+        settings.set_classic_cover(false);
+        sample(0);
+        assert_eq!(sample(480), before);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_player_fade_covers_last_artwork_pixel() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<crate::Settings>().set_classic_cover(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![1])));
+        app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0, 0])));
+        app.on_cover_for(|_, _, _, _, _, _| slint::Image::from_rgb8(
+            slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&[255u8, 90, 0], 1, 1)
+        ));
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        let frame = clock.settled_frame(&ui);
+        let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
+        let edge = (bounds[1] + bounds[3]).round() as usize;
+        let red = |y: usize| frame.as_bytes()[(y * 390 + 4) * 4];
+        assert!(red(edge / 2) > 180);
+        for y in edge - 2..=edge + 2 {
+            assert!(red(y) < 8, "visible cover edge at {y}: {}", red(y));
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_player_swipe_has_no_header_or_details_seam() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<crate::Settings>().set_classic_cover(true);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_backdrop_frame(slint::Image::from_rgb8(
+            slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&[120u8, 24, 240], 1, 1)
+        ));
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        let start = LogicalPosition::new(120., 760.);
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerMoved { position: start });
+        window.dispatch_event(WindowEvent::PointerPressed { position: start, button });
+        for travel in [188, 376, 564, 376, 188] {
+            let position = LogicalPosition::new(120., (760 - travel) as f32);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            let frame = clock.settled_frame(&ui);
+            assert!((ui.get_player_details_reveal() - travel as f32 / 752.).abs() < 0.01);
+            // Sample the unobstructed left margin across both former hard edges.
+            let blue = |y: usize| frame.as_bytes()[(y * 390 + 4) * 4 + 2];
+            for edge in [48, 800 - travel] {
+                assert!(blue(edge - 1).abs_diff(blue(edge + 1)) < 10, "seam at y={edge}");
+            }
+            assert!(blue(800 - travel + 1) > 5);
+        }
+        window.dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(120., 572.), button });
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_player_light_speed_controls() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.global::<crate::Theme>().set_preset(8);
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_playback_rate(1.0);
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        click(ui.window(), 360., 27.);
+        clock.settled_frame(&ui);
+        click(ui.window(), 310., 58.);
+        clock.settled_frame(&ui);
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join("speed-light.png"),
+                frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
+        // The unselected first preset must have dark text against its light fill.
+        let preset = (66..90).flat_map(|y| &frame.as_slice()[y*390+45..y*390+94]);
+        assert!(preset.clone().any(|p| p.r < 90) && preset.clone().any(|p| p.r > 150));
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_player_footer_details_and_menu() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_now_title("Track".into());
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        click(window, 195., 714.);
+        assert!(app.get_mobile_lyrics());
+        app.set_mobile_lyrics(false);
+        clock.settled_frame(&ui);
+        let start = LogicalPosition::new(120., 760.);
+        let part = LogicalPosition::new(120., 660.);
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerMoved { position: start });
+        window.dispatch_event(WindowEvent::PointerPressed { position: start, button });
+        window.dispatch_event(WindowEvent::PointerMoved { position: part });
+        clock.settled_frame(&ui);
+        assert!((ui.get_player_details_reveal() - 0.125).abs() < 0.02);
+        window.dispatch_event(WindowEvent::PointerReleased { position: part, button });
+        clock.settled_frame(&ui);
+        assert!(!app.get_player_details());
+        click(window, 195., 775.);
+        clock.settled_frame(&ui);
+        assert!(app.get_player_details());
+        drag(window, 115., 170., 520.);
+        clock.settled_frame(&ui);
+        assert!(!app.get_player_details());
+        drag(window, 120., 760., 400.);
+        clock.settled_frame(&ui);
+        assert!(app.get_player_details());
+        click(window, 360., 27.);
+        clock.settled_frame(&ui);
+        assert!(app.get_player_menu());
+        // The player popup is anchored to the top-right like Library.
+        click(window, 195., 600.);
+        clock.settled_frame(&ui);
+        assert!(!app.get_player_menu() && app.get_player_details());
+        ui.global::<Auth>().set_enabled(true);
+        let weak = ui.as_weak();
+        app.on_close_fullscreen(move || weak.upgrade().unwrap().global::<App>().set_fullscreen_player(false));
+        click(window, 360., 27.);
+        clock.settled_frame(&ui);
+        click(window, 195., 240.);
+        clock.settled_frame(&ui);
+        assert_eq!(app.get_playlist_picker_track(), 0);
+        assert!(app.get_fullscreen_player() && app.get_player_details());
+        window.dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Back.into() });
+        clock.settled_frame(&ui);
+        assert_eq!(app.get_playlist_picker_track(), -1);
+        assert!(app.get_fullscreen_player() && app.get_player_details());
+        app.set_chart_can_share(true);
+        ui.set_system_clipboard_feedback(true);
+        let shared = Rc::new(Cell::new(-1));
+        app.on_share_chart_track({ let shared = shared.clone(); move |index| shared.set(index) });
+        click(window, 360., 27.);
+        clock.settled_frame(&ui);
+        click(window, 195., 346.);
+        clock.settled_frame(&ui);
+        assert_eq!(shared.get(), 0);
+        ui.invoke_copy_share_link("https://example.invalid/track".into());
+        assert_eq!(clock.1.take(), "https://example.invalid/track");
+        assert!(!ui.get_link_copied());
+        assert!(app.get_fullscreen_player() && app.get_player_details());
+        app.set_chart_can_download(true);
+        let weak = ui.as_weak();
+        app.on_download_chart_track(move |index, action| {
+            assert_eq!((index, action), (0, 0));
+            weak.upgrade().unwrap().global::<App>().set_home_download_open(true);
+        });
+        click(window, 360., 27.);
+        clock.settled_frame(&ui);
+        click(window, 195., 292.);
+        clock.settled_frame(&ui);
+        assert!(app.get_home_download_open() && app.get_fullscreen_player());
+        window.dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Back.into() });
+        clock.settled_frame(&ui);
+        assert!(!app.get_home_download_open() && app.get_fullscreen_player() && app.get_player_details());
+        let settings = ui.global::<crate::Settings>();
+        settings.set_classic_cover(false);
+        let weak = ui.as_weak();
+        settings.on_set_toggle(move |key, value| {
+            assert!(matches!(key, crate::SettingsToggle::ClassicCover));
+            weak.upgrade().unwrap().global::<crate::Settings>().set_classic_cover(value);
+        });
+        for (width, square) in [(320u32, true), (390, false)] {
+            window.set_size(PhysicalSize::new(width, 800));
+            clock.settled_frame(&ui);
+            click(window, width as f32 - 30., 27.);
+            clock.settled_frame(&ui);
+            click(window, width as f32 / 2., 58.);
+            clock.settled_frame(&ui);
+            clock.settled_frame(&ui);
+            assert_eq!(settings.get_classic_cover(), square);
+            assert!(!app.get_player_menu() && !app.get_player_details());
+        }
+        click(window, 360., 27.);
+        clock.settled_frame(&ui);
+        for (x, side) in [(95., -1), (315., 1), (95., -1)] {
+            click(window, x, 58.);
+            clock.settled_frame(&ui);
+            assert_eq!(ui.get_player_audio_page(), side);
+            assert!(app.get_player_menu() && !app.get_speed_open() && !app.get_effects_open());
+            if side < 0 {
+                click(window, 342., 42.);
+            } else {
+                window.dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Back.into() });
+            }
+            clock.settled_frame(&ui);
+            assert_eq!(ui.get_player_audio_page(), 0);
+            assert!(app.get_player_menu());
+        }
+        click(window, 195., 600.);
+        clock.settled_frame(&ui);
+        assert!(!app.get_player_menu());
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn mobile_plain_lyrics_keep_scroll_when_reopened() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -3717,6 +4074,91 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_player_release_cache_rejects_late_dates() {
+        let _clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        crate::collections::check_release_cache(&ui);
+    }
+
+    #[test]
+    fn mobile_player_artist_portrait_in_fullscreen() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_now_credits(slint::ModelRc::new(slint::VecModel::from(vec![crate::CollectionRow {
+            title: "Artist".into(), cover_slot: 1, ..Default::default()
+        }])));
+        app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0, 0])));
+        app.on_cover_for(|slot, size, radius, _, _, _| {
+            if slot != 1 || size != 18. || radius != 9. { return Default::default(); }
+            slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&[0u8, 255, 0], 1, 1))
+        });
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        let frame = clock.settled_frame(&ui);
+        assert!(frame.as_slice()[390*320..390*650].iter().filter(|p| p.g > 200 && p.r < 15 && p.b < 15).count() > 100);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_player_release_preview() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        crate::locale::install(&ui);
+        ui.global::<crate::Language>().set_selected(2);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_now_title("Полярное сияние".into());
+        app.on_release_palette(crate::vibe::release_palette);
+        app.set_now_artists("Север".into());
+        app.set_source_kind("Liked songs".into());
+        app.set_now_credits(slint::ModelRc::new(slint::VecModel::from(vec![crate::CollectionRow {
+            title: "Север".into(), subtitle: "1,87 млн слушателей в месяц".into(), cover_slot: 4, ..Default::default()
+        }])));
+        app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![1, 2, 3])));
+        app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0; 5])));
+        app.on_cover_for(|slot, _, _, blur, _, _| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("assets/visible-covers/cover-{slot}.png"));
+            let Ok(image) = image::open(path) else { return Default::default() };
+            let mut rgb = image.thumbnail(128, 128).to_rgb8();
+            if blur { rgb = image::imageops::blur(&rgb, 16.); }
+            slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(rgb.as_raw(), rgb.width(), rgb.height()))
+        });
+        app.set_queue_position(0);
+        let rows = [("Полярное сияние", "Север"), ("Огни", "Маяк"), ("Ночь", "Орбита")];
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from(rows.into_iter().enumerate().map(|(i, (title, artists))| {
+            crate::QueueRow { index: i as i32, current: i == 0, title: title.into(), artists: artists.into(), ..Default::default() }
+        }).collect::<Vec<_>>())));
+        ui.global::<crate::Comments>().set_supported(true);
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        app.set_player_details(true);
+        clock.settled_frame(&ui);
+        let before = clock.settled_frame(&ui);
+        let (year, day) = crate::locale::player_release(2, "2024-02-29");
+        app.set_now_release_year(year);
+        app.set_now_release_day(day);
+        clock.settled_frame(&ui);
+        clock.settled_frame(&ui);
+        let frame = clock.settled_frame(&ui);
+        assert!(frame.as_bytes()[505*390*4..515*390*4] == before.as_bytes()[505*390*4..515*390*4]);
+        assert!(frame.as_bytes()[530*390*4..] != before.as_bytes()[530*390*4..]);
+        if let Some(path) = std::env::var_os("ORYVA_RELEASE_PREVIEW") {
+            image::save_buffer(path, frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn mobile_queue_keeps_playing_row_fixed() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -3726,8 +4168,10 @@ mod menu_tests {
         ui.global::<Auth>().set_locked(false);
         let app = ui.global::<App>();
         app.set_now_index(1);
+        app.set_now_release_year("2024".into());
+        app.set_now_release_day("29 февраля".into());
         app.set_queue_position(1);
-        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..4).map(|index| {
+        ui.set_queue_model(slint::ModelRc::new(slint::VecModel::from((0..12).map(|index| {
             crate::QueueRow { index, current: index == 1, ..Default::default() }
         }).collect::<Vec<_>>())));
         let moved = Rc::new(Cell::new((-1, -1)));
@@ -3735,25 +4179,48 @@ mod menu_tests {
         ui.show().unwrap();
         app.set_fullscreen_player(true);
         clock.settled_frame(&ui);
-        app.set_fullscreen_queue_open(true);
+        app.set_player_details(true);
         clock.settled_frame(&ui);
         clock.settled_frame(&ui);
-        let grip = 390. - 18. - 24.;
-        let playing = 800. * 0.18 + 84. + 24. + 34.;
-        let next = playing + 68. + 28.;
+        click(window, 140., 145.);
+        clock.settled_frame(&ui);
+        assert!(app.get_fullscreen_queue_open() && !app.get_open_comments());
+        let grip = 390. - 16. - 6. - 24.;
+        let playing = 82.;
+        let next = 124. + 42. + 28.;
         let selected = Rc::new(Cell::new(-1));
         app.on_play_queue_row({ let selected = selected.clone(); move |pos| selected.set(pos) });
         click(window, 110., playing);
-        assert_eq!(selected.get(), 1);
+        assert_eq!(selected.get(), -1, "summary must not restart the playing track");
         click(window, 110., next);
         assert_eq!(selected.get(), 2);
-        click(window, grip, playing);
         assert_eq!(app.get_queue_context_position(), -1);
-        drag(window, grip, playing, next);
         drag(window, grip, next, playing - 68.);
         assert_eq!(moved.get(), (-1, -1));
-        drag(window, grip, next, next + 68.);
+        drag(window, grip, next, next + 56.);
         assert_eq!(moved.get(), (2, 3));
+        click(window, 140., 145.);
+        clock.settled_frame(&ui);
+        assert!(!app.get_fullscreen_queue_open() && app.get_player_details());
+        ui.global::<crate::Comments>().set_supported(true);
+        clock.settled_frame(&ui);
+        click(window, 140., 430.);
+        clock.settled_frame(&ui);
+        assert!(app.get_open_comments() && app.get_fullscreen_queue_open());
+        assert!(ui.global::<crate::Comments>().get_active());
+        app.on_limit_text(|text, _| text);
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "Привет".into() });
+        let panel = ui.global::<crate::Comments>();
+        assert_eq!(panel.get_draft(), "Привет");
+        panel.set_available(true);
+        panel.set_attached(true);
+        clock.settled_frame(&ui);
+        assert_eq!(panel.get_draft(), "Привет");
+        panel.set_attached(false);
+        clock.settled_frame(&ui);
+        click(window, 140., 145.);
+        clock.settled_frame(&ui);
+        assert!(app.get_fullscreen_queue_open() && !app.get_open_comments());
         ui.hide().unwrap();
     }
 
@@ -3875,6 +4342,45 @@ mod menu_tests {
             position: LogicalPosition::new(850., 260.), delta_x: 0., delta_y: -120.,
         });
         assert!(initial != header(), "wheel did not scroll the artist page");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_artist_bio_and_selection() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        crate::locale::install(&ui);
+        ui.global::<crate::Language>().set_selected(13);
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<Auth>().set_enabled(true);
+        let app = ui.global::<App>();
+        app.set_page(9);
+        app.set_detail(crate::CollectionRow {
+            kind: 3, id: "artist".into(), title: "Север".into(), subtitle: "1,8 млн слушателей".into(), ..Default::default()
+        });
+        app.set_artist_sources("Источник: Wikipedia\nCreative Commons BY-SA".into());
+        app.set_detail_description("Группа из Санкт-Петербурга. Первый альбом вышел в 2021 году. Второй альбом записан в 2024 году. В состав группы входят три музыканта.".into());
+        app.set_detail_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            title: "Огни".into(), artists: "Север".into(), duration: "3:15".into(), ..Default::default()
+        }; 8])));
+        app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from((0..8).collect::<Vec<i32>>())));
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        app.set_selection_scope(9);
+        app.set_selecting(true);
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join("artist-selection.png"),
+                frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
+        app.set_selecting(false);
+        app.set_selection_scope(-1);
+        app.set_artist_sources_open(true);
+        clock.settled_frame(&ui);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Back.into() });
+        assert!(!app.get_artist_sources_open() && app.get_page() == 9);
         ui.hide().unwrap();
     }
 
@@ -4109,6 +4615,157 @@ mod menu_tests {
         click(ui.window(), 600., 306.);
         assert_eq!(added.get(), Some((7, 1)));
         assert_eq!(app.get_playlist_picker_track(), -1);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_playlist_toolbar_actions_and_back() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        crate::locale::install(&ui);
+        ui.global::<crate::Language>().set_selected(2);
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(8);
+        app.set_track_count(2);
+        ui.set_playlist_title("Музыка".into());
+        ui.set_playlist_identity("demo".into());
+        ui.set_playlist_editable(true);
+        ui.set_playlist_first_playable(0);
+        ui.set_playlist_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            title: "Огни".into(), artists: "Север".into(), duration: "3:15".into(), ..Default::default()
+        }; 2])));
+        ui.set_playlist_matches(slint::ModelRc::new(slint::VecModel::from(vec![0,1])));
+        let hit = Rc::new(Cell::new(0));
+        ui.on_enqueue_playlist({ let h = hit.clone(); move || h.set(h.get()+1) });
+        ui.on_shuffle_playlist({ let h = hit.clone(); move || h.set(4) });
+        ui.on_play_playlist_position({ let h = hit.clone(); move |p| h.set(10+p) });
+        ui.on_liked_candidates(|query| slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            index: if query.is_empty() { 42 } else { 77 }, title: "Test".into(), ..Default::default()
+        }])));
+        ui.on_add_playlist_track({ let h = hit.clone(); move |i| h.set(i) });
+        ui.on_move_playlist_item({ let h = hit.clone(); move |a,b| h.set(100 + a*10 + b) });
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        for width in [390, 320] {
+            ui.window().set_size(PhysicalSize::new(width, 800));
+            let frame = clock.settled_frame(&ui);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join(format!("playlist-{width}.png")),
+                    frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+            }
+            let side = width as f32 * 0.82;
+            let end = (width as f32 + side) / 2.;
+            let y = side + 126.;
+            hit.set(0);
+            click(ui.window(), end - 122., y);
+            assert_eq!(hit.get(), 4);
+            click(ui.window(), end - 172., y);
+            click(ui.window(), end - 172., y);
+            assert_eq!(hit.get(), 5);
+            click(ui.window(), 65., y);
+            assert_eq!(hit.get(), 10);
+            let open_more = || {
+                click(ui.window(), end - 22., y);
+                let menu = clock.settled_frame(&ui);
+                if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                    image::save_buffer(std::path::PathBuf::from(dir).join(format!("more-{width}.png")),
+                        menu.as_bytes(), menu.width(), menu.height(), image::ColorType::Rgba8).unwrap();
+                }
+            };
+            open_more();
+            assert!(app.get_playlist_menu_open());
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Back.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Back.into() });
+            assert!(!app.get_playlist_menu_open());
+            clock.settled_frame(&ui);
+            open_more();
+            click(ui.window(), 160., 198.);
+            clock.settled_frame(&ui);
+            assert!(app.get_adding_liked());
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Back.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Back.into() });
+            assert!(!app.get_adding_liked() && app.get_page() == 8);
+            clock.settled_frame(&ui);
+            open_more();
+            click(ui.window(), 160., 198.);
+            clock.settled_frame(&ui);
+            click(ui.window(), 112., 92.);
+            clock.settled_frame(&ui);
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Test".into() });
+            let save_frame = |name| {
+                let frame = clock.settled_frame(&ui);
+                if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                    image::save_buffer(std::path::PathBuf::from(dir).join(format!("{name}-{width}.png")),
+                        frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+                }
+            };
+            save_frame("candidate");
+            click(ui.window(), width as f32 - 36., 162.);
+            clock.settled_frame(&ui);
+            let added = hit.get();
+            assert!(!app.get_adding_liked());
+            clock.settled_frame(&ui);
+            click(ui.window(), end - 72., y);
+            save_frame("sort");
+            click(ui.window(), 160., y + 146.);
+            clock.settled_frame(&ui);
+            let sort = ui.get_playlist_sort();
+            app.set_view_mode(0);
+            open_more();
+            click(ui.window(), 160., 244.);
+            save_frame("reorder");
+            assert!(app.get_ordering_playlist());
+            assert_eq!(ui.get_playlist_sort(), 0);
+            drag(ui.window(), 44., 116., 180.);
+            assert_eq!((added, sort, hit.get()), (77, 2, 101));
+            click(ui.window(), 36., 38.);
+            clock.settled_frame(&ui);
+            assert!(!app.get_ordering_playlist());
+            assert_eq!(ui.get_playlist_sort(), 2);
+            ui.set_playlist_sort(0);
+            clock.settled_frame(&ui);
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_device_and_cached_headers_share_playlist_layout() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        crate::locale::install(&ui);
+        let app = ui.global::<App>();
+        let picked = Rc::new(Cell::new(false));
+        app.on_import_local({ let picked = picked.clone(); move |folder| picked.set(!folder) });
+        app.set_page(10);
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        click(ui.window(), 195., 446.);
+        assert!(picked.get());
+        let tracks = slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            title: "Daybreak".into(), ..Default::default()
+        }; 12]));
+        app.set_local_tracks(tracks.clone());
+        app.set_local_count(12);
+        let local = clock.settled_frame(&ui);
+        app.set_page(9);
+        app.set_detail_tracks(tracks);
+        app.set_detail_matches(slint::ModelRc::new(slint::VecModel::from((0..12).collect::<Vec<i32>>())));
+        app.set_detail(crate::CollectionRow { kind: 8, id: "cached".into(), title: "Cached songs".into(), ..Default::default() });
+        for mode in [0, 1] {
+            app.set_view_mode(mode);
+            let frame = clock.settled_frame(&ui);
+            // Only the primary button is identical: upload and sort differ.
+            for y in 434..450 {
+                let play = y*390+35..y*390+204;
+                assert!(local.as_slice()[play.clone()].iter().any(|p| p.r > 210 && p.g > 210));
+                assert!(local.as_slice()[play.clone()] == frame.as_slice()[play]);
+            }
+        }
         ui.hide().unwrap();
     }
 

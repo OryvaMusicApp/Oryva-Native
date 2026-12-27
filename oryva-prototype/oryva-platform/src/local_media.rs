@@ -149,6 +149,7 @@ pub fn remove(root: &Path, id: &str) -> Result<bool, String> {
 
 #[derive(Default)]
 struct Tags {
+    release: Option<String>, original: Option<String>, date: Option<String>,
     title: Option<String>, artist: Option<String>, album: Option<String>, lyrics: Option<String>,
     cover: Option<(String, Vec<u8>)>,
 }
@@ -159,6 +160,9 @@ impl Tags {
                 Some(StandardTagKey::TrackTitle) => (&mut self.title, 500),
                 Some(StandardTagKey::Artist) => (&mut self.artist, 500),
                 Some(StandardTagKey::Album) => (&mut self.album, 500),
+                Some(StandardTagKey::ReleaseDate) => (&mut self.release, 32),
+                Some(StandardTagKey::OriginalDate) => (&mut self.original, 32),
+                Some(StandardTagKey::Date) => (&mut self.date, 32),
                 Some(StandardTagKey::Lyrics) => (&mut self.lyrics, 20_000),
                 _ => continue,
             };
@@ -234,6 +238,7 @@ pub fn import(root: &Path, source: &Path) -> Result<LocalRecord, String> {
         fs::write(folder.path().join(format!("cover.{extension}")), bytes).ok().map(|_| extension)
     });
     let track = Track { id: id.clone(), title: tags.title.unwrap_or(fallback_title), artists,
+        release_date: tags.release.or(tags.original).or(tags.date),
         artist_list: Some(artist_list), duration_ms,
         cover_url: if cover_extension.is_some() { format!("local-cover:{id}") } else { String::new() },
         album: tags.album.map(|title| AlbumCredit { id: "local".into(), title }), ..Track::default() };

@@ -1,6 +1,8 @@
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use slint::{ComponentHandle, Model, Timer, TimerMode};
+use slint::winit_030::{WinitWindowAccessor, winit::monitor::MonitorHandle};
+use oryva_core::player_state::OverlayLocation;
 
 use crate::{App, Auth, Language, MainWindow, OverlayWindow, Settings, ShortcutAction};
 
@@ -19,8 +21,19 @@ pub(super) fn restore(ui: &MainWindow) {
     }
 }
 
-pub(super) fn install(ui: &MainWindow) -> Timer {
+pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<crate::State>>) -> Timer {
     let active = Rc::new(RefCell::new(None::<OverlayWindow>));
+    ui.global::<Settings>().on_align_overlay({
+        let weak = ui.as_weak();
+        let active = active.clone();
+        move || {
+            if let Some(ui) = weak.upgrade()
+                && let Some(window) = active.borrow().as_ref().filter(|w| w.window().is_visible())
+            {
+                place(&ui, window, None);
+            }
+        }
+    });
     ui.global::<Settings>().set_overlay_available(true);
     ui.global::<Settings>().on_show_overlay({
         let weak = ui.as_weak();
@@ -33,6 +46,7 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
                 .as_ref()
                 .filter(|window| window.window().is_visible())
             {
+                window.invoke_save_location();
                 let _ = window.hide();
                 closed(&ui);
                 return;
@@ -42,13 +56,51 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
             }
             let result = (|| {
                 if active.is_none() {
-                    *active = Some(create(&ui)?);
+                    let window = create(&ui)?;
+                    let weak = window.as_weak();
+                    let main = ui.as_weak();
+                    let state = state.clone();
+                    window.on_save_location(move || {
+                        if let (Some(ui), Some(window)) = (main.upgrade(), weak.upgrade())
+                            && window.get_moved_by_user() && unlocked(&ui)
+                            && ui.global::<Settings>().get_overlay_remember()
+                            && let Some(location) = location(&window)
+                            && let Ok(mut state) = state.try_borrow_mut()
+                        {
+                            let prefs = &mut state.desktop.player.preferences.overlay;
+                            if prefs.remember_position && prefs.saved_position.as_ref() != Some(&location) {
+                                prefs.saved_position = Some(location);
+                                state.save_playback_preferences(&ui);
+                            }
+                        }
+                    });
+                    *active = Some(window);
                 }
                 let overlay = active.as_ref().expect("overlay was created");
                 publish(&ui, overlay);
                 overlay.show()?;
                 overlay.invoke_activate();
-                place(&ui, overlay);
+                let restore_position = {
+                    let state = state.clone();
+                    let main = ui.as_weak();
+                    let weak = overlay.as_weak();
+                    move || {
+                        if let (Some(ui), Some(window)) = (main.upgrade(), weak.upgrade())
+                            && window.window().is_visible() && !window.get_moved_by_user()
+                        {
+                            let saved = state.try_borrow().ok().and_then(|state| {
+                                let prefs = &state.desktop.player.preferences.overlay;
+                                prefs.saved_position.clone().filter(|_| prefs.remember_position)
+                            });
+                            place(&ui, &window, saved.as_ref());
+                        }
+                    }
+                };
+                overlay.set_moved_by_user(false);
+                restore_position();
+                // Mapping and a monitor DPI change can both resize the native
+                // window asynchronously. Correct once using its settled size.
+                Timer::single_shot(Duration::from_millis(120), restore_position);
                 Ok::<_, slint::PlatformError>(())
             })();
             settings.set_overlay_open(result.is_ok());
@@ -61,7 +113,6 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
     });
 
     let weak = ui.as_weak();
-    let mut placed = None;
     let mut minimized = false;
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
@@ -77,7 +128,6 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
             .as_ref()
             .filter(|window| window.window().is_visible())
         else {
-            placed = None;
             return;
         };
         if !settings.get_overlay_enabled() || ui.global::<Auth>().get_locked() {
@@ -85,13 +135,7 @@ pub(super) fn install(ui: &MainWindow) -> Timer {
             closed(&ui);
             return;
         }
-        let position = settings.get_overlay_position();
-        if placed
-            .replace(position)
-            .is_some_and(|previous| previous != position)
-        {
-            place(&ui, overlay);
-        }
+        overlay.invoke_save_location();
         publish(&ui, overlay);
     });
     timer
@@ -123,6 +167,7 @@ pub(super) fn create(ui: &MainWindow) -> Result<OverlayWindow, slint::PlatformEr
     let weak = overlay.as_weak();
     overlay.on_close_overlay(move || {
         if let Some(overlay) = weak.upgrade() {
+            overlay.invoke_save_location();
             let _ = overlay.hide();
         }
         if let Some(ui) = main.upgrade() {
@@ -130,7 +175,9 @@ pub(super) fn create(ui: &MainWindow) -> Result<OverlayWindow, slint::PlatformEr
         }
     });
     let main = ui.as_weak();
+    let weak = overlay.as_weak();
     overlay.window().on_close_requested(move || {
+        if let Some(window) = weak.upgrade() { window.invoke_save_location(); }
         if let Some(ui) = main.upgrade() {
             closed(&ui);
         }
@@ -153,9 +200,8 @@ pub(super) fn create(ui: &MainWindow) -> Result<OverlayWindow, slint::PlatformEr
     let weak = overlay.as_weak();
     overlay.on_drag_overlay(move || {
         if let Some(overlay) = weak.upgrade() {
-            overlay.window().with_winit_window(|window| {
-                let _ = window.drag_window();
-            });
+            overlay.set_moved_by_user(true);
+            overlay.window().with_winit_window(|window| { let _ = window.drag_window(); });
         }
     });
     let main = ui.as_weak();
@@ -238,25 +284,75 @@ fn publish(ui: &MainWindow, overlay: &OverlayWindow) {
     });
 }
 
-fn place(ui: &MainWindow, overlay: &OverlayWindow) {
-    use slint::winit_030::WinitWindowAccessor;
-    let Some(monitor) = ui
-        .window()
-        .with_winit_window(|window| window.current_monitor())
-        .flatten()
-    else {
-        return;
-    };
-    let scale = monitor.scale_factor();
-    let margin = (24.0 * scale).round() as i32;
-    let available = (monitor.size().width as i32 - overlay.window().size().width as i32).max(0);
-    let offset = match ui.global::<Settings>().get_overlay_position() {
-        0 => margin.min(available),
-        2 => (available - margin).max(0),
-        _ => available / 2,
-    };
-    overlay.window().set_position(slint::PhysicalPosition::new(
-        monitor.position().x + offset,
-        monitor.position().y + margin,
-    ));
+fn travel(monitor: &MonitorHandle, size: slint::PhysicalSize) -> [u32; 2] {
+    let screen = monitor.size();
+    [screen.width.saturating_sub(size.width), screen.height.saturating_sub(size.height)]
+}
+
+fn fraction(delta: i32, span: u32) -> u32 {
+    ((delta.max(0) as u64 * 1_000_000 + span as u64 / 2) / span.max(1) as u64).min(1_000_000) as u32
+}
+
+fn location(overlay: &OverlayWindow) -> Option<OverlayLocation> {
+    overlay.window().with_winit_window(|window| {
+        let pos = window.outer_position().ok()?;
+        let monitor = window.current_monitor()?;
+        let origin = monitor.position();
+        let [x, y] = travel(&monitor, overlay.window().size());
+        Some(OverlayLocation {
+            monitor: monitor.name(),
+            origin: [origin.x, origin.y],
+            offset: [fraction(pos.x - origin.x, x), fraction(pos.y - origin.y, y)],
+        })
+    }).flatten()
+}
+
+fn offsets([x, y]: [u32; 2], margin: u32, edge: i32, saved: Option<[u32; 2]>) -> [u32; 2] {
+    if let Some([a, b]) = saved {
+        let restore = |span: u32, f: u32| ((span as u64 * f.min(1_000_000) as u64 + 500_000) / 1_000_000) as u32;
+        return [restore(x, a), restore(y, b)];
+    }
+    let inset = margin.min(x / 2);
+    [match edge { 0 => inset, 2 => x - inset, _ => x / 2 }, margin.min(y)]
+}
+
+fn place(ui: &MainWindow, overlay: &OverlayWindow, saved: Option<&OverlayLocation>) {
+    overlay.set_moved_by_user(false);
+    // The main window can be hidden on minimize. Enumerate from the overlay.
+    let current = ui.window().with_winit_window(|w| w.current_monitor()).flatten();
+    let Some((monitor, offset)) = overlay.window().with_winit_window(|w| {
+        if let Some(saved) = saved
+            && let Some(monitor) = w.available_monitors().filter(|m| m.name() == saved.monitor)
+                .max_by_key(|m| [m.position().x, m.position().y] == saved.origin)
+        {
+            return Some((monitor, Some(saved.offset)));
+        }
+        Some((current.or_else(|| w.primary_monitor()).or_else(|| w.current_monitor())?, None))
+    }).flatten() else { return };
+    let margin = (24.0 * monitor.scale_factor()).round() as u32;
+    let edge = ui.global::<Settings>().get_overlay_position();
+    let [x, y] = offsets(travel(&monitor, overlay.window().size()), margin, edge, offset);
+    let origin = monitor.position();
+    overlay.window().set_position(slint::PhysicalPosition::new(origin.x + x as i32, origin.y + y as i32));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_edges_and_small_displays() {
+        assert_eq!(offsets([1540, 1016], 24, 0, None), [24, 24]);
+        assert_eq!(offsets([1540, 1016], 24, 1, None), [770, 24]);
+        assert_eq!(offsets([1540, 1016], 24, 2, None), [1516, 24]);
+        assert_eq!(offsets([0, 8], 36, 2, None), [0, 8]);
+    }
+
+    #[test]
+    fn remember_drag_and_clamp_on_resize() {
+        let saved = Some([fraction(791, 1540), fraction(900, 1016)]);
+        assert_eq!(offsets([1540, 1016], 24, 1, saved), [791, 900]);
+        assert_eq!(offsets([770, 508], 12, 1, saved)[1], 450);
+        assert_eq!(offsets([40, 50], 24, 1, Some([fraction(-1, 100), u32::MAX])), [0, 50]);
+    }
 }

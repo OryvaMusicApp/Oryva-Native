@@ -74,7 +74,7 @@ thread_local! {
 }
 
 #[cfg(target_os = "android")]
-fn pick_android(activity: slint::android::AndroidApp, max_edge: u32) -> (bool, Option<DynamicImage>) {
+pub(super) fn pick_android(activity: slint::android::AndroidApp, max_edge: u32) -> (bool, Option<DynamicImage>) {
     match pick_document(activity, "pickImage") {
         Ok(None) => (false, None),
         Ok(Some(bytes)) => (true, decode(bytes, max_edge)),

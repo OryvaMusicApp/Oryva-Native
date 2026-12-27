@@ -4,7 +4,7 @@ mod custom;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc,
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}};
 use oryva_core::client_track::Track;
-use oryva_platform::lyrics::{Lyrics, LyricsClient};
+use oryva_platform::lyrics::{Lyrics, LyricsClient, genius};
 use oryva_storage::SqliteStorage;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use unicode_segmentation::UnicodeSegmentation;
@@ -312,13 +312,16 @@ impl View {
                 && let Some(catalog) = catalog {
                 self.extra_needed = false;
                 let cancel = Arc::new(AtomicBool::new(false));
-                let (send, result) = mpsc::sync_channel(2);
-                for source in ["Element", "YouTube Music"] {
+                let (send, result) = mpsc::sync_channel(3);
+                for source in ["Element", "YouTube Music", "Genius"] {
                     if source == "Element" && !catalog.element.connected() { continue; }
                     let (send, flag, track, catalog) = (send.clone(), cancel.clone(), track.clone(), catalog.clone());
                     let _ = std::thread::Builder::new().name("lyrics-source".into()).spawn(move || {
-                        let lyrics = if source == "Element" { catalog.element.lyrics(&track, &flag) }
-                            else { catalog.youtube_music_lyrics(&track, &flag) };
+                        let lyrics = match source {
+                            "Element" => catalog.element.lyrics(&track, &flag),
+                            "Genius" => genius::find(&track, &flag),
+                            _ => catalog.youtube_music_lyrics(&track, &flag),
+                        };
                         if let Some(lyrics) = lyrics && !flag.load(Ordering::Acquire) { let _ = send.send((source, lyrics)); }
                     });
                 }

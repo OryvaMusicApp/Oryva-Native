@@ -44,6 +44,8 @@ pub struct Track {
     pub music_video_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_unavailable: Option<bool>,
+    #[serde(default, alias = "release_date", skip_serializing)]
+    pub release_date: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

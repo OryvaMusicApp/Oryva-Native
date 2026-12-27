@@ -273,7 +273,34 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 app.set_local_status("Importing audio on this device…".into());
                 state.local_media.start(root, paths);
             }
-            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+            #[cfg(target_os = "android")]
+            {
+                let _ = folder;
+                let Some(root) = root() else { app.set_local_status("Device storage is unavailable".into()); return };
+                let activity = crate::profile_media::PICKER_ACTIVITY.with_borrow(Clone::clone);
+                let mut state = state.borrow_mut();
+                if state.local_media.pending.is_some() { return; }
+                app.set_local_busy(true);
+                app.set_local_status("".into());
+                state.local_media.start_worker(root, move |root| {
+                    let picked = activity.ok_or("File picker unavailable")
+                        .and_then(|a| crate::profile_media::pick_document(a, "pickAudio"));
+                    match picked {
+                        Ok(Some(bytes)) => {
+                            let dir = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+                            let batch: Batch = [dir.clone()].into_iter().collect();
+                            let result = batch.run(root, None);
+                            let _ = std::fs::remove_dir_all(dir);
+                            result
+                        }
+                        other => ResultSet {
+                            records: local_media::records(root), removed: None,
+                            message: other.err().unwrap_or_default().into(),
+                        },
+                    }
+                });
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
             app.set_local_status("File picker not implemented on this platform".into());
         }
     });

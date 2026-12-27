@@ -14,10 +14,10 @@ export struct HiddenItem {
     album-id: string, album-title: string, cover-slot: int, cover-url: string,
 }
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
-export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports, ClassicCover }
+export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports, ClassicCover, OverlayRemember }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
-export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray, Crossfade }
+export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray, Crossfade, OverlayRemember }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
@@ -29,6 +29,9 @@ export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 export struct ImportChoice { original: string, candidate: string, detail: string, accepted: bool }
 export struct ImportPreview { title: string, artist: string, cover-slot: int, origin: TrackOrigin }
 export global Settings {
+    in-out property <bool> mobile-detail;
+    out property <bool> account-open: self.page == SettingsPage.Account
+        || ((!Shell.mobile || self.mobile-detail) && self.page == SettingsPage.Profile);
     in property <bool> close-to-tray;
     in property <bool> tray-available;
     in property <bool> gnome-tray;
@@ -99,6 +102,7 @@ export global Settings {
     in property <string> description;
     in property <string> version;
     in property <string> account-platform;
+    in property <string> account-model;
     pure callback initial(string) -> string;
     in property <bool> about-links-available;
     in property <string> about-message;
@@ -138,6 +142,8 @@ export global Settings {
     in property <bool> overlay-topmost;
     in property <bool> overlay-auto-show;
     in property <int> overlay-position;
+    in property <bool> overlay-remember;
+    callback align-overlay();
     in property <bool> overlay-open;
     in property <bool> overlay-auto-opened;
     in property <string> overlay-shortcut;
@@ -466,8 +472,11 @@ export component SettingSegments inherits Rectangle {
     }
 }
 
-component SettingCard inherits Rectangle {
+export component CardSurface inherits Rectangle {
     border-radius: 14px; background: Theme.ink.transparentize(Theme.light ? 0.95 : 0.93);
+}
+
+component SettingCard inherits CardSurface {
     VerticalLayout {
         padding-top: 4px; padding-bottom: 4px;
         alignment: start;
@@ -604,7 +613,7 @@ export component SettingSelect inherits Rectangle {
     }
 }
 
-component SectionHeading inherits Text {
+export component SectionHeading inherits Text {
     font-family: Settings.shortcut-font; font-size: 14px; font-weight: 600;
     color: Theme.foreground; height: 21px; vertical-alignment: center;
 }
@@ -2059,14 +2068,25 @@ export component ProfileSettings inherits VerticalLayout {
         }
     }
     if Auth.enabled && !root.ask-downloads: HorizontalLayout {
-        alignment: center; padding-top: 8px;
+        padding-top: 8px; spacing: 10px;
         SettingButton {
-            width: 208px; label: Language.t("Sign out"); enabled: !Auth.busy;
-            text-color: self.hovered ? Theme.foreground : Theme.tertiary;
+            horizontal-stretch: 1; preferred-width: 0px; height: 48px; corner-radius: 12px;
+            label: Language.t("Sign out"); enabled: !Auth.busy;
+            font-size: 13px; font-weight: 600; wrap-label: true;
+            background: Theme.ink.with-alpha(self.hovered ? 0.15 : 0.09);
+            text-color: Theme.foreground;
             clicked => {
                 if Settings.logout-downloads == 0 { root.ask-downloads = true; }
                 else { Auth.logout(Settings.logout-downloads == 1); }
             }
+        }
+        SettingButton {
+            horizontal-stretch: 1; preferred-width: 0px; height: 48px; corner-radius: 12px;
+            label: Language.t("Delete account"); enabled: !Auth.busy && !Auth.loading-sessions;
+            font-size: 13px; font-weight: 600; wrap-label: true;
+            background: self.hovered ? #ef525238 : #ef525221;
+            text-color: Theme.light ? #b42330 : #ff7077;
+            clicked => { Auth.message = ""; Settings.account-dialog = AccountDialog.Delete; }
         }
     }
 }
@@ -2303,6 +2323,7 @@ component AccountPrompt inherits Rectangle {
 
 component AccountRow inherits HorizontalLayout {
     in property <image> glyph;
+    in property <string> device-model;
     in property <string> title;
     in property <string> detail;
     height: 52px; spacing: 14px; padding-left: 16px; padding-right: 16px;
@@ -2314,7 +2335,11 @@ component AccountRow inherits HorizontalLayout {
     }
     VerticalLayout {
         horizontal-stretch: 1; alignment: center; spacing: 3px;
-        Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-weight: 500; overflow: elide; }
+        if root.device-model != "": Text {
+            text: root.device-model; color: Theme.foreground; font-size: 14px; font-weight: 600; overflow: elide;
+        }
+        Text { text: root.title; color: root.device-model == "" ? Theme.foreground : Theme.secondary;
+            font-size: root.device-model == "" ? 13.5px : 12px; font-weight: 500; overflow: elide; }
         Text { text: root.detail; color: Theme.tertiary; font-size: 12px; overflow: elide; }
     }
     @children
@@ -2383,7 +2408,9 @@ export component AccountSettings inherits VerticalLayout {
         SectionHeading { text: Language.t("This device"); }
         SettingCard {
             DeviceEntry {
-                height: 52px;
+                device-model: Settings.account-model != "" ? Settings.account-model :
+                    Auth.sessions.length > 0 ? Auth.sessions[0].device-model : "";
+                height: self.device-model == "" ? 52px : 72px;
                 platform: Auth.sessions.length > 0 ? Auth.sessions[0].platform : Settings.account-platform;
                 title: Auth.sessions.length > 0 ? Auth.sessions[0].title : self.platform + " · Oryva Native";
                 detail: Auth.sessions.length > 0 && Auth.sessions[0].time != ""
@@ -2411,7 +2438,8 @@ export component AccountSettings inherits VerticalLayout {
             for row[index] in Auth.sessions: VerticalLayout {
                 if index > 1: Rectangle { height: 1px; background: Theme.hover; }
                 if !row.current: DeviceEntry {
-                    height: 56px; platform: row.platform; title: row.title;
+                    device-model: row.device-model;
+                    height: self.device-model == "" ? 56px : 72px; platform: row.platform; title: row.title;
                     detail: row.online ? Language.t("Online now")
                         : row.seen-date != "" ? Language.t("Last active") + " " + Language.release-date(Language.selected, row.seen-date) + " " + row.seen-time
                         : row.time != "" ? Language.t("Signed in") + " " + Language.release-date(Language.selected, row.time) : "";
@@ -2433,7 +2461,7 @@ export component AccountSettings inherits VerticalLayout {
             Text { text: Language.t(Auth.session-error); color: Theme.tertiary; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
             AccountAction { background: transparent; text-color: Theme.tertiary; label: Language.t("Retry"); clicked => { Auth.manage-sessions(""); } }
         }
-        HorizontalLayout {
+        if Settings.page == SettingsPage.Account: HorizontalLayout {
             alignment: center; padding-top: 6px;
             SettingButton {
                 width: 220px; label: Language.t("Delete account") + "…";
@@ -2560,12 +2588,13 @@ component ShortcutScopeButton inherits Rectangle {
 }
 
 export component SettingsDialog inherits Rectangle {
+    in property <image> profile-avatar;
     in property <length> status-inset: 0px;
     property <length> toolbar-bottom: self.status-inset + 48px;
     in property <length> scroll-end-inset: 0px;
     callback show-donations();
     public function restore-focus() { scope.focus(); }
-    private property <bool> detail;
+    private property <bool> detail <=> Settings.mobile-detail;
     private property <int> reset-request: Shell.reset-settings;
     changed reset-request => {
         root.cancel-recording();
@@ -2595,7 +2624,7 @@ export component SettingsDialog inherits Rectangle {
         Settings.show-recording-modifiers(0);
         if was-recording { Settings.refresh-shortcuts(); }
     }
-    public function activate() { Settings.account-dialog = AccountDialog.Closed; scope.focus(); Settings.refresh-provider(); }
+    public function activate() { root.detail = false; Settings.account-dialog = AccountDialog.Closed; scope.focus(); Settings.refresh-provider(); }
     function toggle-recording(target-scope: ShortcutScope, action: ShortcutAction) {
         let already-recording = Settings.recording == action && Settings.recording-scope == target-scope;
         root.cancel-recording();
@@ -2690,17 +2719,22 @@ export component SettingsDialog inherits Rectangle {
                     clicked => { search.text = ""; Settings.search(""); nav.content-y = 0px; body.content-y = 0px; search.focus(); }
                 }
             }
+            Rectangle {
+                x: 13px; y: (Shell.mobile ? root.toolbar-bottom : 0px) + 63px;
+                width: parent.width - 24px; height: parent.height - self.y - 1px;
+                clip: Shell.mobile;
+                border-top-left-radius: Shell.mobile ? 14px : 0px;
+                border-top-right-radius: self.border-top-left-radius;
             nav := ScrollView {
                 changed content-y => {
                     if Settings.profile-scroll { Settings.profile-nav-offset = self.content-y; }
                 }
-                x: 13px; y: Shell.mobile ? 0px : 63px; width: parent.width - 24px; height: parent.height - self.y - 1px;
+                width: parent.width; height: parent.height;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
                 VerticalLayout {
                     spacing: 14px; alignment: start;
-                    padding-top: Shell.mobile ? root.toolbar-bottom + 63px : 0px;
                     padding-bottom: 12px + root.scroll-end-inset;
                     if Settings.groups.length == 0: HorizontalLayout {
                         padding-left: 10px;
@@ -2708,7 +2742,7 @@ export component SettingsDialog inherits Rectangle {
                     }
                     for group in Settings.groups: VerticalLayout {
                         spacing: 2px;
-                        HorizontalLayout {
+                        if group.title != "": HorizontalLayout {
                             padding-left: 10px;
                             padding-top: 2px; padding-bottom: 6px;
                             Text { height: 18px; text: Language.t(group.title); color: Theme.tertiary; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; vertical-alignment: center; }
@@ -2717,10 +2751,42 @@ export component SettingsDialog inherits Rectangle {
                             border-radius: 14px; background: Theme.foreground.transparentize(0.94);
                             VerticalLayout {
                                 padding: 4px; spacing: 2px;
-                                for tab in group.tabs: SettingButton {
-                                    label: Language.t(tab.title); selected: !Shell.mobile && tab.page == Settings.page; left-aligned: true;
+                                for tab in group.tabs: nav-button := SettingButton {
+                                    property <bool> profile: tab.page == SettingsPage.Profile;
+                                    property <string> display-name: Auth.enabled && Auth.name != "" ? Auth.name : Language.t(tab.title);
+                                    label: self.profile ? "" : Language.t(tab.title);
+                                    description: self.profile ? Language.t(tab.title) + ", " + self.display-name : self.label;
+                                    selected: !Shell.mobile && tab.page == Settings.page; left-aligned: true;
                                     corner-radius: 10px; font-family: Settings.shortcut-font;
-                                    height: self.icon-size + 16px;
+                                    height: self.profile ? 76px : self.icon-size + 16px;
+                                    if nav-button.profile: HorizontalLayout {
+                                        padding-left: 10px; padding-right: Shell.mobile ? 36px : 10px;
+                                        spacing: Shell.mobile ? 14px : 10px; cross-axis-alignment: center;
+                                        Rectangle {
+                                            width: Shell.mobile ? 56px : 48px; height: self.width; border-radius: Shell.mobile ? 14px : 12px;
+                                            background: Theme.ink.transparentize(0.92);
+                                            if Auth.enabled && root.profile-avatar.width > 0: Image {
+                                                source: root.profile-avatar; image-fit: cover;
+                                                width: 100%; height: 100%;
+                                            }
+                                            if !Auth.enabled || root.profile-avatar.width == 0: Text {
+                                                text: Settings.initial(nav-button.display-name);
+                                                horizontal-alignment: center; vertical-alignment: center;
+                                                color: Theme.foreground; font-size: 23px; font-weight: 600;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 4px; alignment: center;
+                                            Text {
+                                                text: nav-button.display-name; overflow: elide;
+                                                color: Theme.foreground; font-size: Shell.mobile ? 18px : 16px; font-weight: 650;
+                                            }
+                                            if !Auth.enabled || Auth.username != "": Text {
+                                                text: Auth.enabled ? "@" + Auth.username : Language.t("Offline session");
+                                                color: Theme.secondary; font-size: Shell.mobile ? 14px : 13px; overflow: elide;
+                                            }
+                                        }
+                                    }
                                     trailing-inset: Shell.mobile ? 32px : 0px;
                                     if Shell.mobile: Image {
                                         x: parent.width - 26px; width: 16px; height: 16px;
@@ -2730,7 +2796,7 @@ export component SettingsDialog inherits Rectangle {
                                     text-color: self.selected ? Theme.foreground : Theme.secondary;
                                     accessible-role: AccessibleRole.tab;
                                     accessible-item-selected: self.selected;
-                                    icon: root.page-icon(tab.page);
+                                    icon: self.profile ? @image-url("") : root.page-icon(tab.page);
                                     clicked => {
                                         root.cancel-recording(); Settings.select-page(tab.page);
                                         if Shell.mobile { scope.focus(); root.detail = true; body.content-y = 0px; }
@@ -2741,6 +2807,7 @@ export component SettingsDialog inherits Rectangle {
                     }
                 }
             }
+            }
         }
         Rectangle {
             visible: !Shell.mobile || root.detail;
@@ -2750,10 +2817,13 @@ export component SettingsDialog inherits Rectangle {
             border-radius: Shell.mobile ? 0px : 20px; background: Shell.mobile ? Theme.canvas : Theme.surface.transparentize(0.66); clip: true;
             if Shell.mobile: MobileGlass {
                 z: 1; y: 0px; height: root.toolbar-bottom + 24px;
+                cover-edge: Settings.page == SettingsPage.Profile;
             }
             VerticalLayout {
                 padding-left: Shell.mobile ? 14px : Settings.page == SettingsPage.Account ? 20px : 24px;
-                padding-right: self.padding-left; padding-top: Shell.mobile ? 0px : Settings.page == SettingsPage.Account ? 14px : 24px;
+                padding-right: self.padding-left;
+                padding-top: Shell.mobile ? (Settings.page == SettingsPage.Profile ? 0px : root.toolbar-bottom + 8px)
+                    : Settings.page == SettingsPage.Account ? 14px : 24px;
                 spacing: Settings.page == SettingsPage.Account ? 20px : 14px;
                 if !Shell.mobile: HorizontalLayout {
                     spacing: 16px;
@@ -2775,6 +2845,9 @@ export component SettingsDialog inherits Rectangle {
                 }
                 page-viewport := Rectangle {
                     vertical-stretch: 1;
+                    clip: Shell.mobile && Settings.page != SettingsPage.Profile;
+                    border-top-left-radius: self.clip ? 14px : 0px;
+                    border-top-right-radius: self.border-top-left-radius;
                     body := ScrollView {
                     changed content-y => {
                         if Settings.profile-scroll { Settings.profile-body-offset = self.content-y; }
@@ -2816,8 +2889,8 @@ export component SettingsDialog inherits Rectangle {
                         ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
                     content-width: self.visible-width;
                     rows := VerticalLayout {
+                        padding-top: Shell.mobile && Settings.page == SettingsPage.Profile ? root.toolbar-bottom + 8px : 0px;
                         spacing: 16px; alignment: start; padding-bottom: 16px + root.scroll-end-inset;
-                        padding-top: Shell.mobile ? root.toolbar-bottom + 8px : 0px;
                         if Shell.mobile && Settings.page != SettingsPage.Account && Settings.page != SettingsPage.Profile && Settings.description != "": HorizontalLayout {
                             padding-left: Settings.page == SettingsPage.About ? 42px : 0px;
                             Text {
@@ -2946,17 +3019,6 @@ export component SettingsDialog inherits Rectangle {
                         }
                         if Settings.page == SettingsPage.Appearance: VerticalLayout {
                             spacing: 28px;
-                            if Settings.device-phone: SettingCard {
-                                SettingRow {
-                                    title: Language.t("Full-bleed player artwork");
-                                    description: Language.t("Turn off to use the classic square cover.");
-                                    SettingSwitch {
-                                        label: Language.t("Full-bleed player artwork");
-                                        checked: !Settings.classic-cover;
-                                        toggled(value) => { Settings.set-toggle(SettingsToggle.ClassicCover, !value); }
-                                    }
-                                }
-                            }
                             if Settings.theme-entries.length > 0 || (Settings.show-custom-color && Settings.theme == 10): SettingCard {
                                 for entry in Settings.theme-entries: SettingRow {
                                     title: Language.t(entry.title); description: Language.t(entry.description);
@@ -3287,6 +3349,10 @@ export component SettingsDialog inherits Rectangle {
                                     label: Language.t(entry.title); checked: Settings.overlay-enabled;
                                     toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayEnabled, value); }
                                 }
+                                if entry.id == SettingId.OverlayRemember: SettingSwitch {
+                                    label: Language.t(entry.title); enabled: Settings.overlay-enabled; checked: Settings.overlay-remember;
+                                    toggled(value) => { Settings.set-toggle(SettingsToggle.OverlayRemember, value); }
+                                }
                                 if entry.id == SettingId.OverlayPosition: positions := Rectangle {
                                     property <length> segment: max(81px, left-label.preferred-width + 16px, middle-label.preferred-width + 16px, right-label.preferred-width + 16px);
                                     width: self.segment * 3 + 10px; height: 34px; border-radius: 11px;
@@ -3407,7 +3473,7 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
         }
-        if Settings.account-dialog != AccountDialog.Closed && Settings.page == SettingsPage.Account && !Auth.locked: AccountPrompt {
+        if Settings.account-dialog != AccountDialog.Closed && Settings.account-open && !Auth.locked: AccountPrompt {
             z: 3; width: Shell.window-width; height: Shell.window-height;
             x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
             dismiss => { root.outside-click(); }

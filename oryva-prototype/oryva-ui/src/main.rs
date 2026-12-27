@@ -586,6 +586,8 @@ impl State {
         app.set_outgoing_cover(0);
         app.set_crossfade_progress(1.);
         app.set_now_title("".into());
+        app.set_now_release_year(Default::default());
+        app.set_now_release_day(Default::default());
         app.set_now_artists("".into());
         app.set_now_credits(Default::default());
         app.set_library_offset(0.0);
@@ -617,6 +619,8 @@ impl State {
         app.set_detail_context("".into());
         app.set_detail_country("".into());
         app.set_playing_context("".into());
+        app.set_source_kind("".into());
+        app.set_source_title("".into());
         app.set_popular_model(ModelRc::default());
         app.set_search_artists(ModelRc::default());
         app.set_trending_model(ModelRc::default());
@@ -718,6 +722,7 @@ impl State {
                     if track.music_video_type.is_none() { track.music_video_type.clone_from(&old.music_video_type); }
                     if track.artist_list.is_none() { track.artist_list.clone_from(&old.artist_list); }
                     if track.album.is_none() { track.album.clone_from(&old.album); }
+                    if track.release_date.is_none() { track.release_date.clone_from(&old.release_date); }
                     if track.cover_url.is_empty() { track.cover_url.clone_from(&old.cover_url); }
                     if track.title == track.id { track.title.clone_from(&old.title); }
                     if track.artists.is_empty() { track.artists.clone_from(&old.artists); }
@@ -742,6 +747,7 @@ impl State {
                         if !track.artists.is_empty() { old.artists = track.artists; }
                     }
                     if old.album.is_none() { old.album = track.album; }
+                    if old.release_date.is_none() { old.release_date = track.release_date; }
                     if old.duration_ms <= 0. && track.duration_ms > 0. {
                         old.duration_ms = track.duration_ms;
                     }
@@ -1544,7 +1550,20 @@ fn run_ui(
     #[cfg(target_os = "linux")]
     {
         // Slint needs a platform before setting the Wayland app_id / X11 WM_CLASS.
-        slint::BackendSelector::new().select()?;
+        let mut backend = slint::BackendSelector::new();
+        // xdg_toplevel has no absolute positioning. Both Slint windows share
+        // one event loop, so use XWayland when available. Keep the Wayland
+        // session environment intact for portal shortcuts and child processes.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            && std::env::var_os("ORYVA_NATIVE_WAYLAND").is_none()
+        {
+            use slint::winit_030::winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11};
+            let mut builder = EventLoop::with_user_event();
+            builder.with_x11();
+            backend = backend.with_winit_event_loop_builder(builder);
+        }
+        backend.select()?;
         slint::set_xdg_app_id("oryva-native")?;
     }
     let options = Options::from_env();
@@ -1850,7 +1869,7 @@ fn run_ui(
     comments::install(&ui, state.clone());
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
-        timers.push(overlay::install(&ui));
+        timers.push(overlay::install(&ui, state.clone()));
         timers.extend(global_shortcuts::install(&ui, state.clone()));
     }
     if account_enabled {
@@ -2128,6 +2147,52 @@ fn prefetch_queue_neighbors(state: &mut State, cursor: i32) {
     }
 }
 
+// Resolve the queue's origin while its collection is still available. Keep
+// the label when the user browses away; never display opaque context IDs.
+fn player_source(ui: &MainWindow, state: &State, context: &str, track: Option<&Track>)
+    -> (&'static str, SharedString)
+{
+    let app = ui.global::<App>();
+    let album = || track.and_then(|t| t.album.as_ref()).map(|a| a.title.as_str()).unwrap_or("");
+    let detail = || if app.get_detail_context().as_str() == context { app.get_detail().title } else { SharedString::default() };
+    if let Some(id) = context.strip_prefix("playlist:") {
+        if let Some(mix) = state.mixes.iter().find(|m| m.id == id) {
+            return ("Mix", mix.title.clone());
+        }
+        let title = state.playlists.iter().find(|p| p.id == id).map(|p| p.title.as_str().into())
+            .or_else(|| state.saved_playlists.iter().chain(&state.youtube_playlists)
+                .find(|p| p.id.as_str() == id).map(|p| p.title.clone()))
+            .unwrap_or_else(|| if state.playlist_context == context { ui.get_playlist_title() } else { detail() });
+        return ("Playlist", title);
+    }
+    if context.starts_with("album:") {
+        let title = detail();
+        return ("Album", if title.is_empty() { album().into() } else { title });
+    }
+    if context.starts_with("artist:") {
+        let title = detail();
+        return ("Artist", if title.is_empty() { track.map_or("", |t| t.artists.as_str()).into() } else { title });
+    }
+    let label = match context {
+        "connect" if !album().is_empty() => return ("Album", album().into()),
+        "connect" => "Oryva Connect",
+        "likes" => "Liked Songs",
+        "local" => "My tracks",
+        "library" => "Library",
+        "recent" => "Recently played",
+        "history" => "History",
+        "profile:bio" => "Profile",
+        "search" => "Search",
+        "my-vibe" => "My Vibe",
+        s if s.starts_with("radio:vibe:") => "My Vibe",
+        s if s.starts_with("radio:") => "Radio",
+        s if s.starts_with("trends:") => "Trending",
+        _ if !album().is_empty() => return ("Album", album().into()),
+        _ => "Queue",
+    };
+    (label, SharedString::default())
+}
+
 fn publish_player(ui: &MainWindow, state: &mut State) {
     if state.mirror.is_some() && matches!(state.desktop.player.status, Status::Playing | Status::Loading) {
         state.mirror = None;
@@ -2156,10 +2221,17 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     let remote = state.mirror.as_ref();
     app.set_mirroring(remote.is_some());
     let current = remote.map(|r| &r.queue[0]).or_else(|| queue.current());
-    ui.global::<Comments>().set_supported(state.desktop.account_owner().is_some()
-        && current.is_some_and(|track| oryva_platform::account::comments::supported(&track.id)));
+    let context = if remote.is_some() { "connect" } else { queue.context().unwrap_or_default() };
     let index = current.and_then(|track| state.index_of(&track.id));
     let artwork_changed = index != state.shown_index;
+    if app.get_playing_context().as_str() != context || app.get_source_kind().is_empty()
+        || (artwork_changed && (context.is_empty() || context == "connect" || app.get_source_title().is_empty())) {
+        let (kind, title) = player_source(ui, state, context, current);
+        app.set_source_kind(kind.into());
+        app.set_source_title(title);
+    }
+    ui.global::<Comments>().set_supported(state.desktop.account_owner().is_some()
+        && current.is_some_and(|track| oryva_platform::account::comments::supported(&track.id)));
     let fade = state.desktop.crossfade_progress().filter(|_| remote.is_none() && index.is_some());
     if artwork_changed {
         let slot = state.shown_index.filter(|_| index.is_some() && player.fullscreen)
@@ -2171,6 +2243,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         state.shown_index = index;
         app.set_now_index(index.map_or(-1, |index| index as i32));
         app.set_now_title(current.map_or("", |track| track.title.as_str()).into());
+        let stored = index.and_then(|i| state.track(i)).cloned();
+        state.collections.releases.select(ui, current, stored.as_ref());
         app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
         let mut credits = current.map(collections::player_credits).unwrap_or_default();
         for credit in &mut credits {
@@ -2180,7 +2254,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             }
         }
         let catalog = state.catalog.clone().filter(|_| current.is_some_and(|t| !t.id.starts_with("local:")));
-        state.collections.load_portraits(catalog, &mut credits);
+        state.collections.load_portraits(catalog, &mut credits, ui.global::<Language>().get_selected() as usize);
         app.set_now_credits(ModelRc::new(VecModel::from(credits)));
         app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
         app.set_now_origin(current.map_or(TrackOrigin::Unmarked, |track| track_origin(&track.id)));
@@ -2818,6 +2892,7 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 }
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
+    ui.global::<App>().on_release_palette(vibe::release_palette);
     ui.global::<App>().on_cover_pending({
         let state = state.clone();
         move |slot, _, _| slot > 0 && state.try_borrow().is_ok_and(|s| s.covers.awaiting_cover(slot as usize - 1))
