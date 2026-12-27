@@ -150,7 +150,7 @@ mod tests {
         });
         let mut library = LikedLibrary::default();
         let (sender, rx) = std::sync::mpsc::channel();
-        let events = Events { sender, window: Default::default() };
+        let events = Events { sender, window: Default::default(), signing_out: Default::default() };
         library.set_owner("fixture:b".into());
         cache("fixture:b").restore(&mut library, &events);
         assert!(library.snapshot().is_none() && rx.try_recv().is_err());
