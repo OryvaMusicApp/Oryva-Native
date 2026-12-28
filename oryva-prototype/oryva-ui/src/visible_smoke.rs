@@ -2060,7 +2060,10 @@ pub fn start_home_lower(ui: &MainWindow) -> Timer {
     app.on_prepare_chart_menu({ let action = menu.clone(); move |index| action.set(index) });
     app.on_open_release({ let action = release.clone(); move |index| action.set(index) });
     app.on_open_chart_artist({ let action = artist.clone(); move |index| action.set(index) });
-    app.on_play_chart({ let action = play.clone(); move |index| action.set(index) });
+    app.on_play_chart({ let action = play.clone(); move |index, weekly| {
+        assert!(weekly);
+        action.set(index);
+    } });
     app.on_enqueue_track({ let action = queue.clone(); move |index, _| action.set(index) });
     let weak = ui.as_weak();
     let mut step = 0;

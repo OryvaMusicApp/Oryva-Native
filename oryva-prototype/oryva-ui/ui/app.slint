@@ -676,7 +676,8 @@ export global App {
     callback toggle-shuffle();
     callback cycle-repeat();
     callback play-index(int);
-    callback play-chart(int);
+    callback play-chart(int, bool);
+    callback start-station(int);
     callback share-chart-track(int);
     callback share-oryva-element(string, string, string);
     in-out property <string> share-element-url;
@@ -896,7 +897,7 @@ component TrackActions inherits VerticalLayout {
     spacing: 2px;
     if root.available && App.chart-can-share: TrackActionItem {
         text: Language.t("Start station"); row-height: 30px; icon: @image-url("icons/radio.svg");
-        clicked => { let index = root.index; root.dismiss(); App.play-chart(index); }
+        clicked => { let index = root.index; root.dismiss(); App.start-station(index); }
     }
     if !App.chart-can-share: TrackActionItem {
         text: Language.t("Play"); row-height: 30px;
@@ -2984,6 +2985,7 @@ component LyricsEditor inherits Rectangle {
 
 export struct CommentRow { id: string, author: string, initial: string, date: string, avatar: int, body: string, mine: bool, photo: bool }
 export global Comments {
+    in property <bool> refreshing-authors;
     in property <bool> supported;
     in-out property <bool> active;
     in property <bool> available;
@@ -3005,6 +3007,16 @@ export global Comments {
     callback profile(string);
     pure callback valid(string, bool) -> bool;
     changed active => { self.refresh(); }
+}
+
+component CommentAvatar inherits Rectangle {
+    in property <CommentRow> item;
+    width: 32px; height: 32px; border-radius: 16px; background: Theme.elevated;
+    Text { text: root.item.initial; horizontal-alignment: center; vertical-alignment: center; color: Theme.foreground; font-size: 12px; }
+    if root.item.avatar > 0: Image {
+        source: App.cover-for(root.item.avatar, 32px, 16px, false, App.cover-epochs[root.item.avatar], App.cover-retry-epoch);
+        width: 32px; height: 32px;
+    }
 }
 
 component FormInput inherits Rectangle {
@@ -3054,7 +3066,7 @@ component DiscussionPanel inherits VerticalLayout {
             }
         }
     }
-    Timer { running: !root.embedded && Comments.busy; interval: 100ms; triggered => { Comments.refresh(); } }
+    Timer { running: !root.embedded && (Comments.busy || Comments.refreshing-authors); interval: 100ms; triggered => { Comments.refresh(); } }
     if Comments.error != "": Text {
         text: Language.t(Comments.error); color: Theme.secondary; wrap: word-wrap;
     }
@@ -3080,13 +3092,8 @@ component DiscussionPanel inherits VerticalLayout {
                 spacing: 12px;
                 Rectangle {
                     width: 32px;
-                    Rectangle {
-                        y: 0px; height: 32px; border-radius: 16px; background: Theme.elevated;
-                        Text { text: item.initial; horizontal-alignment: center; vertical-alignment: center; color: Theme.foreground; font-size: 12px; }
-                        if item.avatar > 0: Image {
-                            source: App.cover-for(item.avatar, 32px, 16px, false, App.cover-epochs[item.avatar], App.cover-retry-epoch);
-                            width: 32px; height: 32px;
-                        }
+                    CommentAvatar {
+                        y: 0px; item: item;
                         TouchArea { enabled: !Comments.busy; mouse-cursor: pointer; clicked => { Comments.profile(item.id); } }
                     }
                 }
@@ -3143,7 +3150,7 @@ component DiscussionPanel inherits VerticalLayout {
     if Comments.available || (root.embedded && Comments.supported && Comments.active): Rectangle {
         height: 52px;
         FormInput {
-            compact: true; limit: 500; border-radius: 18px;
+            compact: true; limit: 500; border-radius: 18px; border-width: 0px;
             leading: 36px; trailing: 40px; text <=> Comments.draft;
             enabled: !Comments.busy || (root.embedded && !Comments.available);
             init => { if root.embedded && App.open-comments && self.enabled { self.focus(); } }
@@ -3679,7 +3686,7 @@ component PlayerTitle inherits Rectangle {
     options := TrackMenu {
         context-only: true; x: 0px; y: 0px;
         play => {
-            if self.index != App.now-index { App.play-chart(self.index); }
+            if self.index != App.now-index { App.play-index(self.index); }
             else if !App.playing { App.play-pause(); }
         }
     }
@@ -4201,18 +4208,34 @@ component PlayerDetails inherits Rectangle {
                 }
             }
             discussion := DetailCard {
+                property <bool> has-preview: Comments.supported && Comments.rows.length > 0;
+                property <length> collapsed: self.has-preview ? 98px : 72px;
                 title: "Comments"; expanded: root.show-comments; show-icon: Comments.supported;
-                height: 84px + root.comments-progress * (clamp(scroll.height - 164px - queue-card.preview - artist-card.height, 176px, 360px)
+                height: self.collapsed + root.comments-progress * (84px - self.collapsed + clamp(scroll.height - 164px - queue-card.preview - artist-card.height, 176px, 360px)
                     + (Comments.attached ? 88px : 0px) + (Comments.viewer.width > 0 ? 188px : 0px));
                 clip: true;
-                if root.comments-progress == 0: Text {
-                    x: 14px; y: 36px; height: 38px; width: parent.width - 28px; color: Theme.secondary; font-size: 14px; wrap: word-wrap; overflow: elide;
+                if root.comments-progress == 0 && self.has-preview: Rectangle {
+                    property <CommentRow> latest: Comments.rows[0];
+                    x: 14px; y: 42px; height: 42px; width: parent.width - 28px;
+                    CommentAvatar { x: 0px; y: 5px; item: parent.latest; }
+                    Text {
+                        x: 44px; y: 0px; height: 20px; width: max(0px, parent.width - 44px);
+                        text: parent.latest.author; color: Theme.foreground; font-weight: 600; font-size: 14px; overflow: elide;
+                    }
+                    Text {
+                        x: 44px; y: 21px; height: 20px; width: max(0px, parent.width - 44px);
+                        text: parent.latest.body != "" ? parent.latest.body : Language.t("Open photo");
+                        color: Theme.secondary; font-size: 14px; overflow: elide;
+                    }
+                }
+                if root.comments-progress == 0 && !self.has-preview: Text {
+                    x: 14px; y: 36px; height: 26px; width: parent.width - 28px; color: Theme.secondary; font-size: 14px; overflow: elide;
                     text: !Comments.supported ? Language.t("Comments are unavailable for this track")
                         : Comments.busy ? Language.t("Loading…") : Comments.error != "" ? Language.t(Comments.error)
-                        : Comments.rows.length > 0 ? Comments.rows[0].body : Language.t("No comments yet");
+                        : Language.t("No comments yet");
                 }
                 TouchArea {
-                    enabled: Comments.supported; y: 0px; height: root.show-comments ? 42px : 84px;
+                    enabled: Comments.supported; y: 0px; height: root.show-comments ? 42px : discussion.collapsed;
                     clicked => { App.toggle-detail(true); }
                 }
                 if root.comments-progress > 0: DiscussionPanel {
@@ -6541,7 +6564,7 @@ component VisibleHome inherits Rectangle {
             cards: chart;
             near-viewport: self.visible && self.y + App.scroll-offset < root.height + 100px
                 && self.y + self.height + App.scroll-offset > -100px;
-            open(card) => { if card.index >= 0 { App.play-chart(card.index); } }
+            open(card) => { if card.index >= 0 { App.play-chart(card.index, index == 0); } }
         }
         }
     }
@@ -9468,7 +9491,9 @@ export component MainWindow inherits Window {
     property <bool> preview-comments: self.mobile && App.fullscreen-player && App.player-details
         && Comments.supported && !Auth.locked;
     changed preview-comments => { if self.preview-comments { Comments.active = true; } }
-    Timer { running: root.preview-comments && Comments.busy; interval: 100ms; triggered => { Comments.refresh(); } }
+    changed discussion-expanded => { if self.discussion-expanded && Comments.active { Comments.refresh(); } }
+    property <bool> discussion-expanded: App.open-comments && self.preview-comments;
+    Timer { running: root.preview-comments && (Comments.busy || Comments.refreshing-authors); interval: 100ms; triggered => { Comments.refresh(); } }
     property <bool> discussion-visible: self.preview-comments || ((App.fullscreen-player ? !self.mobile && App.fullscreen-queue-open : Shell.queue-open) && !Auth.locked);
     changed discussion-visible => { if !self.discussion-visible { Comments.active = false; } }
     in property <bool> loading;

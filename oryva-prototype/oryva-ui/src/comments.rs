@@ -10,10 +10,39 @@ fn comment_time(value: &serde_json::Value) -> String {
     date.map(|t| t.with_timezone(&chrono::Local).format("%d. %m. %Y. %H:%M").to_string()).unwrap_or_default()
 }
 use oryva_platform::account::comments::{Action, Comment, Update, supported};
-use slint::{ComponentHandle, VecModel};
+use slint::{ComponentHandle, Model, VecModel};
 use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
 type Prepared = (image::DynamicImage, Vec<u8>);
+type Reply = mpsc::Receiver<Result<Update, &'static str>>;
+
+fn author_name<'a>(display: &'a str, username: &'a str, saved: &'a str) -> &'a str {
+    [display.trim(), username.trim()].into_iter().find(|s| !s.is_empty()).unwrap_or(saved)
+}
+
+fn comment_row(c: &Comment, ui: &MainWindow, state: &mut State) -> CommentRow {
+    let card = ui.global::<App>().get_account_profile();
+    let own = c.mine && state.desktop.account_owner() == Some(card.owner.as_str());
+    let author = if own { author_name(&card.display_name, &card.username, &c.author) } else { &c.author };
+    let avatar = if own {
+        card.avatar_slot
+    } else {
+        c.avatar.as_deref().and_then(|url| {
+            let url = url.trim();
+            if url.starts_with("/v1/") {
+                Some(format!("https://lane-app.site{url}"))
+            } else {
+                Some(state.catalog.as_ref()?.profile_media_url(url))
+            }
+        }).map_or(0, |url| state.register_cover(&url))
+    };
+    CommentRow {
+        id: c.id.to_string().into(), author: author.into(), avatar,
+        initial: author.trim().chars().next().unwrap_or('?').to_uppercase().to_string().into(),
+        date: comment_time(&c.created_at).into(), body: c.text.as_str().into(),
+        mine: c.mine, photo: c.has_photo,
+    }
+}
 
 fn prepare_photo(image: image::DynamicImage) -> Option<Prepared> {
     let mut rgba = image
@@ -43,7 +72,9 @@ fn prepare_photo(image: image::DynamicImage) -> Option<Prepared> {
 struct Discussion {
     navigate: Option<(String, String)>,
     key: Option<(String, String)>,
-    pending: Option<mpsc::Receiver<Result<Update, &'static str>>>,
+    pending: Option<Reply>,
+    author: Option<(u64, Reply)>,
+    checked: std::collections::HashSet<u64>,
     items: Vec<Comment>,
     before: Option<u64>,
     loaded: bool,
@@ -68,7 +99,7 @@ impl Discussion {
             }
             Update::Deleted(id) => self.items.retain(|c| c.id != id),
             Update::Photo(_) => {}
-            Update::Profile(backend, name) => self.navigate = Some((backend, name)),
+            Update::Profile(p) => self.navigate = Some((p.backend, p.social.username)),
         }
     }
 
@@ -98,6 +129,7 @@ impl Discussion {
             panel.set_error("".into());
             panel.set_more(false);
             panel.set_busy(false);
+            panel.set_refreshing_authors(false);
             panel.set_available(false);
         }
         if !panel.get_active() {
@@ -164,31 +196,9 @@ impl Discussion {
                     self.apply(update);
                     panel.set_available(self.loaded);
                     panel.set_more(self.before.is_some());
-                    panel.set_rows(
-                        Rc::new(VecModel::from(
-                            self.items
-                                .iter()
-                                .map(|c| CommentRow {
-                                    id: c.id.to_string().into(),
-                                    author: c.author.as_str().into(),
-                                    initial: c.author.trim().chars().next().unwrap_or('?').to_uppercase().to_string().into(),
-                                    date: comment_time(&c.created_at).into(),
-                                    avatar: c.avatar.as_deref().and_then(|url| {
-                                        let url = url.trim();
-                                        if url.starts_with("/v1/") {
-                                            Some(format!("https://lane-app.site{url}"))
-                                        } else {
-                                            Some(state.catalog.as_ref()?.profile_media_url(url))
-                                        }
-                                    }).map_or(0, |url| state.register_cover(&url)),
-                                    body: c.text.as_str().into(),
-                                    mine: c.mine,
-                                    photo: c.has_photo,
-                                })
-                                .collect::<Vec<_>>(),
-                        ))
-                        .into(),
-                    );
+                    let rows = self.items.iter().map(|c| comment_row(c, ui, state)).collect::<Vec<_>>();
+                    panel.set_rows(Rc::new(VecModel::from(rows)).into());
+                    panel.set_refreshing_authors(true);
                 }
                 Err(error) => {
                     if !self.loaded { panel.set_available(false); }
@@ -202,6 +212,32 @@ impl Discussion {
         } else if let Some(action) = action {
             action
         } else {
+            // Resolve one public profile at a time without disabling the composer.
+            if let Some((id, rx)) = &self.author {
+                match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Ok(Ok(Update::Profile(p))) => {
+                        if let Some((i, c)) = self.items.iter_mut().enumerate().find(|(_, c)| c.id == *id) {
+                            c.author = author_name(p.display_name.as_deref().unwrap_or_default(),
+                                &p.social.username, &c.author).to_owned();
+                            c.avatar = p.avatar_url;
+                            panel.get_rows().set_row_data(i, comment_row(c, ui, state));
+                        }
+                    }
+                    _ => {} // Private or unavailable profile: retain the published snapshot.
+                }
+                self.author = None;
+            }
+            let limit = if ui.global::<crate::Shell>().get_mobile() && !ui.global::<App>().get_open_comments() { 1 } else { self.items.len() };
+            if let Some(c) = self.items.iter().take(limit).find(|c| !c.mine && !self.checked.contains(&c.id)) {
+                let (result, rx) = mpsc::sync_channel(1);
+                let command = Command::Comments { owner: owner.clone(), track: track.clone(), action: Action::Profile(c.id), result };
+                if state.account_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok()) {
+                    self.checked.insert(c.id);
+                    self.author = Some((c.id, rx));
+                }
+            }
+            panel.set_refreshing_authors(self.author.is_some());
             return;
         };
         let action = match action {
@@ -334,6 +370,13 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     panel.on_valid(move |text, attached| {
         (attached || !text.trim().is_empty()) && text.encode_utf16().count() <= 500
     });
+}
+
+#[test]
+fn current_comment_name_precedes_saved_snapshot() {
+    assert_eq!(author_name(" Новое ", "handle", "old"), "Новое");
+    assert_eq!(author_name(" ", "handle", "old"), "handle");
+    assert_eq!(author_name("", "", "old"), "old");
 }
 
 #[test]

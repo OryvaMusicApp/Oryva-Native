@@ -2184,6 +2184,8 @@ fn player_source(ui: &MainWindow, state: &State, context: &str, track: Option<&T
         "history" => "History",
         "profile:bio" => "Profile",
         "search" => "Search",
+        "home:weekly" => "Listening right now",
+        "home:all-time" => "Most listened of all time",
         "my-vibe" => "My Vibe",
         s if s.starts_with("radio:vibe:") => "My Vibe",
         s if s.starts_with("radio:") => "Radio",
@@ -3493,7 +3495,26 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     {
         let weak = weak.clone();
         let state = state.clone();
-        ui.global::<App>().on_play_chart(move |index| {
+        ui.global::<App>().on_play_chart(move |index, weekly| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let (cards, context) = if weekly {
+                (app.get_weekly_chart(), "home:weekly")
+            } else {
+                (app.get_all_time_chart(), "home:all-time")
+            };
+            let mut state = state.borrow_mut();
+            let indices: Vec<_> = cards.iter().filter_map(|card| usize::try_from(card.index).ok())
+                .filter(|&i| state.track(i).is_some_and(|t| t.only_on_device.is_none())).collect();
+            let Some(start) = indices.iter().position(|&i| i as i32 == index) else { return };
+            state.play_catalog(&indices, start, context);
+            publish_player(&ui, &mut state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.global::<App>().on_start_station(move |index| {
             let Some(ui) = weak.upgrade() else { return };
             let Ok(index) = usize::try_from(index) else { return };
             let mut state = state.borrow_mut();

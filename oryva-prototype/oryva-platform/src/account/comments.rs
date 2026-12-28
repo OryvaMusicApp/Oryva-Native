@@ -59,7 +59,7 @@ pub enum Update {
     Posted(Comment),
     Deleted(u64),
     Photo(Vec<u8>),
-    Profile(String, String),
+    Profile(Box<crate::catalog::PublicProfile>),
 }
 
 impl AccountClient {
@@ -118,7 +118,7 @@ impl AccountClient {
                 {
                     return Err(Error::InvalidResponse);
                 }
-                Ok(Update::Profile(profile.backend, profile.social.username))
+                Ok(Update::Profile(Box::new(profile)))
             }
             Action::Photo(id) if id > 0 => {
                 #[derive(Deserialize)]
