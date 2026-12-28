@@ -1790,26 +1790,35 @@ fn set_tracks(ui: &MainWindow, state: &mut State, indices: Vec<usize>, artist_ti
     }.into());
     app.set_detail_duration(duration(state, &indices));
     if target.kind == ARTIST {
+        for (&index, title) in indices.iter().zip(artist_titles) {
+            if let Some(track) = state.remote_tracks.get_mut(&index)
+                && !title.is_empty() && title.as_str() != track.id && title.as_str() != track.title
+                && !crate::prefer_cyrillic(title.as_str(), &track.title) {
+                track.title = title.to_string();
+            }
+        }
+        let search = ui.get_search_model();
+        for (pos, mut row) in search.iter().enumerate() {
+            if let Some(track) = state.remote_tracks.get(&(row.index as usize))
+                && track.title != row.title.as_str() {
+                row.title = track.title.as_str().into();
+                search.set_row_data(pos, row);
+            }
+        }
         refresh_artist_saved(ui, state);
         if let Some(files) = &state.desktop.downloads {
             app.set_artist_downloaded(model(indices.iter().map(|&i| state.track(i).is_some_and(|t|
                 crate::downloads::QUALITIES.into_iter().any(|q| files.contains(&t.id, q)))).collect()));
         }
     }
-    app.set_detail_tracks(model(indices.iter().enumerate().map(|(i, &index)| {
-        let mut row = state.track_row(index);
-        if let Some(title) = artist_titles.get(i).filter(|title| !title.is_empty()) {
-            row.title = title.clone();
-        }
-        row
-    }).collect()));
+    app.set_detail_tracks(model(indices.iter().map(|&index| state.track_row(index)).collect()));
     state.collections.indices = indices;
     filter_detail(ui, state);
 }
 
 fn playback_track(track: &Track, index: usize, row: Option<crate::TrackRow>) -> Track {
     let mut track = track.clone();
-    // Keep the artist shelf's localized title without changing the shared catalog.
+    // A row may have been refreshed since the queue selection was built.
     if let Some(row) = row && row.index == index as i32 && !row.title.is_empty() && row.title != track.title.as_str() {
         track.title = row.title.to_string();
     }

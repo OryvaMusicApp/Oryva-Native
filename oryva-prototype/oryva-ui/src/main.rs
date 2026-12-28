@@ -725,7 +725,7 @@ impl State {
                     if track.album.is_none() { track.album.clone_from(&old.album); }
                     if track.release_date.is_none() { track.release_date.clone_from(&old.release_date); }
                     if track.cover_url.is_empty() { track.cover_url.clone_from(&old.cover_url); }
-                    if track.title == track.id { track.title.clone_from(&old.title); }
+                    if prefer_title(&track, &old.title) { track.title.clone_from(&old.title); }
                     if track.artists.is_empty() { track.artists.clone_from(&old.artists); }
                     if track.duration_ms <= 0.0 { track.duration_ms = old.duration_ms; }
                     if old.cover_url != track.cover_url {
@@ -738,6 +738,7 @@ impl State {
                     // available. Enrich that identity without replacing likes.
                     let needs_cover = old.cover_url.is_empty() && !track.cover_url.is_empty();
                     let old = self.remote_tracks.get_mut(&index).expect("registered track");
+                    if prefer_title(old, &track.title) { old.title = track.title; }
                     if old.music_video_type.is_none() { old.music_video_type = track.music_video_type; }
                     if track.artist_list.as_ref().is_some_and(|new| !new.is_empty()
                         && old.artist_list.as_ref().is_none_or(|prev| prev.len() < new.len()
@@ -1086,6 +1087,27 @@ fn track_origins_leave_youtube_and_unknown_sources_unmarked() {
     assert_eq!(track_origin("local:abc"), TrackOrigin::Local);
     assert_eq!(track_origin("au:abc"), TrackOrigin::Audius);
     assert_eq!(track_origin("el:123"), TrackOrigin::Element);
+}
+
+fn prefer_cyrillic(current: &str, candidate: &str) -> bool {
+    let cyrillic = |s: &str| s.chars().any(|c| matches!(c, '\u{0400}'..='\u{04ff}'));
+    !cyrillic(current) && cyrillic(candidate)
+}
+
+fn prefer_title(track: &Track, candidate: &str) -> bool {
+    !candidate.is_empty() && candidate != track.id
+        && (track.title.is_empty() || track.title == track.id
+            || prefer_cyrillic(&track.title, candidate))
+}
+
+#[test]
+fn localized_recording_title_survives_either_arrival_order() {
+    let mut track = Track { id: "song".into(), title: "Rozovoye vino".into(), ..Default::default() };
+    assert!(prefer_title(&track, "Розовое вино"));
+    assert!(!prefer_title(&track, "Other"));
+    track.title = "Розовое вино".into();
+    assert!(!prefer_title(&track, "Rozovoye vino"));
+    assert!(!prefer_title(&track, "song"));
 }
 
 /// A transport cursor change should not reset a large virtualized queue.
@@ -2242,7 +2264,12 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_outgoing_cover(slot.unwrap_or(0));
     }
     app.set_crossfade_progress(fade.unwrap_or(1.));
-    let title = current.map_or("", |track| track.title.as_str());
+    let title = current.map_or("", |track| {
+        index.and_then(|i| state.remote_tracks.get(&i))
+            .filter(|stored| remote.is_none() && !stored.title.is_empty() && stored.title != stored.id
+                && !prefer_title(stored, &track.title))
+            .unwrap_or(track).title.as_str()
+    });
     if app.get_now_title() != title { app.set_now_title(title.into()); }
     if artwork_changed {
         state.shown_index = index;

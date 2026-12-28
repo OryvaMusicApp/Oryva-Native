@@ -1815,11 +1815,18 @@ pub fn process_mouse_input(
     );
     let accepted = r.has_aborted();
     // Oryva: resolve nested scrolling once per touch, before any move.
-    if result.grabbed && matches!(mouse_event, MouseEvent::Pressed { .. }) && mouse_event.is_from_touch() {
+    if (result.grabbed || result.delayed.is_some())
+        && matches!(mouse_event, MouseEvent::Pressed { .. }) && mouse_event.is_from_touch()
+    {
         let mut horizontal_child = false;
         for (weak, filter) in result.item_stack.iter().rev() {
-            if matches!(filter, InputEventFilterResult::ForwardAndInterceptGrab)
-                && let Some(item) = weak.upgrade()
+            let Some(item) = weak.upgrade() else { continue };
+            // A swipe row delays the press before grabbing it. Register it now so
+            // vertical drift cannot hand an already horizontal swipe to the list.
+            if let Some(swipe) = item.downcast::<crate::items::SwipeGestureHandler>() {
+                let swipe = swipe.as_pin_ref();
+                horizontal_child |= swipe.handle_swipe_left() || swipe.handle_swipe_right();
+            } else if matches!(filter, InputEventFilterResult::ForwardAndInterceptGrab)
                 && let Some(flick) = item.downcast::<crate::items::Flickable>()
             {
                 horizontal_child = flick.as_pin_ref().register_touch_path(&item, horizontal_child);

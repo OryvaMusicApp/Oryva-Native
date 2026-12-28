@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.oryva.nativepreview" android:versionCode="253" android:versionName="2.0.0.253-local">
+    package="app.oryva.nativepreview" android:versionCode="268" android:versionName="2.0.0.268-local">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>

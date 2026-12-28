@@ -4454,6 +4454,48 @@ mod menu_tests {
         clock.settled_frame(&ui);
         assert_eq!(swipe(190.), 2);
         assert_eq!(queued.get(), 3);
+
+        // Android finger zero, with enough vertical drift to start scrolling a long list.
+        use i_slint_core::{input::TouchPhase::*, lengths::LogicalPoint, platform::InternalEvent};
+        app.set_track_count(24);
+        app.set_visible_liked_count(24);
+        app.set_liked_dates(slint::ModelRc::new(slint::VecModel::from(vec!["".into(); 24])));
+        ui.set_list_model(slint::ModelRc::new(slint::VecModel::from((0..24).map(|index| crate::TrackRow {
+            index, title: "Track".into(), artists: "Artist".into(), ..Default::default()
+        }).collect::<Vec<_>>())));
+        clock.settled_frame(&ui);
+        let touch = |phase, x, dy| {
+            clock.0.set(clock.0.get() + Duration::from_millis(16));
+            slint::platform::update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+                id: 0, position: LogicalPoint::new(x, y as f32 + dy), phase,
+                event_time: None, history: Default::default(),
+            }));
+        };
+        let offset = app.get_scroll_offset();
+        touch(Started, 240., 0.);
+        touch(Moved, 206., -3.);
+        touch(Moved, 175., -16.);
+        touch(Ended, 175., -16.);
+        clock.settled_frame(&ui);
+        assert_eq!(app.get_scroll_offset(), offset, "horizontal swipe moved the page");
+        assert_eq!(queued.get(), 3);
+        touch(Started, 345., 0.);
+        touch(Ended, 345., 0.);
+        assert_eq!(queued.get(), 4, "short swipe must keep the queue button tappable");
+        clock.settled_frame(&ui);
+        touch(Started, 240., 0.);
+        touch(Moved, 165., -14.);
+        touch(Moved, 45., -20.);
+        assert_eq!(queued.get(), 4);
+        touch(Ended, 45., -20.);
+        assert_eq!(queued.get(), 5, "full swipe must enqueue once on release");
+        clock.settled_frame(&ui);
+        touch(Started, 240., 0.);
+        touch(Moved, 231., -50.);
+        touch(Ended, 231., -50.);
+        assert!(app.get_scroll_offset() < offset);
+        assert_eq!(queued.get(), 5);
         ui.hide().unwrap();
     }
 
@@ -4779,6 +4821,62 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_library_hold_consumes_release_and_drag_cancels() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(3);
+        app.set_library_rows(slint::ModelRc::new(slint::VecModel::from(vec![crate::CollectionRow {
+            kind: crate::collections::OWNED, id: "owned".into(), title: "Музыка".into(), ..Default::default()
+        }])));
+        let opened = Rc::new(Cell::new(0));
+        app.on_open_collection({ let opened = opened.clone(); move |_| opened.set(opened.get() + 1) });
+        ui.show().unwrap();
+        for list in [false, true] {
+            app.set_library_list(list);
+            clock.settled_frame(&ui);
+            let y = smoke_target_y(&ui, 80., 60..600, "owned", -1);
+            let position = LogicalPosition::new(80., y);
+            let button = PointerEventButton::Left;
+            for dx in [20., 0.] {
+                window.dispatch_event(WindowEvent::PointerPressed { position, button });
+                let position = LogicalPosition::new(80. + dx, y);
+                window.dispatch_event(WindowEvent::PointerMoved { position });
+                clock.0.set(clock.0.get() + Duration::from_millis(510));
+                slint::platform::update_timers_and_animations();
+                window.dispatch_event(WindowEvent::PointerReleased { position, button });
+                assert_eq!(app.get_library_context_open(), dx == 0.);
+                assert_eq!(opened.get(), 0);
+            }
+            assert_eq!(app.get_library_context_entry().id, "owned");
+            let check_motion = || {
+                ui.window().take_snapshot().unwrap();
+                clock.0.set(clock.0.get() + Duration::from_millis(120));
+                slint::platform::update_timers_and_animations();
+                assert!(ui.get_library_lift() > 0. && ui.get_library_lift() < 1.);
+            };
+            check_motion();
+            let frame = clock.settled_frame(&ui);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join(format!("library-hold-{list}.png")),
+                    frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+            }
+            click(window, 16., 100.);
+            assert!(!app.get_library_context_open());
+            check_motion();
+            clock.settled_frame(&ui);
+            assert_eq!(ui.get_library_lift(), 0.);
+            click(window, 80., y);
+            assert_eq!(opened.replace(0), 1);
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn mobile_playlist_toolbar_actions_and_back() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -4818,16 +4916,62 @@ mod menu_tests {
             let side = width as f32 * 0.82;
             let end = (width as f32 + side) / 2.;
             let y = side + 126.;
+            use i_slint_core::{input::TouchPhase, lengths::LogicalPoint, platform::InternalEvent};
+            let touch = |phase| ui.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+                id: 0, position: LogicalPoint::new(width as f32 / 2., 120.), phase,
+                event_time: None, history: Default::default(),
+            }));
+            let hold = || {
+                touch(TouchPhase::Started);
+                clock.0.set(clock.0.get() + Duration::from_millis(510));
+                slint::platform::update_timers_and_animations();
+                assert!(app.get_playlist_menu_open(), "holding the artwork opens the menu before release");
+                touch(TouchPhase::Ended);
+            };
+            let halfway = |name| {
+                ui.window().take_snapshot().unwrap();
+                clock.0.set(clock.0.get() + Duration::from_millis(140));
+                slint::platform::update_timers_and_animations();
+                let frame = ui.window().take_snapshot().unwrap();
+                let progress = ui.get_playlist_lift();
+                assert!(progress > 0. && progress < 1.);
+                assert!(if app.get_playlist_menu_open() { progress > 0.5 } else { progress < 0.5 });
+                // At this height the only non-black surface is the placeholder cover.
+                let row = &frame.as_slice()[160 * width as usize..161 * width as usize];
+                let span = row.iter().filter(|pixel| pixel.r > 5).count() as f32;
+                assert!(span > 220f32.min(width as f32 * 0.6) && span < side, "{name}: cover width {span}");
+                if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                    image::save_buffer(std::path::PathBuf::from(dir).join(format!("{name}-{width}.png")),
+                        frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+                }
+            };
+            hold();
+            halfway("opening");
+            let lifted = clock.settled_frame(&ui);
+            assert!(app.get_playlist_menu_open() && ui.get_playlist_lift() == 1.);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join(format!("lifted-{width}.png")),
+                    lifted.as_bytes(), lifted.width(), lifted.height(), image::ColorType::Rgba8).unwrap();
+            }
+            click(ui.window(), 4., 400.);
+            assert!(!app.get_playlist_menu_open(), "outside margin dismisses the full-window menu");
+            halfway("returning");
+            let dismissed = clock.settled_frame(&ui);
+            assert_eq!(ui.get_playlist_lift(), 0.);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join(format!("dismissed-{width}.png")),
+                    dismissed.as_bytes(), dismissed.width(), dismissed.height(), image::ColorType::Rgba8).unwrap();
+            }
             hit.set(0);
-            click(ui.window(), end - 122., y);
+            click(ui.window(), end - 72., y);
             assert_eq!(hit.get(), 4);
-            click(ui.window(), end - 172., y);
-            click(ui.window(), end - 172., y);
+            click(ui.window(), end - 122., y);
+            click(ui.window(), end - 122., y);
             assert_eq!(hit.get(), 5);
             click(ui.window(), 65., y);
             assert_eq!(hit.get(), 10);
             let open_more = || {
-                click(ui.window(), end - 22., y);
+                hold();
                 let menu = clock.settled_frame(&ui);
                 if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
                     image::save_buffer(std::path::PathBuf::from(dir).join(format!("more-{width}.png")),
@@ -4841,7 +4985,7 @@ mod menu_tests {
             assert!(!app.get_playlist_menu_open());
             clock.settled_frame(&ui);
             open_more();
-            click(ui.window(), 160., 198.);
+            click(ui.window(), 160., 334.);
             clock.settled_frame(&ui);
             assert!(app.get_adding_liked());
             ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Back.into() });
@@ -4849,7 +4993,7 @@ mod menu_tests {
             assert!(!app.get_adding_liked() && app.get_page() == 8);
             clock.settled_frame(&ui);
             open_more();
-            click(ui.window(), 160., 198.);
+            click(ui.window(), 160., 334.);
             clock.settled_frame(&ui);
             click(ui.window(), 112., 92.);
             clock.settled_frame(&ui);
@@ -4867,14 +5011,14 @@ mod menu_tests {
             let added = hit.get();
             assert!(!app.get_adding_liked());
             clock.settled_frame(&ui);
-            click(ui.window(), end - 72., y);
+            click(ui.window(), end - 22., y);
             save_frame("sort");
             click(ui.window(), 160., y + 146.);
             clock.settled_frame(&ui);
             let sort = ui.get_playlist_sort();
             app.set_view_mode(0);
             open_more();
-            click(ui.window(), 160., 244.);
+            click(ui.window(), 160., 380.);
             save_frame("reorder");
             assert!(app.get_ordering_playlist());
             assert_eq!(ui.get_playlist_sort(), 0);

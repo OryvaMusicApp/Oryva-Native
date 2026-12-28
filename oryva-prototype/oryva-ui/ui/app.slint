@@ -570,6 +570,12 @@ export global App {
     callback open-artist-source(string);
     in-out property <bool> artist-sources-open;
     in-out property <bool> playlist-menu-open;
+    in-out property <Point> cover-origin;
+    in-out property <length> cover-side;
+    public function lift-cover(origin: Point, side: length) {
+        self.cover-origin = origin;
+        self.cover-side = side;
+    }
     in-out property <bool> adding-liked;
     in-out property <bool> ordering-playlist;
     in-out property <bool> deleting-playlist;
@@ -801,6 +807,7 @@ component ScrollingCover inherits Rectangle {
 }
 
 component PlaylistArtwork inherits Rectangle {
+    in property <length> decode-size: self.width;
     in property <bool> youtube-liked;
     in property <string> provider;
     in property <int> fallback-slot;
@@ -817,11 +824,13 @@ component PlaylistArtwork inherits Rectangle {
         source: @image-url("icons/playlist-fill.svg"); colorize: Theme.tertiary;
     }
     if !root.loaded && root.provider == "" && root.slots.length == 1: CoverArt {
+        decode-size: root.decode-size;
         reveal: true; cover-slot: root.slots[0];
         radius: root.border-radius; show-missing-icon: true;
     }
     if !root.loaded && root.provider == "" && root.slots.length > 1: Rectangle {
         for slot[i] in root.slots: CoverArt {
+            decode-size: (root.decode-size - 1.5px) / 2;
             reveal: true;
             property <bool> tall: root.slots.length == 2 || (root.slots.length == 3 && i == 0);
             x: (root.slots.length == 3 ? i > 0 : mod(i, 2) == 1) ? root.side + 1.5px : 0px;
@@ -833,11 +842,11 @@ component PlaylistArtwork inherits Rectangle {
     // Keep the collage or service artwork visible until a custom image decodes.
     property <bool> loaded: custom-art.source.width > 0;
     custom-art := Image {
-        property <image> original: root.custom > 0 ? App.cover-for(root.custom, root.width, root.border-radius,
+        property <image> original: root.custom > 0 ? App.cover-for(root.custom, root.decode-size, root.border-radius,
             false, App.cover-epochs[root.custom], App.cover-retry-epoch) : @image-url("");
         source: root.youtube-liked ? Shell.youtube-liked-cover :
             self.original.width > 0 || root.fallback-slot <= 0 ? self.original :
-            App.cover-for(root.fallback-slot, root.width, root.border-radius, false,
+            App.cover-for(root.fallback-slot, root.decode-size, root.border-radius, false,
                 App.cover-epochs[root.fallback-slot], App.cover-retry-epoch);
         width: parent.width; height: parent.height; image-fit: cover;
         opacity: root.loaded ? 1 : 0;
@@ -845,15 +854,79 @@ component PlaylistArtwork inherits Rectangle {
     }
 }
 
+component PlaylistPress inherits TouchArea {
+    in property <bool> hold-enabled;
+    in property <string> identity;
+    callback held();
+    callback tap();
+    property <bool> consumed;
+    changed identity => { hold.stop(); self.consumed = true; }
+    clicked => { if !self.consumed { root.tap(); } }
+    moved => {
+        if hold.running && (abs(self.mouse-x - self.pressed-x) > 10px || abs(self.mouse-y - self.pressed-y) > 10px) {
+            hold.stop();
+            self.consumed = true;
+        }
+    }
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down {
+            self.consumed = false;
+            if self.hold-enabled && Shell.mobile && event.button == PointerEventButton.left { hold.start(); }
+        }
+        if event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.up { hold.stop(); }
+        root.pointer(event);
+    }
+    callback pointer(PointerEvent);
+    hold := Timer {
+        interval: 480ms; running: false;
+        triggered => {
+            self.stop();
+            if root.pressed && root.enabled && root.hold-enabled {
+                root.consumed = true;
+                root.held();
+            }
+        }
+    }
+}
+
+component PlaylistPanel inherits MenuSurface {
+    in property <float> reveal: 1;
+    opacity: clamp((self.reveal - 0.25) / 0.75, 0, 1);
+    transform-scale-x: 0.95 + 0.05 * self.opacity;
+    transform-scale-y: self.transform-scale-x;
+    states [ mobile when Shell.mobile: { background: Theme.elevated; backdrop-blur: 0px; } ]
+}
+
+component LiftedArtwork inherits PlaylistArtwork {
+    in property <float> progress;
+    in property <length> target-side;
+    in property <length> menu-top;
+    in property <Point> origin;
+    in property <length> center-x;
+    // Keep a single cache key while the displayed square changes size.
+    decode-size: max(App.cover-side, self.target-side);
+    width: App.cover-side + (self.target-side - App.cover-side) * self.progress;
+    height: self.width; border-radius: 12px;
+    x: (self.center-x - self.target-side / 2) * self.progress
+        + (App.cover-origin.x - self.origin.x) * (1 - self.progress);
+    y: (self.menu-top - self.target-side - 12px) * self.progress
+        + (App.cover-origin.y - self.origin.y) * (1 - self.progress);
+}
+
 component EditableArtwork inherits PlaylistArtwork {
     in property <bool> editable;
     callback change(bool);
     public function open() { artwork-options.show(); }
-    TouchArea {
+    PlaylistPress {
         enabled: root.editable && !Auth.busy;
+        hold-enabled: true;
+        held => {
+            App.lift-cover(root.absolute-position, root.width);
+            App.playlist-menu-open = true;
+        }
         mouse-cursor: pointer;
-        clicked => { root.open(); }
-        pointer-event(event) => {
+        tap => { root.open(); }
+        pointer(event) => {
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.down { root.open(); }
         }
     }
@@ -1951,7 +2024,7 @@ component TrackListRow inherits QueueSwipe {
     if root.separate-artists: ArtistLinks {
         x: artist-hit.x;
         y: artist-hit.y; height: artist-hit.height;
-        width: min(artist-hit-label.preferred-width + 8px, max(0px, min(
+        width: root.search-smoke-row ? artist-hit.width : min(artist-hit-label.preferred-width + 8px, max(0px, min(
             heart.visible ? heart.x - 10px : root.width,
             root.playlist-row ? root.album-x - 12px : root.width - (root.artist-row ? (root.short-row ? 84px : 140px) : 96px)
         ) - self.x));
@@ -6955,15 +7028,18 @@ component CollectionTile inherits Rectangle {
     in property <CollectionRow> entry;
     in property <bool> list-layout;
     in property <bool> library-actions;
+    in property <bool> lifting;
     in property <bool> search-row;
     property <length> tile-size: list-layout ? 48px : self.width;
     height: list-layout ? 64px : tile-size + 54px;
     border-radius: library-actions && list-layout ? 12px : 6px;
     background: list-layout && (hit.has-hover || search-keys.has-focus) ? Theme.hover : transparent;
     animate background { duration: 150ms; }
-    Rectangle {
+    tile-cover := Rectangle {
         x: root.list-layout ? 8px : 0px; y: self.x;
         width: root.tile-size; height: self.width;
+        opacity: Shell.mobile && root.lifting && App.library-context-entry.id == root.entry.id
+            && (root.entry.kind == 1 || root.entry.kind == 4) ? 0 : 1;
         border-radius: root.library-actions && root.list-layout ? 10px : root.entry.kind == 7 ? 6px : 8px;
         clip: true;
         if root.entry.kind == 0: LikedTile { width: 100%; height: 100%; border-radius: parent.border-radius; }
@@ -7040,10 +7116,19 @@ component CollectionTile inherits Rectangle {
             return reject;
         }
     }
-    hit := TouchArea {
+    hit := PlaylistPress {
+        identity: root.entry.id;
+        hold-enabled: root.library-actions && root.entry.kind >= 1 && root.entry.kind <= 5 && root.entry.id != "";
         mouse-cursor: pointer;
-        clicked => { App.open-collection(root.entry); }
-        pointer-event(event) => {
+        tap => { App.open-collection(root.entry); }
+        held => {
+            App.lift-cover(tile-cover.absolute-position, tile-cover.width);
+            App.library-context-entry = root.entry;
+            App.library-context-x = self.absolute-position.x + self.mouse-x;
+            App.library-context-y = self.absolute-position.y + self.mouse-y;
+            App.library-context-open = true;
+        }
+        pointer(event) => {
             if event.kind == PointerEventKind.move && App.smoke-collection-target != ""
                 && root.entry.id == App.smoke-collection-target {
                 App.smoke-target-hit = true;
@@ -7052,10 +7137,7 @@ component CollectionTile inherits Rectangle {
                 root.show-options(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
             if root.library-actions && event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                App.library-context-entry = root.entry;
-                App.library-context-x = self.absolute-position.x + self.mouse-x;
-                App.library-context-y = self.absolute-position.y + self.mouse-y;
-                App.library-context-open = true;
+                self.held();
             }
         }
     }
@@ -7344,6 +7426,7 @@ component LibraryTab inherits Rectangle {
 }
 
 component LibraryIndex inherits Rectangle {
+    in property <bool> lifting;
     in property <length> status-inset: 0px;
     property <int> view-key: self.tab + (self.list-layout ? 4 : 0);
     property <bool> restoring: true;
@@ -7579,6 +7662,7 @@ component LibraryIndex inherits Rectangle {
                 entry: root.entries[line * root.stride + column];
                 list-layout: root.list-layout;
                 library-actions: true;
+                lifting: root.lifting;
                 x: column * (root.tile-width + root.gap); y: parent.inset;
                 width: root.list-layout ? parent.width - (Shell.mobile ? 16px : 32px) : root.tile-width;
             }
@@ -9678,6 +9762,16 @@ export component MainWindow inherits Window {
     property <bool> library-menu-allowed: App.page == 3 && !Auth.locked && !Shell.settings-open
         && !Shell.search-open && !App.fullscreen-player;
     changed library-menu-allowed => { if !self.library-menu-allowed { App.library-context-open = false; } }
+    property <Point> playlist-anchor;
+    // Keep both timelines alive while the transient menu is being removed.
+    out property <float> playlist-lift: App.playlist-menu-open ? 1 : 0;
+    out property <float> library-lift: App.library-context-open ? 1 : 0;
+    animate playlist-lift, library-lift {
+        duration: !root.mobile || App.reduced-motion ? 0ms
+            : App.playlist-menu-open || App.library-context-open ? 300ms : 240ms;
+        easing: cubic-bezier(0.22, 0.65, 0.35, 1);
+    }
+    property <string> playlist-action;
     property <bool> queue-menu-allowed: self.show-player && !Auth.locked && !Shell.settings-open && !Shell.search-open
         && (App.fullscreen-player ? App.fullscreen-queue-open : Shell.queue-open);
     changed queue-menu-allowed => { if !self.queue-menu-allowed { App.queue-context-position = -1; } }
@@ -10044,6 +10138,7 @@ export component MainWindow inherits Window {
                     vibe-expanded <=> root.vibe-expanded;
                 }
                 if App.page == 3: LibraryIndex {
+                    lifting: root.library-lift > 0;
                     status-inset: root.mobile-library ? shortcuts.y : 0px;
                 }
                 if App.page == 10 && !root.mobile: LocalTracksPage { }
@@ -10086,7 +10181,8 @@ export component MainWindow inherits Window {
                     x: root.mobile ? 14px : 16px; y: 8px - self.overlap; width: parent.width - 2 * self.x; height: parent.height - self.y;
                     content-width: self.width;
                     content-height: self.overlap + detail.height + Shell.dock-space;
-                    interactive: detail.mobile-list && !detail.confirming-delete && !App.playlist-menu-open;
+                    // The window overlay blocks new touches. Keep the current grab until release.
+                    interactive: detail.mobile-list;
                     detail := Rectangle {
                     x: 0px; y: playlist-scroll.overlap; width: playlist-scroll.width;
                     height: self.mobile-list ? max(playlist-scroll.height - playlist-scroll.overlap, self.list-top + 16px +
@@ -10123,6 +10219,18 @@ export component MainWindow inherits Window {
                         if self.previous-sort != 0 { root.filter-playlist(); }
                     }
                     property <bool> confirming-delete <=> App.deleting-playlist;
+                    property <string> action: root.playlist-action;
+                    changed action => {
+                        if self.action == "add" {
+                            App.end-selection();
+                            self.candidates = root.liked-candidates("");
+                            self.picking-track = true;
+                        } else if self.action == "order" { self.toggle-order(); }
+                        else if self.action == "rename" { playlist-name.begin-edit(); }
+                        else if self.action == "description" { playlist-bio.begin-edit(); }
+                        else if self.action == "cover" { playlist-art.open(); }
+                        root.playlist-action = "";
+                    }
                     property <int> dragging: -1;
                     property <int> destination: -1;
                     property <length> drag-distance;
@@ -10159,6 +10267,7 @@ export component MainWindow inherits Window {
                         width: root.mobile ? min(340px, (parent.width + 28px) * 0.82) : 168px; height: self.width; border-radius: root.mobile ? 12px : 10px;
                         public function open() { editable-cover.open(); }
                         editable-cover := EditableArtwork {
+                        opacity: root.mobile && root.playlist-lift > 0 ? 0 : 1;
                         width: parent.width; height: parent.height; border-radius: parent.border-radius;
                         provider: root.playlist-pin.provider;
                         fallback-slot: root.playlist-pin.fallback-slot;
@@ -10223,7 +10332,7 @@ export component MainWindow inherits Window {
                         width: parent.width - (root.mobile ? 2 * self.x : self.x);
                         height: root.mobile ? 44px : 32px; spacing: root.mobile ? 0px : 8px; alignment: start; cross-axis-alignment: center;
                         if root.mobile: MobilePlayButton {
-                            width: max(44px, toolbar.width - 50px * (2 + (App.selecting ? 0 : 1) + (root.playlist-editable ? 1 : 0)));
+                            width: max(44px, toolbar.width - 50px * (App.selecting ? 2 : 3));
                             enabled: root.playlist-first-playable >= 0;
                             clicked => { root.play-playlist-position(root.playlist-first-playable); }
                         }
@@ -10322,83 +10431,14 @@ export component MainWindow inherits Window {
                             enabled: !Auth.busy && !detail.reordering;
                             clicked => { App.end-selection(); detail.picking-track = !detail.picking-track; }
                         }
-                        if root.mobile && root.playlist-editable: Rectangle { width: 6px; }
-                        more := PlaylistMenuButton {
-                            clicked => { shortcuts.focus(); App.playlist-menu-open = true; }
-                            visible: !root.mobile || root.playlist-editable;
-                            width: root.mobile ? (root.playlist-editable ? 44px : 0px) : 32px; height: self.width;
-                            label: Language.t("More");
-                        }
-                    }
-                    if App.playlist-menu-open: Rectangle {
-                        z: 7; y: -playlist-scroll.content-y - playlist-scroll.overlap;
-                        height: playlist-scroll.height;
-                        background: root.mobile ? #0005 : transparent;
-                        TouchArea { clicked => { App.playlist-menu-open = false; } }
-                        MenuSurface {
-                            width: min(268px, parent.width - 16px);
-                            height: min(rows.preferred-height, max(0px, parent.height - Shell.dock-space - 16px));
-                            x: root.mobile ? (parent.width - self.width) / 2 : clamp(toolbar.x + more.x, 8px, parent.width - self.width - 8px);
-                            y: root.mobile ? (parent.height - Shell.dock-space - self.height) / 2 : max(8px, min(toolbar.y + toolbar.height + 8px, parent.height - self.height - 8px));
-                            background: Theme.elevated;
-                            TouchArea {}
-                            Flickable {
-                                content-width: self.width; content-height: rows.preferred-height;
-                                interactive: self.content-height > self.height;
-                                rows := VerticalLayout {
-                                    y: 0px; width: parent.width; height: self.preferred-height;
-                                    padding: 6px; spacing: 2px;
-                                    if root.mobile: MenuItem {
-                                        text: Language.t("Add from Liked Songs"); icon: @image-url("icons/add.svg");
-                                        enabled: !Auth.busy && root.playlist-editable && App.track-count > 0;
-                                        clicked => {
-                                            App.playlist-menu-open = false; App.end-selection();
-                                            detail.candidates = root.liked-candidates("");
-                                            detail.picking-track = true;
-                                        }
-                                    }
-                                    if root.mobile: MenuItem {
-                                        text: Language.t("Reorder tracks"); icon: @image-url("icons/reorder.svg");
-                                        enabled: root.playlist-editable && !Auth.busy && !root.playlist-filter-active && root.playlist-tracks.length > 1;
-                                        clicked => { App.playlist-menu-open = false; detail.toggle-order(); }
-                                    }
-                                    MenuItem {
-                                        text: Language.t("Rename");
-                                        icon: @image-url("icons/pencil.svg"); enabled: root.playlist-editable && !Auth.busy;
-                                        clicked => { App.playlist-menu-open = false; playlist-name.begin-edit(); }
-                                    }
-                                    MenuItem {
-                                        text: Language.t("Edit description"); icon: @image-url("icons/list.svg");
-                                        enabled: root.playlist-editable && !Auth.busy;
-                                        clicked => { App.playlist-menu-open = false; playlist-bio.begin-edit(); }
-                                    }
-                                    MenuItem {
-                                        text: Language.t("Change cover"); icon: @image-url("icons/upload.svg");
-                                        enabled: root.playlist-editable && !Auth.busy;
-                                        clicked => { App.playlist-menu-open = false; if root.mobile { root.change-playlist-cover(false); } else { playlist-art.open(); } }
-                                    }
-                                    MenuItem {
-                                        text: Language.t(root.playlist-pinned ? "Unpin from menu" : "Pin to menu"); icon: @image-url("icons/pin.svg");
-                                        separator: true;
-                                        enabled: !Auth.busy && !App.pin-busy && root.playlist-editable;
-                                        clicked => { App.playlist-menu-open = false; App.pin-collection(root.playlist-pin); }
-                                    }
-                                    if root.playlist-public: MenuItem {
-                                        text: Language.t("Share"); icon: @image-url("icons/share.svg"); enabled: root.playlist-editable && !Auth.busy;
-                                        clicked => { App.playlist-menu-open = false; root.share-playlist(); }
-                                    }
-                                    MenuItem {
-                                        text: Language.t(root.playlist-public ? "Make private" : "Make public");
-                                        icon: @image-url("icons/globe.svg"); enabled: root.playlist-editable && !Auth.busy;
-                                        clicked => { App.playlist-menu-open = false; root.edit-playlist(root.playlist-title, root.playlist-description, !root.playlist-public); }
-                                    }
-                                    MenuItem {
-                                        text: Language.t("Delete"); icon: @image-url("icons/trash.svg"); separator: true; destructive: true;
-                                        enabled: root.playlist-editable && !Auth.busy && !App.pin-busy;
-                                        clicked => { App.playlist-menu-open = false; detail.confirming-delete = true; }
-                                    }
-                                }
+                        if !root.mobile: PlaylistMenuButton {
+                            clicked => {
+                                shortcuts.focus();
+                                root.playlist-anchor = { x: self.absolute-position.x, y: self.absolute-position.y + self.height + 8px };
+                                App.playlist-menu-open = true;
                             }
+                            width: 32px; height: self.width;
+                            label: Language.t("More");
                         }
                     }
                     if detail.showing-link: HorizontalLayout {
@@ -10410,28 +10450,6 @@ export component MainWindow inherits Window {
                             description: Language.t("Copy"); icon: @image-url("icons/copy.svg");
                             background: self.hovered ? Theme.active : Theme.hover;
                             clicked => { root.copy-share-link(root.playlist-share-link); }
-                        }
-                    }
-                    if detail.confirming-delete: Rectangle {
-                        y: -playlist-scroll.content-y; height: playlist-scroll.height;
-                        z: 6; background: #0008; backdrop-blur: 4px;
-                        TouchArea { clicked => { detail.confirming-delete = false; } }
-                        Rectangle {
-                            width: min(420px, parent.width); height: 164px; background: Theme.elevated; border-radius: 14px;
-                            TouchArea {}
-                            VerticalLayout {
-                                padding: 20px; spacing: 10px;
-                                Text { text: root.playlist-title; overflow: elide; font-weight: 700; font-size: 18px; color: Theme.foreground; }
-                                Text { text: Language.t("This playlist will be permanently deleted."); wrap: word-wrap; color: Theme.secondary; }
-                                HorizontalLayout {
-                                    spacing: 8px; height: 34px;
-                                    Button { text: Language.t("Cancel"); clicked => { detail.confirming-delete = false; } }
-                                    Button {
-                                        text: Language.t("Delete"); enabled: root.playlist-editable && !Auth.busy && !App.pin-busy;
-                                        clicked => { detail.confirming-delete = false; root.delete-playlist(); }
-                                    }
-                                }
-                            }
                         }
                     }
                     if detail.status != "": Text {
@@ -11548,10 +11566,119 @@ export component MainWindow inherits Window {
             }
             Timer { running: !App.cache-busy; interval: 4000ms; triggered => { App.cache-status = ""; } }
         }
-        if root.library-menu-allowed && App.library-context-open: Rectangle {
+        if App.page == 8 && root.playlist-lift > 0 && !Auth.locked && !App.deleting-playlist: playlist-overlay := Rectangle {
             z: 8;
-            background: library-menu.confirming ? #0008 : transparent;
+            property <length> side: root.mobile ? max(0px, min(220px, self.width * 0.6, self.height - playlist-panel.height - 44px)) : 0px;
+            if root.mobile: DialogBackdrop { origin: shortcuts.absolute-position; progress: root.playlist-lift; }
+            if !App.playlist-menu-open: TouchArea { z: 2; }
+            TouchArea { clicked => { App.playlist-menu-open = false; } scroll-event => { return accept; } }
+            if playlist-overlay.side > 0px: LiftedArtwork {
+                target-side: parent.side; center-x: parent.width / 2; origin: shortcuts.absolute-position;
+                menu-top: playlist-panel.y; progress: root.playlist-lift;
+                provider: root.playlist-pin.provider; fallback-slot: root.playlist-pin.fallback-slot;
+                custom: root.playlist-cover-slot; slots: root.playlist-artwork;
+            }
+            playlist-panel := PlaylistPanel {
+                reveal: root.playlist-lift;
+                width: min(268px, parent.width - 16px);
+                height: min(rows.preferred-height, max(0px, parent.height - Shell.dock-space - 16px));
+                x: root.mobile ? (parent.width - self.width) / 2 : clamp(root.playlist-anchor.x, 8px, parent.width - self.width - 8px);
+                y: root.mobile ? (parent.height - self.height + parent.side + 12px) / 2
+                    : max(8px, min(root.playlist-anchor.y, parent.height - self.height - 8px));
+                background: Theme.elevated;
+                TouchArea {}
+                Flickable {
+                    content-width: self.width; content-height: rows.preferred-height;
+                    interactive: self.content-height > self.height;
+                    rows := VerticalLayout {
+                        y: 0px; width: parent.width; height: self.preferred-height;
+                        padding: 6px; spacing: 2px;
+                        if root.mobile: MenuItem {
+                            text: Language.t("Add from Liked Songs"); icon: @image-url("icons/add.svg");
+                            enabled: !Auth.busy && root.playlist-editable && App.track-count > 0;
+                            clicked => {
+                                App.playlist-menu-open = false; root.playlist-action = "add";
+                            }
+                        }
+                        if root.mobile: MenuItem {
+                            text: Language.t("Reorder tracks"); icon: @image-url("icons/reorder.svg");
+                            enabled: root.playlist-editable && !Auth.busy && !root.playlist-filter-active && root.playlist-tracks.length > 1;
+                            clicked => { App.playlist-menu-open = false; root.playlist-action = "order"; }
+                        }
+                        MenuItem {
+                            text: Language.t("Rename");
+                            icon: @image-url("icons/pencil.svg"); enabled: root.playlist-editable && !Auth.busy;
+                            clicked => { App.playlist-menu-open = false; root.playlist-action = "rename"; }
+                        }
+                        MenuItem {
+                            text: Language.t("Edit description"); icon: @image-url("icons/list.svg");
+                            enabled: root.playlist-editable && !Auth.busy;
+                            clicked => { App.playlist-menu-open = false; root.playlist-action = "description"; }
+                        }
+                        MenuItem {
+                            text: Language.t("Change cover"); icon: @image-url("icons/upload.svg");
+                            enabled: root.playlist-editable && !Auth.busy;
+                            clicked => { App.playlist-menu-open = false; if root.mobile { root.change-playlist-cover(false); } else { root.playlist-action = "cover"; } }
+                        }
+                        MenuItem {
+                            text: Language.t(root.playlist-pinned ? "Unpin from menu" : "Pin to menu"); icon: @image-url("icons/pin.svg");
+                            separator: true;
+                            enabled: !Auth.busy && !App.pin-busy && root.playlist-editable;
+                            clicked => { App.playlist-menu-open = false; App.pin-collection(root.playlist-pin); }
+                        }
+                        if root.playlist-public: MenuItem {
+                            text: Language.t("Share"); icon: @image-url("icons/share.svg"); enabled: root.playlist-editable && !Auth.busy;
+                            clicked => { App.playlist-menu-open = false; root.share-playlist(); }
+                        }
+                        MenuItem {
+                            text: Language.t(root.playlist-public ? "Make private" : "Make public");
+                            icon: @image-url("icons/globe.svg"); enabled: root.playlist-editable && !Auth.busy;
+                            clicked => { App.playlist-menu-open = false; root.edit-playlist(root.playlist-title, root.playlist-description, !root.playlist-public); }
+                        }
+                        MenuItem {
+                            text: Language.t("Delete"); icon: @image-url("icons/trash.svg"); separator: true; destructive: true;
+                            enabled: root.playlist-editable && !Auth.busy && !App.pin-busy;
+                            clicked => { App.playlist-menu-open = false; App.deleting-playlist = true; }
+                        }
+                    }
+                }
+            }
+        }
+        if App.page == 8 && App.deleting-playlist && !Auth.locked: Rectangle {
+            z: 8;
+            DialogBackdrop { origin: shortcuts.absolute-position; background: #0008; }
+            TouchArea { clicked => { App.deleting-playlist = false; } scroll-event => { return accept; } }
+            confirmation := PlaylistPanel {
+                property <bool> entered: !Shell.mobile || App.reduced-motion;
+                reveal: self.entered ? 1 : 0;
+                animate reveal { duration: App.reduced-motion ? 0ms : 210ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                Timer { interval: 16ms; running: !confirmation.entered; triggered => { confirmation.entered = true; } }
+                width: min(420px, parent.width - 28px); height: 164px; background: Theme.elevated; border-radius: 14px;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 20px; spacing: 10px;
+                    Text { text: root.playlist-title; overflow: elide; font-weight: 700; font-size: 18px; color: Theme.foreground; }
+                    Text { text: Language.t("This playlist will be permanently deleted."); wrap: word-wrap; color: Theme.secondary; }
+                    HorizontalLayout {
+                        spacing: 8px; height: 34px;
+                        Button { text: Language.t("Cancel"); clicked => { App.deleting-playlist = false; } }
+                        Button {
+                            text: Language.t("Delete"); enabled: root.playlist-editable && !Auth.busy && !App.pin-busy;
+                            clicked => { App.deleting-playlist = false; root.delete-playlist(); }
+                        }
+                    }
+                }
+            }
+        }
+        if root.library-menu-allowed && root.library-lift > 0: library-overlay := Rectangle {
+            z: 8;
+            property <length> side: root.mobile && !library-menu.confirming && (App.library-context-entry.kind == 1 || App.library-context-entry.kind == 4)
+                ? max(0px, min(220px, self.width * 0.6, self.height - library-menu.height - 44px)) : 0px;
+            background: !root.mobile && library-menu.confirming ? #0008 : transparent;
+            if root.mobile: DialogBackdrop { origin: shortcuts.absolute-position; progress: root.library-lift; }
+            if !App.library-context-open: TouchArea { z: 2; }
             TouchArea {
+                scroll-event => { return accept; }
                 clicked => { App.library-context-open = false; shortcuts.focus(); }
                 pointer-event(event) => {
                     if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
@@ -11559,15 +11686,23 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            library-menu := MenuSurface {
+            if library-overlay.side > 0px: LiftedArtwork {
+                target-side: parent.side; center-x: parent.width / 2; origin: shortcuts.absolute-position;
+                menu-top: library-menu.y; progress: root.library-lift;
+                youtube-liked: Shell.youtube-liked(App.library-context-entry.kind, App.library-context-entry.id);
+                provider: App.library-context-entry.provider; fallback-slot: App.library-context-entry.fallback-slot;
+                custom: App.library-context-entry.cover-slot; slots: App.library-context-entry.artwork;
+            }
+            library-menu := PlaylistPanel {
+                reveal: root.library-lift;
                 property <bool> can-pin: App.library-context-entry.id != ""
                     && App.library-context-entry.kind >= 1 && App.library-context-entry.kind <= 5;
                 property <bool> regular: self.can-pin && App.library-context-entry.kind <= 4;
                 property <bool> confirming;
-                width: self.confirming ? min(390px, parent.width - 32px) : self.regular ? 294px : 184px;
+                width: self.confirming ? min(390px, parent.width - 32px) : root.mobile ? min(268px, parent.width - 32px) : self.regular ? 294px : 184px;
                 height: library-actions.preferred-height;
-                x: self.confirming ? (parent.width - self.width) / 2 : clamp(App.library-context-x, 8px, max(8px, parent.width - self.width - 8px));
-                y: self.confirming ? (parent.height - self.height) / 2 : clamp(App.library-context-y + self.height > parent.height - 8px
+                x: root.mobile || self.confirming ? (parent.width - self.width) / 2 : clamp(App.library-context-x, 8px, max(8px, parent.width - self.width - 8px));
+                y: root.mobile || self.confirming ? (parent.height - self.height + (parent.side > 0px ? parent.side + 12px : 0px)) / 2 : clamp(App.library-context-y + self.height > parent.height - 8px
                     ? App.library-context-y - self.height - 8px : App.library-context-y,
                     8px, max(8px, parent.height - self.height - 8px));
                 TouchArea {}
