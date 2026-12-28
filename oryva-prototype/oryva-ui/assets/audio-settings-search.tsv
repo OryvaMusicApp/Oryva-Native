@@ -1,18 +1,18 @@
-# Oryva Electron 1.8.19: locale, Audio tab, quality title and description, equalizer title and hint, offline report title.
-bg	аудио	Качество на поточно предаване	Изберете качеството на звука по подразбиране за възпроизвеждане.	Еквалайзер	Накарайте музиката да звучи по ваш вкус	Офлайн отчет
-cs	Zvuk	Kvalita streamování	Vyberte výchozí kvalitu zvuku pro přehrávání.	Ekvalizér	Nechte hudbu znít podle svého	Offline zpráva
-de	Audio	Streaming-Qualität	Wähle die Standard-Audioqualität für die Wiedergabe.	Equalizer	Lassen Sie die Musik nach Ihren Wünschen klingen	Offline-Bericht
-en	Audio	Streaming Quality	Select the default audio quality for playback.	Equalizer	Make the music sound your way	Offline report
-es	Audio	Calidad de streaming	Selecciona la calidad de audio predeterminada para la reproducción.	Ecualizador	Haz que la música suene a tu manera	Informe de conectividad
-et	Heli	Voogesituse kvaliteet	Valige taasesituse vaikeheli kvaliteet.	Ekvalaiser	Laske muusikal kõlada omal moel	Võrguühenduseta aruanne
-fr	Audio	Qualité du streaming	Choisissez la qualité audio par défaut pour la lecture.	Égaliseur	Faites sonner la musique à votre façon	Rapport hors ligne
-hr	Audio	Kvaliteta strujanja	Odaberite zadanu kvalitetu zvuka za reprodukciju.	Ekvilajzer	Neka glazba zvuči na vaš način	Offline izvješće
-it	Audio	Qualità dello streaming	Seleziona la qualità audio predefinita per la riproduzione.	Equalizzatore	Fai suonare la musica a modo tuo	Report offline
-nl	Audio	Streamingkwaliteit	Selecteer de standaardaudiokwaliteit voor afspelen.	Equalizer	Laat de muziek op jouw manier klinken	Offline rapport
-pl	Dźwięk	Jakość streamingu	Wybierz domyślną jakość dźwięku.	Korektor	Spraw, aby muzyka brzmiała tak, jak lubisz	Raport offline
-pt	Áudio	Qualidade de streaming	Selecione a qualidade de áudio padrão para a reprodução.	Equalizador	Faça a música soar do seu jeito	Relatório offline
-ro	Audio	Calitate streaming	Selectați calitatea audio implicită pentru redare.	Egalizator	Fă muzica să sune în felul tău	Raport offline
-ru	Аудио	Качество стриминга	Выберите качество аудио по умолчанию.	Эквалайзер	Настройте звучание под себя	Отчёт о соединении
-sr	Аудио	Квалитет звука	Изаберите подразумевани квалитет звука за репродукцију.	Еквилајзер	Нека музика звучи на ваш начин	Извештај ван мреже
-tr	Ses	Yayın Kalitesi	Çalma için varsayılan ses kalitesini seç.	Ekolayzer	Müziğin istediğiniz gibi duyulmasını sağlayın	Çevrimdışı rapor
-uk	Аудіо	Якість стрімінгу	Виберіть якість аудіо за замовчуванням.	Еквалайзер	Нехай музика звучить по-вашому	Звіт про з'єднання
+# Oryva Electron 1.8.19: locale, Audio tab, equalizer title and hint, offline report title.
+bg	аудио	Еквалайзер	Накарайте музиката да звучи по ваш вкус	Офлайн отчет
+cs	Zvuk	Ekvalizér	Nechte hudbu znít podle svého	Offline zpráva
+de	Audio	Equalizer	Lassen Sie die Musik nach Ihren Wünschen klingen	Offline-Bericht
+en	Audio	Equalizer	Make the music sound your way	Offline report
+es	Audio	Ecualizador	Haz que la música suene a tu manera	Informe de conectividad
+et	Heli	Ekvalaiser	Laske muusikal kõlada omal moel	Võrguühenduseta aruanne
+fr	Audio	Égaliseur	Faites sonner la musique à votre façon	Rapport hors ligne
+hr	Audio	Ekvilajzer	Neka glazba zvuči na vaš način	Offline izvješće
+it	Audio	Equalizzatore	Fai suonare la musica a modo tuo	Report offline
+nl	Audio	Equalizer	Laat de muziek op jouw manier klinken	Offline rapport
+pl	Dźwięk	Korektor	Spraw, aby muzyka brzmiała tak, jak lubisz	Raport offline
+pt	Áudio	Equalizador	Faça a música soar do seu jeito	Relatório offline
+ro	Audio	Egalizator	Fă muzica să sune în felul tău	Raport offline
+ru	Аудио	Эквалайзер	Настройте звучание под себя	Отчёт о соединении
+sr	Аудио	Еквилајзер	Нека музика звучи на ваш начин	Извештај ван мреже
+tr	Ses	Ekolayzer	Müziğin istediğiniz gibi duyulmasını sağlayın	Çevrimdışı rapor
+uk	Аудіо	Еквалайзер	Нехай музика звучить по-вашому	Звіт про з'єднання

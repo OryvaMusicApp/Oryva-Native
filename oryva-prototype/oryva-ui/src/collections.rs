@@ -1301,7 +1301,8 @@ fn cache_playlist(state: &mut State, target: &CollectionRow, offline: bool) -> O
     let cache = if offline { state.desktop.downloads.clone()? } else { streaming.clone()? };
     let artwork = state.covers.disk.clone();
     let generation = cache.generation();
-    let quality = state.desktop.player.preferences.audio_quality;
+    let prefs = &state.desktop.player.preferences;
+    let quality = if offline { prefs.download_quality } else { prefs.audio_quality };
     let guard = Arc::new(());
     let load: Box<dyn FnOnce() -> Option<Vec<Track>> + Send> = match target.kind {
         OWNED => {

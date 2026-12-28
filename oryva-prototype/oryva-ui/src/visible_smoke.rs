@@ -240,7 +240,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             }
             9 => {
                 click(window, left + 106.0, top + 34.0);
-                window.dispatch_event(WindowEvent::KeyPressed { text: "Streaming Quality".into() });
+                window.dispatch_event(WindowEvent::KeyPressed { text: "Download quality".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
                 assert!(settings.get_show_quality() && !settings.get_show_diagnostics());
                 settings.invoke_change_mix(true, 2, true, -35);
@@ -248,8 +248,6 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_channel_balance(), -35);
             }
             10 => {
-                // Allow the popup to acquire focus and finish closing before
-                // sending input to the controls underneath it.
                 match popup_phase {
                     0 => click(window, right - 110.0, top + 124.0),
                     1 => {
@@ -258,10 +256,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                         window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
                     }
                     2 => {
-                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
-                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
-                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
-                        assert_eq!(settings.get_quality(), 0, "streaming quality did not select Data Saver");
+                        for key in [Key::DownArrow, Key::DownArrow, Key::Return] {
+                            window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                        }
                     }
                     _ => {}
                 }
@@ -270,6 +267,10 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     return;
                 }
                 popup_phase = 0;
+                assert_eq!((settings.get_quality(), settings.get_download_quality()), (2, 0));
+                settings.invoke_set_quality(true, 1);
+                settings.invoke_set_quality(true, 2);
+                assert_eq!((settings.get_quality(), settings.get_download_quality()), (2, 1));
                 click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Pause on device change".into() });
                 assert!(settings.get_pause_on_device_change());
@@ -291,6 +292,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     oryva_core::player_state::AudioQuality::Low,
                     "quality selection was not written to the scoped snapshot",
                 );
+                assert_eq!(prefs.download_quality, oryva_core::player_state::AudioQuality::Standard);
                 click(window, left + 222.0, top + 34.0);
                 click(window, left + 102.0, top + 282.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
@@ -792,7 +794,7 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 let controls = (bounds[2] * 0.46).min(544.);
                 click(window, x + controls / 2., y + 66.);
                 assert!((app.get_progress() - 0.5).abs() < 0.03, "fullscreen seek");
-                click(window, width / 2., 17.);
+                click(window, width / 2. - if app.get_audio_codec().is_empty() { 0. } else { 39. }, 17.);
                 assert!(app.get_quality_open());
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(!app.get_quality_open() && app.get_fullscreen_player());
@@ -1146,7 +1148,7 @@ pub(super) fn player_pointer(ui: &MainWindow, scenario: &str) {
         "mini-speed" => click(window, right - 173.0, y),
         "mini-eq" => click(window, right - 205.0, y),
         "mini-devices" => click(window, right - 109.0, y),
-        "fullscreen-quality" => click(window, width / 2.0, 17.0),
+        "fullscreen-quality" => click(window, width / 2.0 - if ui.global::<App>().get_audio_codec().is_empty() { 0. } else { 39. }, 17.0),
         "fullscreen-hover" | "fullscreen-seek" => {
             let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
             let x = width - bounds[0] - (width * 0.46).min(544.0) / 2.0;
@@ -2549,6 +2551,7 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
 
 #[cfg(all(test, not(target_os = "android")))]
 mod menu_tests {
+    mod audio_quality;
     use super::*;
     use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
 
@@ -3951,9 +3954,14 @@ mod menu_tests {
         app.set_now_index(0);
         app.set_track_cover_slots(slint::ModelRc::new(slint::VecModel::from(vec![1])));
         app.set_cover_epochs(slint::ModelRc::new(slint::VecModel::from(vec![0, 0])));
-        app.on_cover_for(|_, _, _, _, _, _| slint::Image::from_rgb8(
-            slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&[255u8, 90, 0], 1, 1)
-        ));
+        let requested = Rc::new(Cell::new(0f32));
+        app.on_cover_for({
+            let size = requested.clone();
+            move |_, side, _, blurred, _, _| {
+                if !blurred { size.set(size.get().max(side)); }
+                slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&[255u8, 90, 0], 1, 1))
+            }
+        });
         ui.window().set_size(PhysicalSize::new(390, 800));
         ui.show().unwrap();
         app.set_fullscreen_player(true);
@@ -3961,6 +3969,7 @@ mod menu_tests {
         let frame = clock.settled_frame(&ui);
         let bounds: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
         let edge = (bounds[1] + bounds[3]).round() as usize;
+        assert!(requested.get() >= bounds[3] - 1., "portrait artwork must cover its longest edge");
         let red = |y: usize| frame.as_bytes()[(y * 390 + 4) * 4];
         assert!(red(edge / 2) > 180);
         for y in edge - 2..=edge + 2 {
@@ -4785,6 +4794,72 @@ mod menu_tests {
     }
 
     #[test]
+    fn desktop_history_scrolls_inside_expanded_group() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(5);
+        let tracks = (0..40).map(|index| crate::TrackRow {
+            index, title: format!("Track {index}").into(), ..Default::default()
+        }).collect::<Vec<_>>();
+        let group = crate::HistoryGroupRow {
+            tracks: slint::ModelRc::new(slint::VecModel::from(tracks)), ..Default::default()
+        };
+        let day = crate::HistoryDayRow {
+            groups: slint::ModelRc::new(slint::VecModel::from(vec![group; 12])), ..Default::default()
+        };
+        app.set_history_days(slint::ModelRc::new(slint::VecModel::from(vec![day])));
+        app.on_toggle_history_group({
+            let weak = ui.as_weak();
+            move |d, g| crate::history::toggle_group(&weak.upgrade().unwrap(), d, g)
+        });
+        let played = Rc::new(Cell::new((-1, -1)));
+        app.on_play_history({ let played = played.clone(); move |_, g, i| played.set((g, i)) });
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        click(ui.window(), 450., 192.);
+        clock.settled_frame(&ui);
+        let wheel = |delta_y| {
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(450., 260.), delta_x: 0., delta_y,
+            });
+            clock.settled_frame(&ui);
+        };
+        wheel(-192.);
+        click(ui.window(), 450., 260.);
+        assert_eq!(played.get(), (0, 3));
+        wheel(128.);
+        click(ui.window(), 450., 260.);
+        assert_eq!(played.get(), (0, 1));
+        use i_slint_core::{input::TouchPhase::*, lengths::LogicalPoint, platform::InternalEvent};
+        for (phase, y) in [(Started, 460.), (Moved, 420.), (Moved, 330.), (Ended, 330.)] {
+            ui.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+                id: 0, position: LogicalPoint::new(450., y), phase,
+                event_time: None, history: Default::default(),
+            }));
+        }
+        clock.settled_frame(&ui);
+        click(ui.window(), 450., 260.);
+        assert!(played.get().0 == 0 && played.get().1 > 1, "touch: {:?}", played.get());
+        wheel(3000.);
+        click(ui.window(), 450., 260.);
+        assert_eq!(played.get(), (0, 0));
+        let button = PointerEventButton::Left;
+        let point = |y| LogicalPosition::new(450., y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position: point(460.), button });
+        for y in [430., 380., 320.] {
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position: point(y) });
+        }
+        ui.window().dispatch_event(WindowEvent::PointerReleased { position: point(320.), button });
+        clock.settled_frame(&ui);
+        assert_eq!(played.get(), (0, 0), "drag must not play a row");
+        click(ui.window(), 450., 260.);
+        assert!(played.get().0 == 0 && played.get().1 > 1, "{:?}", played.get());
+    }
+
+    #[test]
     fn desktop_home_scrolls_with_wheel_but_not_mouse_drag() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -5416,6 +5491,37 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_element_search_heart_follows_player_without_reopening() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<Auth>().set_enabled(true);
+        let app = ui.global::<App>();
+        app.set_likes_ready(true);
+        app.set_now_index(42);
+        app.set_now_liked(false);
+        app.on_has_query(|s| !s.is_empty());
+        ui.on_search_display_rows(crate::search_display_rows);
+        app.set_search_active_filter(10);
+        app.set_search_text("fixture".into());
+        ui.set_search_model(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow {
+            index: 42, title: "Fixture".into(), origin: crate::TrackOrigin::Element, ..Default::default()
+        }])));
+        ui.show().unwrap();
+        ui.global::<Shell>().set_search_open(true);
+        clock.settled_frame(&ui);
+        let heart = || clock.settled_frame(&ui).as_slice().chunks_exact(390).skip(150).take(100)
+            .flat_map(|row| &row[245..315]).filter(|p| p.r > 210 && p.g < 100 && p.b < 130).count();
+        assert_eq!(heart(), 0);
+        app.set_now_liked(true);
+        assert!(heart() > 40);
+        app.set_now_liked(false);
+        assert_eq!(heart(), 0);
+    }
+
+    #[test]
     fn grouped_search_pointer_targets_and_library_menu_are_clickable() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -5719,20 +5825,25 @@ mod menu_tests {
         assert!(bounds[1].abs() < 1.0, "fullscreen animation did not settle: {bounds:?}");
         app.set_audio_codec("AAC".into());
         app.set_audio_kbps(128);
-        click(ui.window(), 540.0, 56.0);
+        click(ui.window(), 620.0, 17.0);
         assert_eq!(inspections.get(), 2, "fullscreen audio formats");
         std::thread::sleep(Duration::from_millis(32));
         slint::platform::update_timers_and_animations();
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         std::thread::sleep(Duration::from_millis(170));
         slint::platform::update_timers_and_animations();
-        app.set_audio_codec("".into());
-        click(ui.window(), 600.0, 17.0);
+        click(ui.window(), 561.0, 17.0);
         assert!(app.get_quality_open());
+        app.set_audio_codec("".into());
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
         assert!(!app.get_quality_open() && app.get_fullscreen_player(), "Escape dismisses quality first");
         let controls_x = bounds[0] + cover[0] + cover[2] + 48.0;
         let top = bounds[1] + cover[1] + (cover[3] - 198.0) / 2.0;
+        let title_menu = Rc::new(Cell::new(false));
+        app.on_prepare_chart_menu({ let opened = title_menu.clone(); move |_| opened.set(true) });
+        right_click(ui.window(), controls_x + 20., top + 12.);
+        click(ui.window(), controls_x + 20., top + 12.);
+        assert!(!title_menu.get(), "fullscreen title must not open track actions");
         for (offset, action) in [(0.0, 1), (-60.0, 3), (60.0, 2)] {
             click(ui.window(), controls_x + 272.0 + offset, top + 125.0);
             assert_eq!(transport.get(), action, "fullscreen transport at offset {offset}");

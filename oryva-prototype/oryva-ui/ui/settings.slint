@@ -94,14 +94,14 @@ export global Settings {
     in property <string> shortcut-message;
     in property <bool> macos;
     in property <bool> show-quality;
+    in property <int> quality;
+    in property <int> download-quality;
+    callback set-quality(bool, int);
     in property <bool> show-diagnostics;
     in property <bool> diagnostics-available;
     in property <bool> diagnostics-busy;
     in property <bool> diagnostics-saved;
     in property <string> diagnostics-message: "Checks have not been run yet.";
-    in property <[string]> quality-modes;
-    in property <int> supported-quality-count;
-    in property <int> quality;
     in property <int> volume-step: 5;
     in property <bool> volume-repeats: true;
     in property <SettingsPage> page;
@@ -266,7 +266,6 @@ export global Settings {
     callback select-page(SettingsPage);
     callback set-toggle(SettingsToggle, bool);
     callback set-volume-step(int);
-    callback set-quality(int);
     callback run-diagnostics();
     callback open-diagnostics-folder();
     callback set-theme(int);
@@ -1553,15 +1552,19 @@ component DownloadSettings inherits VerticalLayout {
     }
 }
 
-component AudioQualitySelect inherits Rectangle {
+component QualitySelect inherits Rectangle {
+    in property <bool> download;
+    out property <string> label: Language.t(download ? "Download quality" : "Preferred default quality");
+    private property <[string]> options: download ? ["Maximum available", "Standard Quality"] : ["Maximum available", "Standard Quality", "Data saver"];
+    private property <int> selected: download ? Settings.download-quality : Settings.quality;
     private property <int> keyboard-option: -1;
     height: 36px;
     border-radius: 10px; border-width: 1px; border-color: Theme.ink.transparentize(0.96);
     background: Theme.ink.transparentize(0.94);
     trigger := SettingButton {
         height: parent.height;
-        label: Language.t(Settings.quality-modes[Settings.quality]);
-        description: Language.t("Streaming Quality") + ": " + self.label;
+        label: Language.t(root.options[root.selected]);
+        description: root.label + ": " + self.label;
         font-family: Settings.shortcut-font; font-size: 12.5px;
         text-color: Theme.foreground;
         icon: choices.is-open ? @image-url("icons/up.svg") : @image-url("icons/down.svg"); icon-size: 12px;
@@ -1575,10 +1578,10 @@ component AudioQualitySelect inherits Rectangle {
         trigger-width: root.width; trigger-height: root.height;
         opened => { option-keys.focus(); }
         option-keys := FocusScope {
-            height: 18px + Settings.quality-modes.length * 43.5px - 4px;
+            height: 18px + root.options.length * 43.5px - 4px;
             init => { self.focus(); }
             function choose(index: int) {
-                Settings.set-quality(index);
+                Settings.set-quality(root.download, index);
                 choices.dismiss();
             }
             key-pressed(event) => {
@@ -1587,15 +1590,15 @@ component AudioQualitySelect inherits Rectangle {
                     return accept;
                 }
                 if event.text == Key.UpArrow || event.text == Key.DownArrow {
-                    let current = root.keyboard-option < 0 ? Settings.quality : root.keyboard-option;
+                    let current = root.keyboard-option < 0 ? root.selected : root.keyboard-option;
                     root.keyboard-option = clamp(
                         current + (event.text == Key.UpArrow ? -1 : 1),
-                        0, Settings.supported-quality-count - 1
+                        0, root.options.length - 1
                     );
                     return accept;
                 }
                 if event.text == Key.Return || event.text == " " {
-                    self.choose(root.keyboard-option < 0 ? Settings.quality : root.keyboard-option);
+                    self.choose(root.keyboard-option < 0 ? root.selected : root.keyboard-option);
                     return accept;
                 }
                 return reject;
@@ -1604,11 +1607,9 @@ component AudioQualitySelect inherits Rectangle {
                 accessible-role: list;
                 VerticalLayout {
                     padding: 9px; spacing: 4px;
-                    for label[index] in Settings.quality-modes: SettingButton {
+                    for label[index] in root.options: SettingButton {
                         height: 39.5px; label: Language.t(label); left-aligned: true;
-                        description: self.enabled ? self.label : self.label + " — unavailable on Native";
-                        selected: index == Settings.quality;
-                        enabled: index < Settings.supported-quality-count;
+                        selected: index == root.selected;
                         font-family: Settings.shortcut-font; font-size: 13px;
                         text-color: self.selected || self.hovered || index == root.keyboard-option ? Theme.foreground : Theme.secondary;
                         background: self.selected || index == root.keyboard-option ? Theme.hover : transparent;
@@ -3141,16 +3142,15 @@ export component SettingsDialog inherits Rectangle {
                             }
                         }
                         if Settings.page == SettingsPage.Audio && Settings.show-quality: SettingCard {
-                            if Shell.mobile: MobileSettingRow {
-                                title: Language.t("Streaming Quality");
-                                description: Language.t("Select the default audio quality for playback.");
-                                AudioQualitySelect { horizontal-stretch: 1; }
-                            }
-                            if !Shell.mobile: SettingRow {
-                                title: Language.t("Streaming Quality");
-                                description: Language.t("Select the default audio quality for playback.");
-                                font-family: Settings.shortcut-font;
-                                AudioQualitySelect { width: 210px; }
+                            for offline in [false, true]: VerticalLayout {
+                                if Shell.mobile: MobileSettingRow {
+                                    title: mobile-quality.label;
+                                    mobile-quality := QualitySelect { download: offline; width: 100%; }
+                                }
+                                if !Shell.mobile: SettingRow {
+                                    title: desktop-quality.label;
+                                    desktop-quality := QualitySelect { download: offline; width: 218px; }
+                                }
                             }
                         }
                         if Settings.page == SettingsPage.Audio && Settings.audio-entries.length > 0: AudioControls {}

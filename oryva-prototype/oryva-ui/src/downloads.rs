@@ -76,8 +76,13 @@ pub(super) fn save_offline(
     const FAILED: &str = "Unable to cache track";
     if get(files, &track.id, quality).is_some() { return Ok(()); }
     let limit = if limit_gb == 255 { u64::MAX } else { u64::from(limit_gb) << 30 };
-    let (audio, actual) = if let Some(audio) = cache.and_then(|cache| get(cache, &track.id, quality)) {
-        (audio, quality)
+    let cached = cache.and_then(|cache| {
+        std::iter::once(quality).chain(AudioQuality::CACHED.into_iter()
+            .filter(|&q| q != quality && !catalog.element.connected()))
+            .find_map(|q| cache.get_playable(&track.id, q).map(|audio| (audio, q)))
+    });
+    let (audio, actual) = if let Some(cached) = cached {
+        cached
     } else {
         if !catalog.element.connected() { return Err("Not signed in"); }
         catalog.download_track_audio_with_quality(track, quality, cancel).map_err(|_| FAILED)?
@@ -103,6 +108,7 @@ fn offline_element_survives_logout_restart_and_quality_change_only_for_owner() {
     save_offline(&files, Some(&cache), &catalog, &track, AudioQuality::High, 2,
         &AtomicBool::new(false), files.generation()).unwrap();
     catalog.element.sign_out();
+    assert!(files.contains(&track.id, AudioQuality::Low));
     cache.clear().unwrap();
     drop(files);
     assert!(get(&open("downloads-a"), &track.id, AudioQuality::Standard).is_some());
@@ -163,7 +169,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             return;
         };
         let generation = files.generation();
-        let quality = state.desktop.player.preferences.audio_quality;
+        let quality = state.desktop.player.preferences.download_quality;
         let tracks = state.catalog_likes.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();

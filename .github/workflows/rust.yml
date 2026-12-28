@@ -304,7 +304,7 @@ jobs:
         name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          packages=(libwebkit2gtk-4.1-dev desktop-file-utils pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev xvfb xauth xdotool x11-utils dbus-x11)
+          packages=(libwebkit2gtk-4.1-dev desktop-file-utils pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev ffmpeg xvfb xauth xdotool x11-utils dbus-x11)
           if [[ "$ACCOUNT_SMOKE" == true ]]; then packages+=(gnome-keyring); fi
           sudo apt-get install -y "${packages[@]}"
           desktop-file-validate oryva-prototype/scripts/oryva-native.desktop

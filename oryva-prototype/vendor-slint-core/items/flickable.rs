@@ -297,6 +297,7 @@ impl Flickable {
         self: Pin<&Self>,
         item: &ItemRc,
         horizontal_child: bool,
+        vertical_child: &mut (bool, bool),
         slider: bool,
     ) -> bool {
         let mut inner = self.data.inner.borrow_mut();
@@ -305,7 +306,12 @@ impl Flickable {
             inner.pressed_mouse_state = None;
         }
         inner.horizontal_child = horizontal_child;
-        horizontal_child || self.content_width() > Self::geometry_without_virtual_keyboard(item).width_length()
+        inner.vertical_child = *vertical_child;
+        let viewport = Self::geometry_without_virtual_keyboard(item);
+        // Let an inner list scroll first, except for a drag starting at its limit.
+        vertical_child.0 |= self.content_y() + self.content_height() > viewport.height_length();
+        vertical_child.1 |= self.content_y() < LogicalLength::zero();
+        horizontal_child || self.content_width() > viewport.width_length()
     }
 
     pub(crate) fn reduced_motion(self_rc: &ItemRc) -> bool {
@@ -549,6 +555,7 @@ struct FlickableDataInner {
     /// The position is in the coordinate system of the flickable, not of the content element.
     pressed_mouse_state: Option<(Instant, LogicalPoint)>,
     horizontal_child: bool,
+    vertical_child: (bool, bool),
     yield_to_row: bool,
     /// The last mouse position received, used to calculate the delta when flicking with the mouse.
     ///
@@ -1282,6 +1289,7 @@ impl FlickableData {
 
                 inner.pressed_mouse_state = Some((crate::animations::current_tick(), *position));
                 inner.horizontal_child = false;
+                inner.vertical_child = (false, false);
                 inner.yield_to_row = false;
                 inner.track_press(event_time.unwrap_or_else(crate::animations::current_tick));
                 inner.capture_momentum();
@@ -1311,12 +1319,14 @@ impl FlickableData {
                 }
             }
             MouseEvent::Moved { position, .. } => {
-                if event.is_from_touch() && inner.horizontal_child
+                if event.is_from_touch()
                     && let Some((_, start)) = inner.pressed_mouse_state
                 {
                     let delta = *position - start;
-                    if abs(delta.x_length()) > DISTANCE_THRESHOLD
-                        && abs(delta.x_length()) > abs(delta.y_length())
+                    if (inner.horizontal_child && abs(delta.x_length()) > DISTANCE_THRESHOLD
+                        && abs(delta.x_length()) > abs(delta.y_length()))
+                        || (inner.vertical_child.0 && delta.y_length() < -DISTANCE_THRESHOLD)
+                        || (inner.vertical_child.1 && delta.y_length() > DISTANCE_THRESHOLD)
                     {
                         inner.yield_to_row = true;
                     }

@@ -2218,6 +2218,18 @@ fn player_source(ui: &MainWindow, state: &State, context: &str, track: Option<&T
     (label, SharedString::default())
 }
 
+fn publish_audio_format(app: &App, audio: Option<&oryva_platform::streaming::StreamingPlayer>) {
+    let codec = audio.map_or("", |a| a.codec.as_str());
+    if app.get_audio_codec().as_str() != codec { app.set_audio_codec(codec.into()); }
+    let (average, current_bps) = audio.map_or((0,0), |a| a.measured_bps());
+    app.set_audio_kbps((current_bps.saturating_add(500) / 1000) as i32);
+    app.set_average_kbps((average.saturating_add(500) / 1000) as i32);
+    app.set_declared_kbps(audio.map_or(0, |a| a.metadata().declared_kbps as i32));
+    let (hz, bits) = audio.map_or((0,0), |a| a.backend_format());
+    app.set_backend_hz(hz as i32);
+    app.set_backend_bits(bits as i32);
+}
+
 fn publish_player(ui: &MainWindow, state: &mut State) {
     if state.mirror.is_some() && matches!(state.desktop.player.status, Status::Playing | Status::Loading) {
         state.mirror = None;
@@ -2335,12 +2347,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             "Unavailable on remote devices"
         } else { "" }.into());
         app.set_player_loading_audio(false);
-        app.set_audio_codec("".into());
-        app.set_audio_kbps(0);
-        app.set_average_kbps(0);
-        app.set_declared_kbps(0);
-        app.set_backend_hz(0);
-        app.set_backend_bits(0);
+        publish_audio_format(&app, None);
         app.set_player_load_progress(0);
         app.set_youtube_retry_session("".into());
         remote.publish(&app);
@@ -2398,16 +2405,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_repeat(state.desktop.repeat_index());
     app.set_player_loading(player.status == Status::Loading || seeking);
     app.set_player_loading_audio(player.status == Status::Loading);
-    let audio = state.desktop.audio.as_ref();
-    let codec = audio.map_or("", |a| a.codec.as_str());
-    if app.get_audio_codec().as_str() != codec { app.set_audio_codec(codec.into()); }
-    let (average, current_bps) = audio.map_or((0,0), |a| a.measured_bps());
-    app.set_audio_kbps((current_bps.saturating_add(500) / 1000) as i32);
-    app.set_average_kbps((average.saturating_add(500) / 1000) as i32);
-    app.set_declared_kbps(audio.map_or(0, |a| a.metadata().declared_kbps as i32));
-    let (hz, bits) = audio.map_or((0,0), |a| a.backend_format());
-    app.set_backend_hz(hz as i32);
-    app.set_backend_bits(bits as i32);
+    publish_audio_format(&app, state.desktop.audio.as_ref());
     app.set_player_load_progress(if player.status == Status::Loading {
         i32::from(state.desktop.audio_loading_percent())
     } else { 0 });
@@ -3406,7 +3404,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 return;
             }
             let cache = state.desktop.audio_cache.clone().filter(|_| state.desktop.player.preferences.audio_cache_limit_gb > 0);
-            let quality = state.desktop.player.preferences.audio_quality;
+            let prefs = &state.desktop.player.preferences;
+            let quality = if action == 1 { prefs.audio_quality } else { prefs.download_quality };
             let generation = cache.as_ref().map(|c| c.generation());
             if action == 4 && track.id.starts_with("el:") {
                 let artwork = state.covers.disk.clone();
@@ -3462,7 +3461,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                         });
                         return;
                     }
-                    let result = catalog.download_audio(&track.id, &flag).and_then(|file| {
+                    let result = catalog.download_track_audio_with_quality(&track, quality, &flag).and_then(|(file, _)| {
                         if action != 2 || file.path().extension().is_some_and(|ext| ext == "mp3") {
                             return Ok((file, None));
                         }

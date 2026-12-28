@@ -142,6 +142,7 @@ pub struct Preferences {
     pub channel_balance: i8,
     pub audio_output_id: String,
     pub audio_quality: AudioQuality,
+    pub download_quality: AudioQuality,
     /// Fullscreen artwork: all effects, balanced, lite, or static blur.
     pub fullscreen_visual_quality: u8,
     /// Native settings: 0 disables caching, u8::MAX explicitly removes the size limit.
@@ -217,6 +218,7 @@ impl Default for Preferences {
             channel_balance: 0,
             audio_output_id: String::new(),
             audio_quality: AudioQuality::High,
+            download_quality: AudioQuality::High,
             fullscreen_visual_quality: 0,
             audio_cache_limit_gb: 1,
             autoplay_similar: true,
@@ -306,6 +308,11 @@ impl AudioQuality {
 
 #[test]
 fn audio_quality_preferences_round_trip() {
+    let mut prefs: Preferences = serde_json::from_str(r#"{"audioQuality":"low"}"#).unwrap();
+    assert_eq!(prefs.download_quality, AudioQuality::High);
+    prefs.download_quality = AudioQuality::Standard;
+    let restored: Preferences = serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+    assert_eq!((restored.audio_quality, restored.download_quality), (AudioQuality::Low, AudioQuality::Standard));
     for (name, expected) in [("low", AudioQuality::Low), ("standard", AudioQuality::Standard),
         ("high", AudioQuality::High), ("320", AudioQuality::Kbps320), ("lossless", AudioQuality::Lossless)] {
         let prefs: Preferences = serde_json::from_value(serde_json::json!({"audioQuality": name})).unwrap();

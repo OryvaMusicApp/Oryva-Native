@@ -103,6 +103,19 @@ fn cbr_time_base_gapless_and_partial_seek() {
 }
 
 #[test]
+fn publish_every_half_second_only_after_output_consumes_it() {
+    let mut meter = Meter::default();
+    for frame in 1..=24 {
+        let ms = frame * 250;
+        meter.push(Payload { bits: if frame <= 20 { 250. } else { 750. }, seconds: 0.25 });
+        assert_eq!(meter.progress(ms, ms - 1), None);
+        let ready = meter.progress(ms, ms);
+        assert_eq!(ready.is_some(), ms % 500 == 0);
+        if ms == 6000 { assert_eq!(ready, Some((1333, 1400))); }
+    }
+}
+
+#[test]
 fn vbr_silence_to_signal_partial_window_and_playout_gate() {
     let mut meter = Meter::default();
     meter.push(Payload { bits: 5000., seconds: 5. });

@@ -1074,15 +1074,13 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
     settings.set_shortcut_rows(model(rows));
 }
 
-const QUALITY_LABELS: &[(AudioQuality, &str)] = &[
-    (AudioQuality::Low, "Low Quality (Data Saver)"),
-    (AudioQuality::Standard, "Standard Quality"),
-    (AudioQuality::High, "High Quality"),
-    (AudioQuality::Kbps320, "320 kbps (when available)"),
-    (AudioQuality::Lossless, "Lossless (FLAC/ALAC, when available)"),
-];
-
 const AUDIO_SEARCH: &str = include_str!("../assets/audio-settings-search.tsv");
+const QUALITY_MODES: [AudioQuality; 3] = [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low];
+
+fn quality_matches(query: &str) -> bool {
+    query.is_empty() || ["Preferred default quality", "Download quality", "Maximum available", "Standard Quality", "Data saver"]
+        .iter().any(|label| crate::locale::matches(label, query))
+}
 
 fn matches(query: &str, texts: &[&str]) -> bool {
     texts.iter().any(|text| text.to_lowercase().contains(query))
@@ -1157,7 +1155,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         ),
         SettingsPage::Audio => (
             "Audio",
-            "Select the default audio quality for playback.",
+            "",
             "",
         ),
         SettingsPage::Shortcuts => (
@@ -1262,7 +1260,7 @@ pub(super) fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                     let tab_matches = match page {
                         SettingsPage::Playback => matches_playback_translation(0, &query),
                         SettingsPage::Overlay => matches_settings_translation(OVERLAY_SEARCH, 1..3, &query),
-                        SettingsPage::Audio => matches_settings_translation(AUDIO_SEARCH, 1..7, &query),
+                        SettingsPage::Audio => quality_matches(&query) || matches_settings_translation(AUDIO_SEARCH, 1..5, &query),
                         SettingsPage::Account => matches(&query, &[title, description, keywords, "sessions сессии"])
                             || [title, description, "Registration date", "Change email", "Password", "Reset password", "Delete account", "Devices"]
                                 .iter().any(|text| crate::locale::matches(text, &query)),
@@ -1333,8 +1331,8 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
             .collect(),
     ));
     publish_shortcuts(settings, prefs);
-    settings.set_show_quality(matches_settings_translation(AUDIO_SEARCH, 2..4, &query));
-    settings.set_show_diagnostics(matches_settings_translation(AUDIO_SEARCH, 6..7, &query));
+    settings.set_show_quality(quality_matches(&query));
+    settings.set_show_diagnostics(matches_settings_translation(AUDIO_SEARCH, 4..5, &query));
     if let Some(first) = groups.first().and_then(|group| group.tabs.row_data(0)) {
         let selected = settings.get_page();
         if !groups
@@ -1364,12 +1362,8 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     });
     settings.set_output_id(prefs.audio_output_id.as_str().into());
     settings.invoke_update_output();
-    settings.set_quality(
-        QUALITY_LABELS
-            .iter()
-            .position(|(quality, _)| *quality == prefs.audio_quality)
-            .unwrap_or(2) as i32,
-    );
+    settings.set_quality(QUALITY_MODES.iter().position(|q| *q == prefs.audio_quality).unwrap_or(0) as i32);
+    settings.set_download_quality(i32::from(prefs.download_quality == AudioQuality::Standard));
     settings.set_show_liked(prefs.show_liked_collection);
     settings.set_close_to_tray(prefs.close_to_tray);
     settings.set_show_cached(prefs.show_cached_collection);
@@ -2098,13 +2092,6 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.set_themes(model(
         THEME_ORDER.iter().map(|&id| THEMES[id as usize].1.into()).collect(),
     ));
-    settings.set_supported_quality_count(QUALITY_LABELS.len() as i32);
-    settings.set_quality_modes(model(
-        QUALITY_LABELS
-            .iter()
-            .map(|&(_, label)| label.into())
-            .collect(),
-    ));
     settings.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     #[cfg(target_os = "android")]
     if let Some(version) = crate::android_media::app_version() {
@@ -2425,14 +2412,18 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.on_set_quality({
         let weak = ui.as_weak();
         let state = state.clone();
-        move |index| {
+        move |download, index| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(&(quality, _)) = QUALITY_LABELS.get(index as usize) else {
-                return;
-            };
+            let Some(&quality) = QUALITY_MODES.get(index as usize) else { return };
             let mut state = state.borrow_mut();
-            state.desktop.player.preferences.audio_quality = quality;
-            ui.global::<Settings>().set_quality(index);
+            if download {
+                if quality == AudioQuality::Low { return; }
+                state.desktop.player.preferences.download_quality = quality;
+                ui.global::<Settings>().set_download_quality(index);
+            } else {
+                state.desktop.player.preferences.audio_quality = quality;
+                ui.global::<Settings>().set_quality(index);
+            }
             state.save_playback_preferences(&ui);
         }
     });
@@ -2737,9 +2728,12 @@ mod tests {
         );
         assert!(groups("no matching setting", false).is_empty());
         assert_eq!(groups("playlist mit importierten titeln ausblenden", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Yandex);
-        assert_eq!(groups("Качество стриминга", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Audio);
-        assert!(matches_settings_translation(AUDIO_SEARCH, 6..7, "отчёт о соединении"));
-        assert!(!matches_settings_translation(AUDIO_SEARCH, 2..4, "эквалайзер"));
+        assert!(groups("Качество стриминга", false).is_empty());
+        for query in ["Качество скачивания", "Предпочтительное качество", "Экономия трафика"] {
+            assert_eq!(groups(query, false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Audio);
+        }
+        assert!(matches_settings_translation(AUDIO_SEARCH, 4..5, "отчёт о соединении"));
+        assert!(!quality_matches("эквалайзер"));
     }
 
     #[test]

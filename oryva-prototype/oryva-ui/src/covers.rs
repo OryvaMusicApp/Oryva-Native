@@ -77,6 +77,11 @@ fn larger_artwork(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() { return None; }
     match parsed.host_str()? {
+        "i.ytimg.com" => {
+            let (base, file) = url.rsplit_once('/')?;
+            matches!(file, "default.jpg" | "mqdefault.jpg" | "hqdefault.jpg" | "sddefault.jpg")
+                .then(|| format!("{base}/maxresdefault.jpg"))
+        }
         "yt3.googleusercontent.com" | "lh3.googleusercontent.com" | "lh3.ggpht.com" | "yt3.ggpht.com" => {
             if let Some((base, size)) = url.rsplit_once("=s") {
                 let suffix = size.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -106,6 +111,9 @@ fn large_art_preserves_crop_options_and_skips_signed_and_nonsquare_urls() {
         assert!(larger_artwork(&format!("{base}{suffix}")).is_none());
     }
     assert!(larger_artwork("https://example.org/a=w120-h120").is_none());
+    assert_eq!(larger_artwork("https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg").unwrap(),
+        "https://i.ytimg.com/vi/abcdefghijk/maxresdefault.jpg");
+    assert!(larger_artwork("https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg?sig=x").is_none());
     assert_eq!(larger_artwork("https://i1.sndcdn.com/art-large.jpg").unwrap(), "https://i1.sndcdn.com/art-t500x500.jpg");
 }
 
@@ -355,7 +363,7 @@ impl CoverCache {
             } else {
                 let mut source = source();
                 let mut fallback = None;
-                if target >= 256 && !key.blurred && let (CoverSource::Remote(url) | CoverSource::Banner(url)) = &mut source
+                if target >= 256 && !key.blurred && let CoverSource::Remote(url) | CoverSource::Banner(url) = &mut source
                     && let Some(large) = larger_artwork(url) {
                     fallback = Some(std::mem::replace(url, large.into()));
                 }

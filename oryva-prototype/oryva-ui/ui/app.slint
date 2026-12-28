@@ -239,6 +239,9 @@ export global App {
     in property <int> audio-kbps;
     in property <int> average-kbps;
     in property <int> declared-kbps;
+    out property <string> live-bitrate: Language.t("Current bitrate") + ": "
+        + (audio-kbps > 0 ? audio-kbps + " " + Language.t("kbps") : "—")
+        + (average-kbps > 0 ? " · Ø " + average-kbps + " " + Language.t("kbps") : "");
     in property <int> backend-hz;
     in property <int> backend-bits;
     in property <[StreamRow]> stream-choices;
@@ -2312,6 +2315,7 @@ component HistoryGroupCard inherits Rectangle {
         }
     }
     if root.height > 66px || root.group.expanded: ListView {
+        mouse-drag-pan-enabled: true;
         vertical-scrollbar-policy: Shell.scrollbars;
         horizontal-scrollbar-policy: Shell.scrollbars;
         x: 20px; y: 66px; width: parent.width - 20px; height: root.track-list-height;
@@ -3797,7 +3801,7 @@ component PlayerTitle inherits Rectangle {
     in property <bool> mini;
     out property <length> natural-width: text.preferred-width;
     property <length> excess: max(0px, self.natural-width - self.width);
-    property <bool> scrolling: hit.hovered && self.excess > 0px;
+    property <bool> scrolling: (root.mini ? hit.hovered : title-hover.has-hover) && self.excess > 0px;
     clip: true;
     text := Text {
         x: root.scrolling ? -root.excess : 0px;
@@ -3809,10 +3813,12 @@ component PlayerTitle inherits Rectangle {
         font-size: root.mini ? 16px : 22px; font-weight: Shell.mobile || root.mini ? 400 : 650;
         letter-spacing: root.mini ? 0px : -0.66px;
     }
+    title-hover := TouchArea { enabled: !root.mini; }
     hit := ChromeButton {
+        visible: root.mini;
         x: 0px; width: min(parent.width, root.natural-width); height: parent.height;
-        label: Language.t(root.mini ? "Open player" : "Track options"); hover-background: transparent;
-        clicked => { if root.mini { App.open-fullscreen(); } else { self.context-menu(); } }
+        label: Language.t("Open player"); hover-background: transparent;
+        clicked => { App.open-fullscreen(); }
         context-menu => {
             App.volume-open = false; App.speed-open = false; App.effects-open = false;
             options.index = App.now-index;
@@ -4408,9 +4414,13 @@ component StreamChoices inherits VerticalLayout {
     }
     Text {
         height: 24px; horizontal-alignment: center; vertical-alignment: center;
+        color: Theme.foreground; font-size: 12px; overflow: elide;
+        text: App.live-bitrate;
+    }
+    Text {
+        height: 24px; horizontal-alignment: center; vertical-alignment: center;
         color: Theme.secondary; font-size: 11px; overflow: elide;
-        text: (App.declared-kbps > 0 ? App.declared-kbps + " " + Language.t("kbps") + " · " : "")
-            + (App.average-kbps > 0 ? "Ø " + App.average-kbps + " " + Language.t("kbps") + " · " : "")
+        text: (App.declared-kbps > 0 ? Language.t("Declared") + ": " + App.declared-kbps + " " + Language.t("kbps") + " · " : "")
             + "PCM f32" + (App.backend-hz > 0 ? " → " + App.backend-hz + " Hz / " + App.backend-bits + " " + Language.t("bit") : "");
     }
 }
@@ -4766,7 +4776,7 @@ component FullscreenPlayer inherits Rectangle {
             width: self.wide-swipe ? root.cover-size : root.cover-size * (1 - 0.16 * min(1, abs(self.shift / root.cover-step)));
             height: self.wide-swipe ? art.height : self.width;
             if neighbor.idx >= 0 && neighbor.idx < App.track-cover-slots.length: CoverArt {
-                track-index: parent.idx; decode-size: root.width; decode-radius: 0px; clip: true;
+                track-index: parent.idx; decode-size: art.decode-size; decode-radius: 0px; clip: true;
                 radius: neighbor.wide-swipe ? 0px : 16px; background: #0003; show-missing-icon: true;
             }
         }
@@ -4780,7 +4790,7 @@ component FullscreenPlayer inherits Rectangle {
             width: root.cover-size * root.cover-scale;
             height: root.art-height + root.top-inset * root.expansion + 92px * root.bleed + self.width - root.cover-size;
             // Clip the same texture throughout the morph; don't decode a new bitmap per frame.
-            decode-size: Shell.mobile ? root.width : root.cover-size;
+            decode-size: Shell.mobile ? max(root.width, root.art-height + root.top-inset + 92px * root.bleed) : root.cover-size;
             radius: 16px * (1 - root.expansion); decode-radius: Shell.mobile ? 0px : self.radius;
             clip: Shell.mobile; cover-slot: root.cover-slot; background: #0003;
             if root.cover-slot == 0: Image {
@@ -5133,15 +5143,16 @@ component FullscreenPlayer inherits Rectangle {
     if App.quality-open || root.provider-reveal > 0: TouchArea {
         clicked => { App.quality-open = false; App.lyrics-picker = false; }
     }
-    if !Shell.mobile: StreamBadge {
-        x: max(4px, toolbar.x - self.width - 8px); y: toolbar.y + toolbar.height + 4px;
-    }
     toolbar := Rectangle {
         visible: !Shell.mobile || (root.lyrics-reveal > 0 && root.show-provider);
         opacity: Shell.mobile ? root.lyrics-reveal : 1;
         x: (parent.width - self.width) / 2;
         y: Shell.mobile ? 50px : 0px; height: 36px;
-        width: Shell.mobile ? provider-button.width : root.show-provider ? 42px + provider-button.width : 40px;
+        property <length> tools-width: root.show-provider ? 42px + provider-button.width : 40px;
+        width: Shell.mobile ? provider-button.width : self.tools-width + (App.audio-codec != "" ? 78px : 0px);
+        if !Shell.mobile: StreamBadge {
+            x: toolbar.tools-width; y: 3px; height: 28px;
+        }
         background: Shell.mobile ? #0007 : transparent; border-radius: 9px;
         animate width { duration: 220ms; easing: cubic-bezier(0.2, 0.75, 0.3, 1); }
         quality := ChromeButton {
@@ -7399,7 +7410,7 @@ component SearchTrackRow inherits Rectangle {
     TrackLikeButton {
         x: parent.width - 115px; width: 24px; height: 24px;
         visible: App.selection-scope != 11;
-        liked: root.track.liked;
+        liked: root.track.index >= 0 && row.current ? App.now-liked : root.track.liked;
         enabled: Auth.enabled && App.likes-ready && !Auth.busy;
         clicked => { App.toggle-like(root.track.index); }
     }
@@ -11046,7 +11057,7 @@ export component MainWindow inherits Window {
                         { label: "Audius", icon: @image-url("icons/audius.svg") },
                         { label: "Element", icon: @image-url("icons/element.svg") },
                     ];
-                    for filter in (root.mobile ? [0,1,2,3,4,5,6,7,8,9,10] : [0,5,9,10,4,3,1,2,6,7,8]): SearchFilterButton {
+                    for filter in [0,5,9,10,4,3,1,2,6,7,8]: SearchFilterButton {
                         label: Language.t(filter-strip.filters[filter].label); icon: filter-strip.filters[filter].icon;
                         selected: App.search-active-filter == filter;
                         highlighted: self.x + self.width / 2 >= filter-selection.x

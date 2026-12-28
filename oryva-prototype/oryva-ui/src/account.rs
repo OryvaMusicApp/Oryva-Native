@@ -1440,15 +1440,24 @@ pub(super) fn refresh_playlist_availability(ui: &MainWindow, state: &State) {
 pub(super) fn refresh_track_hearts(ui: &MainWindow, state: &State) {
     // Provider-only tabs keep their search model across library updates.
     // Refresh that model too, so newly materialized rows use the latest likes.
-    for rows in [ui.get_playlist_tracks(), ui.global::<App>().get_detail_tracks(), ui.get_search_model()] {
+    let update = |rows: ModelRc<crate::TrackRow>| {
+        let mut changed = false;
         for (i, mut row) in rows.iter().enumerate() {
             let liked = state.track(row.index as usize).is_some_and(|t| state.liked_ids.contains(&t.id));
             if liked != row.liked {
                 row.liked = liked;
                 rows.set_row_data(i, row);
+                changed = true;
             }
         }
-    }
+        changed
+    };
+    update(ui.get_playlist_tracks());
+    update(ui.global::<App>().get_detail_tracks());
+    // The grouped search callback copies rows. Replace its input on changes so
+    // the copied hearts also stay current after playback moves to another track.
+    let rows = ui.get_search_model();
+    if update(rows.clone()) { ui.set_search_model(model(rows.iter().collect())); }
 }
 
 // Only report the materialized snapshot. Provider search has no guaranteed
