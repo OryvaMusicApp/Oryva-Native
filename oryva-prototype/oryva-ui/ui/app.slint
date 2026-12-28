@@ -1620,7 +1620,7 @@ component QueueSwipe inherits Rectangle {
         cancelled => { root.revealed = false; }
         swiped => {
             if self.horizontal && self.distance >= self.threshold { root.enqueue(); }
-            else { root.revealed = self.horizontal && self.distance > 38px; }
+            else { root.revealed = self.horizontal && self.distance >= 24px; }
         }
         Rectangle {
             x: -swipe.offset; width: swipe.width;
@@ -1930,9 +1930,10 @@ component TrackListRow inherits QueueSwipe {
         enabled: root.artist-plays == "" && !root.selecting && (root.history-row || root.collection-row
             || root.search-smoke-row || (root.playlist-row && root.track-actions))
             && root.track.artists != "" && root.track.only-on-device == "";
-        x: Shell.mobile && root.liked-actions && root.playlist-row ? 72px + (root.track.explicit ? 19px : 0px)
+        x: (Shell.mobile && root.liked-actions && root.playlist-row ? 72px
             : (root.album-row ? 50px : root.compact ? 60px : root.playlist-row && root.number > 0 ? 132px : root.number > 0 ? 118px : 72px)
-            + (root.artist-row && root.identity < App.artist-downloaded.length && App.artist-downloaded[root.identity] ? (root.compact ? 24px : 32px) : 0px)
+            + (root.artist-row && root.identity < App.artist-downloaded.length && App.artist-downloaded[root.identity] ? (root.compact ? 24px : 32px) : 0px))
+            + (Shell.mobile && root.track.explicit && (root.playlist-row ? root.liked-actions : root.search-smoke-row) ? 19px : 0px)
             + (root.track.origin == TrackOrigin.Unmarked ? 0px : 18px); y: 33px;
         width: min(artist-hit-label.preferred-width, max(0px, (root.playlist-row ? root.album-x - 12px : parent.width - (root.short-row ? 76px : root.mix-row ? 168px : 138px)) - self.x));
         height: 20px; mouse-cursor: MouseCursor.pointer;
@@ -3007,6 +3008,7 @@ export global Comments {
 }
 
 component FormInput inherits Rectangle {
+    in property <length> leading: 0px;
     in-out property <string> text;
     in property <string> placeholder-text;
     in property <bool> enabled: true;
@@ -3026,7 +3028,8 @@ component FormInput inherits Rectangle {
         font-size: field.font-size; vertical-alignment: center;
     }
     field := TextInput {
-        x: root.compact ? 12px : 14px; width: parent.width - self.x * 2 - root.trailing; height: parent.height;
+        x: root.leading + (root.compact ? 12px : 14px);
+        width: max(0px, parent.width - self.x - (root.compact ? 12px : 14px) - root.trailing); height: parent.height;
         text <=> root.text; single-line: true; enabled: root.enabled;
         font-size: root.compact ? 16px : 14px; vertical-alignment: center; color: Theme.foreground;
         accessible-label: root.placeholder-text;
@@ -3137,35 +3140,36 @@ component DiscussionPanel inherits VerticalLayout {
         TouchArea { clicked => { Comments.viewer = @image-url(""); } }
     }
     if Comments.attached: Image { height: 80px; source: Comments.preview; image-fit: contain; }
-    if Comments.available || (root.embedded && Comments.supported && Comments.active): HorizontalLayout {
-        spacing: 8px; height: 40px;
-        ChromeButton {
-            width: 40px; height: 40px; radius: 8px; icon-size: 17px;
-            rest: Theme.elevated; border-width: 1px; border-color: Theme.border; border-radius: 8px;
-            icon: Comments.attached ? @image-url("icons/close.svg") : @image-url("icons/photo-add.svg");
-            label: Language.t(Comments.attached ? "Cancel" : "Attach a photo");
-            enabled: Comments.available && !Comments.busy; clicked => { Comments.attach(); }
-        }
+    if Comments.available || (root.embedded && Comments.supported && Comments.active): Rectangle {
+        height: 52px;
         FormInput {
-            compact: true; limit: 500;
-            horizontal-stretch: 1; text <=> Comments.draft;
+            compact: true; limit: 500; border-radius: 18px;
+            leading: 36px; trailing: 40px; text <=> Comments.draft;
             enabled: !Comments.busy || (root.embedded && !Comments.available);
             init => { if root.embedded && App.open-comments && self.enabled { self.focus(); } }
             placeholder-text: Language.t("Write a comment…");
             accepted => { if Comments.available && !Comments.busy && Comments.valid(self.text, Comments.attached) { Comments.post(self.text); } }
         }
         ChromeButton {
-            width: 40px; height: 40px; radius: 8px; primary: true; icon-size: 17px;
+            x: 2px; width: 44px; height: 44px; radius: 12px; plate-inset: 4px; icon-size: 21px;
+            tint: Comments.attached ? Theme.foreground : Theme.secondary;
+            icon: Comments.attached ? @image-url("icons/close.svg") : @image-url("icons/photo-add.svg");
+            label: Language.t(Comments.attached ? "Cancel" : "Attach a photo");
+            enabled: Comments.available && !Comments.busy; clicked => { Comments.attach(); }
+        }
+        ChromeButton {
+            x: parent.width - 48px; width: 44px; height: 44px; plate-inset: 4px;
+            radius: 12px; primary: true; icon-size: 18px;
             opacity: self.enabled ? 1 : 0.35; disabled-opacity: 1;
             icon: @image-url("icons/send.svg"); label: Language.t("Post comment");
             enabled: Comments.available && !Comments.busy && Comments.valid(Comments.draft, Comments.attached);
             clicked => { Comments.post(Comments.draft); }
         }
     }
-    if Comments.available || (root.embedded && Comments.supported && Comments.active): Rectangle {
+    if (Comments.available || (root.embedded && Comments.supported && Comments.active)) && App.utf16-length(Comments.draft) >= 450: Rectangle {
         height: 14px;
         Text {
-            x: 0px; width: parent.width - 52px;
+            x: 0px; width: parent.width - 8px;
             text: App.utf16-length(Comments.draft) + "/500"; horizontal-alignment: right;
             font-size: 11px; color: Theme.tertiary;
         }
@@ -4171,7 +4175,7 @@ component PlayerDetails inherits Rectangle {
                 }
                 TouchArea { y: 0px; height: 42px; clicked => { App.toggle-detail(false); } }
                 if self.count == 0: Text { x: 14px; y: 40px; height: 42px; color: Theme.secondary; text: Language.t("Queue is empty"); }
-                if self.count > 0: QueuePanel {
+                if self.count > 0 && !root.show-queue: QueuePanel {
                     fullscreen: true; queue-model: root.queue; expansion: root.queue-progress;
                     x: 0px; y: 42px; width: parent.width; height: parent.height - 44px;
                 }
@@ -4217,6 +4221,15 @@ component PlayerDetails inherits Rectangle {
                 }
             }
             PlayerRelease {}
+        }
+    }
+    // Keep vertical touch drags on the expanded list and grips out of the page Flickable.
+    if root.show-queue && queue-card.count > 0: Rectangle {
+        x: cards.x; y: scroll.y; width: cards.width; height: scroll.height; clip: true;
+        QueuePanel {
+            fullscreen: true; queue-model: root.queue; expansion: root.queue-progress;
+            x: 0px; y: scroll.content-y + queue-card.y + 42px;
+            width: parent.width; height: queue-card.height - 44px;
         }
     }
 }
@@ -9306,22 +9319,28 @@ component OryvaMiniPlayer inherits Rectangle {
 
 component ArtistSheet inherits Rectangle {
     property <length> displacement;
-    property <bool> entered;
-    init => { root.entered = true; }
+    property <bool> entered: App.reduced-motion;
+    property <float> reveal: root.entered ? 1 : 0;
+    animate reveal { duration: App.reduced-motion ? 0ms : 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    Timer {
+        interval: 16ms; running: !root.entered;
+        triggered => { root.entered = true; }
+    }
     function dismiss() { App.sheet-artists = []; }
     function go(artist: CollectionRow) {
         root.dismiss();
         if App.fullscreen-player { App.close-fullscreen(); }
         App.open-collection(artist);
     }
-    DialogBackdrop { origin: root.absolute-position; }
+    DialogBackdrop { origin: root.absolute-position; progress: root.reveal; }
     TouchArea { clicked => { root.dismiss(); } }
     panel := Rectangle {
-        height: min(root.height * 0.9, content.preferred-height + 50px + Shell.bottom-inset);
-        y: root.height - (root.entered ? self.height : 0px) + root.displacement;
-        animate y { duration: App.reduced-motion || drag.pressed ? 0ms : 220ms; easing: ease-out; }
+        height: min(root.height * 0.9, content.preferred-height + 50px);
+        y: root.height - self.height * root.reveal + root.displacement;
         background: Theme.elevated;
         border-top-left-radius: 20px; border-top-right-radius: 20px;
+        // The parent already excludes the Android navigation inset.
+        Rectangle { y: panel.height; height: Shell.bottom-inset; background: panel.background; }
         TouchArea {}
         drag := SheetDrag {
             y: 0px; height: 32px; threshold: 80px; fling-dismiss: true;
@@ -9329,7 +9348,7 @@ component ArtistSheet inherits Rectangle {
             commit => { root.dismiss(); }
         }
         Flickable {
-            y: 32px; height: parent.height - self.y - Shell.bottom-inset;
+            y: 32px; height: parent.height - self.y;
             content-width: self.width; content-height: max(self.height, content.preferred-height + 18px);
             content := VerticalLayout {
                 x: 18px; y: 0px; width: parent.width - 36px; height: self.preferred-height;
@@ -9365,6 +9384,7 @@ component ArtistSheet inherits Rectangle {
                     }
                     if i == 0: ChromeButton {
                         y: 184px; width: parent.width; height: 44px; radius: 11px; primary: true;
+                        caption-color: Theme.light ? #fff : #000;
                         label: Language.t("Go to artist"); caption: self.label; caption-size: 15px; caption-weight: 600;
                         show-caption: true; caption-left: max(10px, (self.width - self.caption-width - 22px) / 2);
                         icon: @image-url("icons/chevron-right.svg"); icon-size: 16px;
@@ -10539,7 +10559,8 @@ export component MainWindow inherits Window {
                     x: 14px; y: 8px - self.overlap; width: parent.width - 28px; height: parent.height - self.y;
                     content-width: self.width;
                     content-y <=> App.scroll-offset;
-                    content-height: max(self.height, self.overlap + likes-page.page-height + Shell.dock-space);
+                    // MobileNav blurs the 32px just above its buttons.
+                    content-height: max(self.height, self.overlap + likes-page.page-height + Shell.dock-space + 32px);
                     likes-page := LibraryPage {
                         x: 0px; y: likes-scroll.overlap; width: likes-scroll.width; height: self.page-height;
                         viewport-height: likes-scroll.height - likes-scroll.overlap;

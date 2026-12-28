@@ -4094,6 +4094,8 @@ mod menu_tests {
     fn mobile_artist_sheet_opens_selected_artist_and_back_dismisses() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
+        crate::locale::install(&ui);
+        ui.global::<crate::Language>().set_selected(13);
         ui.set_mobile(true);
         ui.window().set_size(PhysicalSize::new(390, 800));
         ui.global::<Auth>().set_locked(false);
@@ -4105,7 +4107,17 @@ mod menu_tests {
                 crate::CollectionRow { id: "a".into(), title: "Main".into(), ..Default::default() },
                 crate::CollectionRow { id: "b".into(), title: "Guest".into(), ..Default::default() },
             ])));
-            clock.settled_frame(&ui);
+            let first = ui.window().take_snapshot().unwrap();
+            clock.0.set(clock.0.get() + Duration::from_millis(32));
+            slint::platform::update_timers_and_animations();
+            ui.window().take_snapshot().unwrap();
+            clock.0.set(clock.0.get() + Duration::from_millis(80));
+            slint::platform::update_timers_and_animations();
+            let moving = ui.window().take_snapshot().unwrap();
+            let last = clock.settled_frame(&ui);
+            assert!(first.as_bytes() != moving.as_bytes() && moving.as_bytes() != last.as_bytes());
+            let caption = (660..690).flat_map(|y| &last.as_slice()[390*y+98..390*y+270]);
+            assert!(caption.filter(|p| p.r < 80 && p.g < 80 && p.b < 80).count() > 40);
         };
         ui.show().unwrap();
         show();
@@ -4240,6 +4252,16 @@ mod menu_tests {
         assert_eq!(moved.get(), (-1, -1));
         drag(window, grip, next, next + 56.);
         assert_eq!(moved.get(), (2, 3));
+        drag(window, grip, next + 112., next);
+        assert_eq!(moved.get(), (4, 2));
+        window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(110., next), delta_x: 0., delta_y: -112.,
+        });
+        clock.settled_frame(&ui);
+        click(window, 110., next);
+        assert_eq!(selected.get(), 4);
+        drag(window, grip, next, next + 56.);
+        assert_eq!(moved.get(), (4, 5));
         click(window, 140., 145.);
         clock.settled_frame(&ui);
         assert!(!app.get_fullscreen_queue_open() && app.get_player_details());
@@ -4423,8 +4445,12 @@ mod menu_tests {
         click(ui.window(), 345., y as f32);
         assert_eq!(queued.get(), 1);
         clock.settled_frame(&ui);
-        assert_eq!(swipe(190.), 1);
+        assert_eq!(swipe(30.), 1);
+        click(ui.window(), 345., y as f32);
         assert_eq!(queued.get(), 2);
+        clock.settled_frame(&ui);
+        assert_eq!(swipe(190.), 2);
+        assert_eq!(queued.get(), 3);
         ui.hide().unwrap();
     }
 
