@@ -51,9 +51,9 @@ elif [[ ${1:-} == --package-only ]]; then
         echo "CI packaging requires release libraries and a numeric run number" >&2
         exit 1
     }
-    # Local releases reached 253 before workflow run 224. Keep this offset
+    # Local releases reached 268 before workflow run 235. Keep this offset
     # stable across runs and fail closed if local numbering overtakes CI again.
-    version_code=$((GITHUB_RUN_NUMBER + 30))
+    version_code=$((GITHUB_RUN_NUMBER + 34))
     local_code=$(sed -nE 's/.*android:versionCode="([0-9]+)".*/\1/p' android/AndroidManifest.xml)
     if [[ ! $local_code =~ ^[0-9]+$ ]] || (( version_code <= local_code )); then
         echo "CI version $version_code must exceed local version $local_code" >&2
