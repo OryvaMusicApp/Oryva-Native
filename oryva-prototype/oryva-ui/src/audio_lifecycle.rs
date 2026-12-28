@@ -14,6 +14,7 @@ pub struct Ready {
     pub file: Option<Arc<AudioFile>>,
 }
 struct Config {
+    mono: bool, balance: i8, normalization: Option<u8>,
     output_id: String,
     volume: f32, eq_enabled: bool, gains: Vec<f32>,
     reverb: bool, reverb_level: f32, rate: f32, pitch: f32, linked: bool,
@@ -21,6 +22,7 @@ struct Config {
 impl From<&Preferences> for Config {
     fn from(p: &Preferences) -> Self {
         Self { output_id: p.audio_output_id.clone(), volume: p.volume as f32, eq_enabled: p.is_eq_enabled, gains: p.eq_gains.clone(),
+            mono: p.mono_audio, balance: p.channel_balance, normalization: p.normalize_volume.then_some(p.normalization_level),
             reverb: p.is_reverb_enabled, reverb_level: p.reverb_level as f32,
             rate: p.playback_rate as f32, pitch: p.pitch_semitones as f32, linked: p.is_pitch_linked }
     }
@@ -87,6 +89,7 @@ impl Lifecycle {
                         let result = StreamingPlayer::new().and_then(|mut audio| {
                             audio.output_id = config.output_id;
                             audio.set_volume(config.volume);
+                            audio.set_mix(config.mono, config.balance, config.normalization);
                             audio.set_effects(config.eq_enabled, &config.gains, config.reverb, config.reverb_level);
                             audio.set_rate(config.rate, config.pitch, config.linked);
                             if let Some(file) = &source.file {

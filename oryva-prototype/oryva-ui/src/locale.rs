@@ -35,6 +35,76 @@ pub(super) fn lookup(index: usize, source: &str) -> &str {
         .unwrap_or(source)
 }
 
+pub(super) fn stream_rows<'a>(
+    language: usize,
+    current: &'a oryva_platform::streaming::StreamFormat,
+    choices: impl Iterator<Item = &'a oryva_platform::streaming::StreamFormat>,
+) -> Vec<crate::StreamRow> {
+    let t = |key: &'static str| lookup(language, key);
+    let mut formats = vec![(-1, current)];
+    formats.extend(choices.map(|f| (f.id as i32, f)));
+    formats.sort_by_key(|(_, f)| (f.rank(), f.id));
+    let best = formats.last().filter(|(_, f)| f.rank() > current.rank()).map_or(-1, |(i, _)| *i);
+    let mut rows = vec![crate::StreamRow {
+        title: t("Automatic").into(), detail: t("Best available").into(), index: best,
+    }];
+    for (index, f) in formats {
+        let rate = format!("{} {}", f.kbps, t("kbps"));
+        let codec = f.codec.as_str();
+        let mut detail;
+        let title = if f.lossless_codec() {
+            detail = t("codec").to_owned();
+            if f.bits.is_some_and(|b| b >= 24) && f.hz.is_some_and(|h| h > 48000) {
+                format!("Hi-Res {codec}")
+            } else {
+                codec.to_owned()
+            }
+        } else if f.kbps > 0 {
+            detail = codec.to_owned();
+            rate
+        } else {
+            detail = t("Bitrate unknown").to_owned();
+            codec.to_owned()
+        };
+        if !f.container.is_empty() && f.container != codec { detail.push_str(&format!(" · {}", f.container)); }
+        if let Some(bits) = f.bits.filter(|_| f.lossless_codec()) { detail.push_str(&format!(" · {bits} {}", t("bit"))); }
+        if let Some(hz) = f.hz {
+            let mut khz = (hz as f64 / 1000.).to_string();
+            if language != 0 { khz = khz.replace('.', ","); }
+            let separator = if f.bits.is_some() { " / " } else { " · " };
+            detail.push_str(&format!("{separator}{khz} {}", t("kHz")));
+        }
+        if f.lossless_codec() && f.kbps > 0 { detail.push_str(&format!(" · ≈{} {}", f.kbps, t("kbps"))); }
+        if let Some(channels) = f.channels { detail.push_str(&format!(" · ×{channels}")); }
+        rows.push(crate::StreamRow { title: title.into(), detail: detail.into(), index });
+    }
+    rows
+}
+
+#[test]
+fn quality_rows_preserve_source_indices_and_distinguish_hi_res() {
+    use oryva_platform::streaming::StreamFormat;
+    let mp3 = StreamFormat { codec: "MP3".into(), kbps: 320, ..Default::default() };
+    let flac = StreamFormat { id: 8, codec: "FLAC".into(), kbps: 850, bits: Some(16), hz: Some(44100), ..Default::default() };
+    let hires = StreamFormat { id: 9, bits: Some(24), hz: Some(192000), ..flac.clone() };
+    let rows = stream_rows(2, &mp3, [&hires, &flac].into_iter());
+    assert_eq!(rows[0].title, "Автоматическое");
+    assert_eq!(rows[0].index, 9);
+    assert_eq!(rows[2].index, 8);
+    assert_eq!(rows[1].title, "320 кбит/с");
+    assert_eq!(rows[1].index, -1);
+    assert!(rows[2].detail.contains("16 бит / 44,1 кГц"));
+    assert_eq!(rows[3].title, "Hi-Res FLAC");
+    assert!(rows.iter().all(|r| !r.title.contains("Lossless")));
+    assert_eq!(stream_rows(0, &hires, [&mp3].into_iter())[0].index, -1);
+    let opus = StreamFormat { id: 251, codec: "Opus".into(), bits: Some(16), ..Default::default() };
+    let rows = stream_rows(0, &opus, [&flac, &hires].into_iter());
+    assert_eq!(rows[1].index, -1);
+    assert_eq!(rows[1].detail, "Bitrate unknown");
+    assert_eq!(rows[2].index, 8);
+    assert_eq!(rows[3].index, 9);
+}
+
 pub(super) fn imported_title(locale: usize, provider: &str, title: &str) -> Option<&'static str> {
     let key = match provider {
         "spotify" => "Liked Songs from Spotify",

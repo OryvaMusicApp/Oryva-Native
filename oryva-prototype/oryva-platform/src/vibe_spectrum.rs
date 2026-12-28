@@ -34,10 +34,10 @@ impl Window {
         self.at = Some(Instant::now());
     }
 
-    pub fn push(&mut self, pcm: &[i16], channels: usize, rate: u32) {
+    pub fn push(&mut self, pcm: &[f32], channels: usize, rate: u32) {
         let start = pcm.len().saturating_sub(N * channels);
         for frame in pcm[start..].chunks_exact(channels) {
-            self.push_frame(frame.iter().map(|&x| x as f32).sum::<f32>() / (channels as f32 * 32768.));
+            self.push_frame(frame.iter().sum::<f32>() / channels as f32);
         }
         self.finish_block(rate);
     }
@@ -118,7 +118,7 @@ fn separates_bass_midrange_and_out_of_band_pcm() {
     let analyse = |bin: usize| {
         let mut input = Window::default();
         let pcm: Vec<_> = (0..N)
-            .map(|i| (16000. * (TAU * (i * bin) as f32 / N as f32).sin()) as i16)
+            .map(|i| 0.5 * (TAU * (i * bin) as f32 / N as f32).sin())
             .collect();
         for packet in pcm.chunks(137) {
             input.push(packet, 1, 48000);

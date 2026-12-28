@@ -290,8 +290,15 @@ pub(super) fn theme_index(preset: &str) -> Option<i32> {
     THEMES.iter().position(|(id, _)| *id == preset).map(|n| n as i32)
 }
 
-const PLAYBACK: &[Entry] = &[
+const AUDIO: &[Entry] = &[
+    (SettingId::Normalize, "Volume normalization", "Even out volume between tracks.", "нормализация громкости quiet normal loud тихий обычный громкий"),
+    (SettingId::Mono, "Mono audio", "Combine the left and right channels.", "моно-аудио"),
+    (SettingId::Balance, "Channel balance", "", "баланс каналов"),
     (SettingId::Crossfade, "Crossfade", "Fade out the current track as the next one starts.", "плавный переход кроссфейд затухание"),
+    (SettingId::Output, "Audio output device", "Choose where to play music.", "аудиоустройство источник вывода звука"),
+];
+
+const PLAYBACK: &[Entry] = &[
     (SettingId::Exclusions, "Hidden from recommendations", "Tracks and artists you asked us not to recommend.", "исключения скрыто"),
     (
         SettingId::Autoplay,
@@ -312,8 +319,6 @@ const PLAYBACK: &[Entry] = &[
         "Restore your last queue on startup or start empty.",
         "",
     ),
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    (SettingId::Output, "Audio output device", "Choose where to play music.", "аудиоустройство"),
     (
         SettingId::PauseOnDeviceChange,
         "Pause on device change",
@@ -1071,8 +1076,10 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
 
 const QUALITY_LABELS: &[(AudioQuality, &str)] = &[
     (AudioQuality::Low, "Low Quality (Data Saver)"),
-    (AudioQuality::Standard, "Standard Quality (AAC)"),
-    (AudioQuality::High, "High Quality (AAC 256kbps)"),
+    (AudioQuality::Standard, "Standard Quality"),
+    (AudioQuality::High, "High Quality"),
+    (AudioQuality::Kbps320, "320 kbps (when available)"),
+    (AudioQuality::Lossless, "Lossless (FLAC/ALAC, when available)"),
 ];
 
 const AUDIO_SEARCH: &str = include_str!("../assets/audio-settings-search.tsv");
@@ -1118,6 +1125,7 @@ fn entry_matches(&(id, title, description, keywords): &Entry, query: &str) -> bo
         SettingId::OverlayAutoShow => matches_settings_translation(OVERLAY_SEARCH, 9..11, query),
         SettingId::OverlayTopmost => matches_settings_translation(OVERLAY_SEARCH, 11..13, query),
         SettingId::OverlayRemember | SettingId::CloseToTray | SettingId::Exclusions | SettingId::Output | SettingId::Language | SettingId::Theme | SettingId::CustomColor | SettingId::Liked
+        | SettingId::Normalize | SettingId::Mono | SettingId::Balance
         | SettingId::Crossfade | SettingId::Local | SettingId::RememberLayout | SettingId::RememberCategory
         | SettingId::Cached | SettingId::CacheLimit | SettingId::LocalFiles | SettingId::AudioCache => {
             matches(query, &[title, description, keywords])
@@ -1144,7 +1152,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
     match page {
         SettingsPage::Playback => (
             "Playback",
-            "Queue behavior, click actions and audio output.",
+            "Queue behavior and click actions.",
             "",
         ),
         SettingsPage::Audio => (
@@ -1245,6 +1253,7 @@ pub(super) fn groups(query: &str, has_shortcuts: bool) -> Vec<SettingsGroup> {
                     let (title, description, keywords) = tab(page);
                     let entries = match page {
                         SettingsPage::Playback => PLAYBACK,
+                        SettingsPage::Audio => AUDIO,
                         SettingsPage::Appearance => APPEARANCE,
                         SettingsPage::Overlay => OVERLAY,
                         SettingsPage::Storage => STORAGE,
@@ -1296,6 +1305,7 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
     settings.set_query(text.into());
     integration_rows(settings, prefs, &query);
     settings.set_playback_entries(model(matching_entries(PLAYBACK, &query)));
+    settings.set_audio_entries(model(matching_entries(AUDIO, &query)));
     settings.set_overlay_entries(model(matching_entries(OVERLAY, &query)));
     settings.set_storage_entries(model(matching_entries(STORAGE, &query)));
     let appearance = matching_entries(APPEARANCE, &query);
@@ -1344,6 +1354,10 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_autoplay(prefs.autoplay_similar);
     settings.set_resume(prefs.default_playback_context == DefaultPlaybackContext::Resume);
     settings.set_pause_on_device_change(prefs.pause_on_device_change);
+    settings.set_normalize_volume(prefs.normalize_volume);
+    settings.set_normalization_level(i32::from(prefs.normalization_level.min(2)));
+    settings.set_mono_audio(prefs.mono_audio);
+    settings.set_channel_balance(i32::from(prefs.channel_balance.clamp(-100, 100)));
     settings.set_crossfade_index(match prefs.crossfade_seconds {
         s @ (5 | 10 | 15 | 20) => i32::from(s / 5),
         _ => 0,
@@ -1786,6 +1800,40 @@ fn publish_exclusions(ui: &MainWindow, state: &Rc<RefCell<State>>, job: &Rc<RefC
 
 fn install_playback(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let settings = ui.global::<Settings>();
+    settings.on_preview_balance({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |balance| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let prefs = &mut state.desktop.player.preferences;
+            if prefs.mono_audio || !(-100..=100).contains(&balance) { return; }
+            prefs.channel_balance = balance as i8;
+            ui.global::<Settings>().set_channel_balance(balance);
+            state.desktop.sync_mix();
+        }
+    });
+    settings.on_change_mix({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |normalize, level, mono, balance| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !(0..=2).contains(&level) || !(-100..=100).contains(&balance) { return; }
+            let mut state = state.borrow_mut();
+            let prefs = &mut state.desktop.player.preferences;
+            prefs.normalize_volume = normalize;
+            prefs.normalization_level = level as u8;
+            prefs.mono_audio = mono;
+            prefs.channel_balance = balance as i8;
+            let settings = ui.global::<Settings>();
+            settings.set_normalize_volume(normalize);
+            settings.set_normalization_level(level);
+            settings.set_mono_audio(mono);
+            settings.set_channel_balance(balance);
+            state.desktop.sync_mix();
+            state.save_playback_preferences(&ui);
+        }
+    });
     settings.on_choose_crossfade({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -2055,10 +2103,6 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
         QUALITY_LABELS
             .iter()
             .map(|&(_, label)| label.into())
-            .chain([
-                "320 kbps (when available)".into(),
-                "Lossless (FLAC/ALAC, when available)".into(),
-            ])
             .collect(),
     ));
     settings.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
@@ -2706,7 +2750,12 @@ mod tests {
             assert!(groups("двойной клик", false).is_empty());
         }
         assert_eq!(matching_entries(OVERLAY, "запоминать положение")[0].id, SettingId::OverlayRemember);
-        assert_eq!(matching_entries(PLAYBACK, "audio output device").iter().map(|row| row.id).collect::<Vec<_>>(), [SettingId::Output, SettingId::PauseOnDeviceChange]);
+        assert_eq!(matching_entries(PLAYBACK, "audio output device").iter().map(|row| row.id).collect::<Vec<_>>(), [SettingId::PauseOnDeviceChange]);
+        assert_eq!(matching_entries(AUDIO, "audio output device")[0].id, SettingId::Output);
+        for query in ["crossfade", "баланс каналов", "моно-аудио", "нормализация громкости"] {
+            assert!(matching_entries(PLAYBACK, query).is_empty());
+            assert_eq!(groups(query, false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Audio);
+        }
         assert!(matching_entries(PLAYBACK, "play instantly").is_empty());
         assert!(matching_entries(PLAYBACK, "queue behavior").is_empty());
         assert_eq!(groups("queue behavior", false)[0].tabs.row_data(0).unwrap().page, SettingsPage::Playback);

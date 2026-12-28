@@ -57,11 +57,7 @@ pub(super) fn storage(owner: &str) -> Option<AudioCache> {
     Some(AudioCache::new(&path, owner, u64::MAX))
 }
 
-pub(super) const QUALITIES: [AudioQuality; 3] = [
-    AudioQuality::High,
-    AudioQuality::Standard,
-    AudioQuality::Low,
-];
+pub(super) const QUALITIES: [AudioQuality; 4] = AudioQuality::CACHED;
 
 pub(super) fn get(files: &AudioCache, id: &str, quality: AudioQuality) -> Option<AudioFile> {
     files.get_playable(id, quality).or_else(|| {

@@ -66,7 +66,7 @@ fn presentation_suffix(value: &str) -> bool {
         }) && (phrase(&value, "remaster") || phrase(&value, "remastered") || phrase(&value, "ремастеринг") || phrase(&value, "remastering")))
 }
 
-fn base_title(value: &str) -> String {
+pub(crate) fn base_title(value: &str) -> String {
     let mut title = value.trim();
     loop {
         let open = match title.chars().last() {
@@ -182,18 +182,37 @@ fn artist_quality(source: &str, candidate: &Track) -> u32 {
     0
 }
 
-// A common title alone is insufficient even for a review suggestion.
+fn import_title(title: &str) -> String {
+    let title = title.trim();
+    for (open, close) in [(" [", ']'), (" (", ')')] {
+        if let Some((head, note)) = title.strip_suffix(close).and_then(|s| s.rsplit_once(open))
+            && normalize(note).starts_with("from ")
+            && !note.contains(['[', ']', '(', ')']) {
+            return base_title(head);
+        }
+    }
+    base_title(title)
+}
+
+pub(crate) fn import_query(title: &str, artist: &str) -> String {
+    let lead = artist.split(", ").next().unwrap_or_default().trim();
+    format!("{lead} {}", import_title(title)).trim().to_owned()
+}
+
+// Missing credits allow exact title suggestions only, never automatic approval.
 pub(crate) fn review_score(title: &str, artist: &str, track: &Track) -> Option<u32> {
     if !is_playable(track) || versions(title) != versions(&track.title) { return None; }
     let a = base_title(title);
     let b = base_title(&track.title);
     if a.is_empty() || b.is_empty() { return None; }
+    let same_title = a == b || a == import_title(&track.title) || b == import_title(title);
+    if artist.is_empty() { return same_title.then_some(50); }
     let quality = artist_quality(artist, track);
     if quality == 0 {
         let lead = split_artists(artist).into_iter().next()?;
-        return (a == b && artist_quality(&lead, track) > 0).then_some(65);
+        return (same_title && artist_quality(&lead, track) > 0).then_some(65);
     }
-    if a == b { return Some(55 + quality * 8); }
+    if same_title { return Some(55 + quality * 8); }
     let left: std::collections::BTreeSet<_> = a.split_whitespace().collect();
     let right: std::collections::BTreeSet<_> = b.split_whitespace().collect();
     let overlap = 100 * left.intersection(&right).count() / left.union(&right).count();

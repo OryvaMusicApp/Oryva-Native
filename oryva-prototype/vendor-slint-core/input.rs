@@ -1819,8 +1819,10 @@ pub fn process_mouse_input(
         && matches!(mouse_event, MouseEvent::Pressed { .. }) && mouse_event.is_from_touch()
     {
         let mut horizontal_child = false;
+        let mut slider = false;
         for (weak, filter) in result.item_stack.iter().rev() {
             let Some(item) = weak.upgrade() else { continue };
+            slider |= item.is_accessible() && item.accessible_role() == crate::items::AccessibleRole::Slider;
             // A swipe row delays the press before grabbing it. Register it now so
             // vertical drift cannot hand an already horizontal swipe to the list.
             if let Some(swipe) = item.downcast::<crate::items::SwipeGestureHandler>() {
@@ -1829,7 +1831,7 @@ pub fn process_mouse_input(
             } else if matches!(filter, InputEventFilterResult::ForwardAndInterceptGrab)
                 && let Some(flick) = item.downcast::<crate::items::Flickable>()
             {
-                horizontal_child = flick.as_pin_ref().register_touch_path(&item, horizontal_child);
+                horizontal_child = flick.as_pin_ref().register_touch_path(&item, horizontal_child, slider);
             }
         }
     }

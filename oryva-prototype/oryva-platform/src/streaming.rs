@@ -6,6 +6,11 @@
 //! output through `pw-cat`; mobile output remains separate work.
 
 use std::fs::File;
+#[path = "bitrate.rs"]
+mod bitrate;
+#[path = "mp4_delay.rs"]
+mod mp4_delay;
+use bitrate::{Meter, Payload};
 use std::io::Write;
 use std::sync::mpsc;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
@@ -52,6 +57,15 @@ pub const EXPIRED_PROGRESSIVE_SOURCE: &str = "Progressive audio URL expired";
 pub const RATE_LIMITED_SOURCE: &str = "Remote audio: HTTP 429";
 
 struct Shared {
+    predecessor: std::sync::OnceLock<Arc<AtomicBool>>,
+    retiring: Arc<AtomicBool>,
+    transition_frames: AtomicU32,
+    media_start: u64,
+    output_hz: AtomicU32,
+    output_bits: AtomicU32,
+    dither: AtomicU32,
+    consumed_frames: AtomicU64,
+    rates: AtomicU64,
     output_id: String,
     opened_at: std::time::Instant,
     first_output_us: AtomicU64,
@@ -72,6 +86,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn publish(&self, (average, current): (u32, u32)) {
+        self.rates.store((u64::from(average) << 32) | u64::from(current), Ordering::Release);
+    }
+
     fn needs_refresh(&self, remote: &crate::remote_audio::RemoteAudio) -> bool {
         // A seek on a restored session can be the first read outside the
         // startup prefix. Keep its target even if no new samples played yet.
@@ -82,6 +100,7 @@ impl Shared {
     fn consumed_pcm(&self) {
         let elapsed = self.opened_at.elapsed();
         if self.first_output_us.load(Ordering::Relaxed) == 0 {
+            if let Some(old) = self.predecessor.get() { old.store(true, Ordering::Release); }
             self.first_output_us.store(elapsed.as_micros() as u64 + 1, Ordering::Release);
         }
         self.last_output.store(elapsed.as_millis() as u64 + 1, Ordering::Release);
@@ -95,7 +114,16 @@ impl Shared {
     fn new() -> Self {
         Self {
             output_id: String::new(),
+            media_start: 0,
+            predecessor: Default::default(),
+            retiring: Default::default(),
+            transition_frames: AtomicU32::new(0),
             opened_at: std::time::Instant::now(),
+            output_hz: AtomicU32::new(0),
+            output_bits: AtomicU32::new(0),
+            dither: AtomicU32::new(0x641f91dd),
+            consumed_frames: AtomicU64::new(0),
+            rates: AtomicU64::new(0),
             first_output_us: AtomicU64::new(0),
             last_output: AtomicU64::new(0),
             playing: AtomicBool::new(true),
@@ -116,6 +144,8 @@ impl Shared {
 }
 
 struct AudioSource {
+    media_start: u64,
+    container: &'static str,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
@@ -128,7 +158,19 @@ struct AudioSource {
 /// container (which may be video or another unsupported stream).
 fn open_source(path: &Path) -> Result<AudioSource, String> {
     let file = File::open(path).map_err(|error| format!("open audio: {error}"))?;
-    open_media_source(Box::new(file), path.extension().and_then(|value| value.to_str()))
+    let mut source = open_media_source(Box::new(file), path.extension().and_then(|value| value.to_str()))?;
+    if source.container == "MP4"
+        && let Some(track) = source.format.tracks().iter().find(|t| t.id == source.track_id)
+        && track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC
+        && let Some(base) = track.codec_params.time_base
+        && let Ok(mut reader) = File::open(path)
+        && let Ok(meta) = reader.metadata()
+        && let Some(start) = mp4_delay::media_start(&mut reader, meta.len())
+        && start > 0 && track.codec_params.n_frames.is_some_and(|n| n > start) {
+        source.media_start = start;
+        source.duration = source.duration.saturating_sub(Duration::from(base.calc_time(start)));
+    }
+    Ok(source)
 }
 
 fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
@@ -153,13 +195,25 @@ fn open_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> R
 }
 
 fn probe_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<AudioSource, String> {
-    let stream = MediaSourceStream::new(source, Default::default());
+    use symphonia::core::io::{ReadBytes, SeekBuffered};
+    let mut stream = MediaSourceStream::new(source, Default::default());
+    let mut header = [0; 12];
+    stream.read_buf_exact(&mut header).map_err(|e| format!("probe header: {e}"))?;
+    stream.seek_buffered(0);
+    let container = match &header[..4] {
+        b"RIFF" if &header[8..] == b"WAVE" => "WAV",
+        b"fLaC" => "FLAC",
+        b"OggS" => "Ogg",
+        b"\x1a\x45\xdf\xa3" => "Matroska/WebM",
+        _ if &header[4..8] == b"ftyp" => "MP4",
+        _ => "",
+    };
     let mut hint = Hint::new();
     if let Some(extension) = extension {
         hint.with_extension(extension);
     }
     let format = symphonia::default::get_probe()
-        .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+        .format(&hint, stream, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
         .map_err(|error| format!("probe audio: {error}"))?.format;
     let (track, decoder) = format.tracks().iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
         .find_map(|track| {
@@ -168,14 +222,15 @@ fn probe_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> 
         }).ok_or("no supported audio track")?;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
     if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
-    let channels = track.codec_params.channels.map(|channels| channels.count()).unwrap_or(2).max(1);
+    let channels = channel_count(&track.codec_params).unwrap_or(2) as usize;
     // WebM usually counts milliseconds, even for 48 kHz Opus. Using the PCM
     // rate here would clamp a resumed track to 1/48 of its actual duration.
     let time_base = track.codec_params.time_base.unwrap_or_else(|| TimeBase::new(1, sample_rate));
     let duration = track.codec_params.n_frames
         .map(|ticks| Duration::from(time_base.calc_time(ticks))).unwrap_or_default();
     let track_id = track.id;
-    Ok(AudioSource { format, decoder, track_id, sample_rate, channels, duration })
+    let container = if container.is_empty() && track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_MP3 { "MP3" } else { container };
+    Ok(AudioSource { format, decoder, track_id, sample_rate, channels, duration, container, media_start: 0 })
 }
 
 // Symphonia seeks to the tail for WebM cues, Ogg duration or MP4 atoms
@@ -210,6 +265,122 @@ fn open_remote_source(remote: &mut RemoteSeek, extension: Option<&str>) -> Resul
 /// and a valid first packet is not a claim that the entire recording is intact.
 pub fn validate_audio_file(path: &Path) -> Result<(), String> {
     validate_audio_file_at(path, 0)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamFormat {
+    pub id: u32,
+    pub channels: Option<u32>,
+    pub container: &'static str,
+    pub declared_kbps: u32,
+    pub codec: String,
+    pub kbps: u32,
+    pub bits: Option<u32>,
+    pub hz: Option<u32>,
+}
+
+fn channel_count(params: &symphonia::core::codecs::CodecParameters) -> Option<u32> {
+    params.channels.or_else(|| params.channel_layout.map(|l| l.into_channels()))
+        .map(|c| c.count() as u32).filter(|n| *n > 0).or_else(|| {
+            let data = params.extra_data.as_deref()?;
+            // AAC-LC AudioSpecificConfig, indexed sample rate and explicit mono/stereo.
+            if params.codec == symphonia::core::codecs::CODEC_TYPE_AAC && data.len() >= 2
+                && data[0] >> 3 == 2 && ((data[0] & 7) << 1 | (data[1] >> 7)) < 13 {
+                let count = (data[1] >> 3) & 15;
+                return (1..=2).contains(&count).then_some(count.into());
+            }
+            None
+        })
+}
+
+impl StreamFormat {
+    fn decoded(params: &symphonia::core::codecs::CodecParameters) -> Self {
+        let name = codecs().get_codec(params.codec).map_or("?", |c| c.short_name).to_ascii_uppercase();
+        let codec = match name.as_str() {
+            "OPUS" => "Opus",
+            "VORBIS" => "Vorbis",
+            pcm if pcm.starts_with("PCM_") && !pcm.contains("LAW") => "PCM",
+            other => other,
+        };
+        let mut info = Self { codec: codec.into(), hz: params.sample_rate,
+            channels: channel_count(params), ..Default::default() };
+        if info.lossless_codec() {
+            info.bits = params.bits_per_sample.filter(|n| (1..=64).contains(n));
+        }
+        if codec == "ALAC" {
+            // Same ALACSpecificConfig cookie accepted by the decoder.
+            if let Some(cookie) = params.extra_data.as_deref()
+                && matches!(cookie.len(), 24 | 48) && matches!(cookie[5], 16 | 20 | 24 | 32) {
+                info.bits = Some(cookie[5].into());
+                info.channels = Some(cookie[9].into());
+            }
+        }
+        info
+    }
+
+    // Transport encoding alone provides no evidence about the master.
+    pub fn lossless_codec(&self) -> bool {
+        matches!(self.codec.as_str(), "FLAC" | "ALAC" | "PCM")
+    }
+
+    pub fn rank(&self) -> (bool, u32, u32, u32, u32) {
+        let lossless = self.lossless_codec();
+        // A preference heuristic, not a claim about perceptual equivalence.
+        let efficiency = match self.codec.as_str() { "Opus" => 125, "AAC" | "Vorbis" => 110, _ => 100 };
+        let depth = self.bits.unwrap_or(0).min(24);
+        let rate = self.hz.unwrap_or(0).min(96000);
+        let channels = self.channels.unwrap_or(0).min(2);
+        if lossless { (true, depth, rate, channels, 0) }
+        else { (false, self.kbps.min(320) * efficiency, channels, rate, self.kbps) }
+    }
+}
+
+pub(crate) fn cached_format(path: &Path) -> Option<StreamFormat> {
+    guard_audio_reader(|| inspect_cached(path)).ok()
+}
+
+fn inspect_cached(path: &Path) -> Result<StreamFormat, String> {
+    let mut source = open_source(path)?;
+    let track = source.format.tracks().iter().find(|t| t.id == source.track_id).ok_or("missing track")?;
+    let params = &track.codec_params;
+    let mut info = StreamFormat { container: source.container, ..StreamFormat::decoded(params) };
+    let base = params.time_base.unwrap_or_else(|| TimeBase::new(1, source.sample_rate));
+    let mut total = Payload::default();
+    let mut valid = false;
+    let mut timed = true;
+    let mut payload_bytes = 0usize;
+    loop {
+        let packet = match source.format.next_packet() {
+            Ok(p) if p.track_id() == source.track_id => p,
+            Ok(_) => continue,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !valid {
+            match source.decoder.decode(&packet) {
+                Ok(audio) => valid = audio.frames() > 0,
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        // Never delay opening large cache entries for an exhaustive VBR scan.
+        // Return unknown instead of extrapolating a prefix to the whole track.
+        payload_bytes = payload_bytes.saturating_add(packet.buf().len());
+        if payload_bytes > 8 * 1024 * 1024 && valid {
+            if info.codec == "PCM" && let (Some(bits), Some(count)) = (info.bits, info.channels) {
+                info.kbps = (source.sample_rate * count * bits + 500) / 1000;
+            }
+            return Ok(info);
+        }
+        if packet.block_dur() == 0 && (!valid || info.codec == "Vorbis" && total.seconds == 0.) { continue; }
+        if packet.ts().saturating_add(packet.dur()) <= source.media_start && source.media_start != 0 { continue; }
+        if packet.block_dur() == 0 { timed = false; }
+        total.add(Payload { bits: packet.buf().len() as f64 * 8.,
+            seconds: packet.block_dur() as f64 * f64::from(base.numer) / f64::from(base.denom) });
+    }
+    if !valid { return Err("No decodable audio samples found".into()); }
+    if timed { info.kbps = total.bps().saturating_add(500) / 1000; }
+    Ok(info)
 }
 
 #[cfg(test)]
@@ -263,6 +434,10 @@ fn validate_source_at(source: AudioSource, position_ms: u64) -> Result<(), Strin
 }
 
 pub struct StreamingPlayer {
+    info: StreamFormat,
+    pub codec: String,
+    pub bits: Option<u32>,
+    pub source_hz: Option<u32>,
     pub output_id: String,
     shared: Arc<Shared>,
     child: Option<Arc<Mutex<Option<Child>>>>,
@@ -273,8 +448,27 @@ pub struct StreamingPlayer {
 }
 
 impl StreamingPlayer {
+    pub fn stream_format(&self) -> StreamFormat {
+        self.info.clone()
+    }
+
+    pub fn measured_bps(&self) -> (u32, u32) {
+        if self.is_seeking() { return (0,0); }
+        let rates = self.shared.rates.load(Ordering::Acquire);
+        ((rates >> 32) as u32, rates as u32)
+    }
+    pub fn kbps(&self) -> u32 { self.measured_bps().1.saturating_add(500) / 1000 }
+    pub fn metadata(&self) -> &StreamFormat { &self.info }
+    pub fn backend_format(&self) -> (u32,u32) {
+        (self.shared.output_hz.load(Ordering::Relaxed), self.shared.output_bits.load(Ordering::Relaxed))
+    }
+
     pub fn new() -> Result<Self, String> {
         Ok(Self {
+            info: StreamFormat::default(),
+            codec: String::new(),
+            bits: None,
+            source_hz: None,
             output_id: String::new(),
             shared: Arc::new(Shared::new()),
             child: None,
@@ -308,10 +502,22 @@ impl StreamingPlayer {
     }
 
     pub fn prepare_audio_file_cancellable(&mut self, file: &crate::catalog::AudioFile, position_ms: u64, cancelled: Arc<AtomicBool>) -> Result<(), String> {
+        self.prepare_source(file, position_ms, cancelled)?;
+        if let Some(label) = file.current_format() {
+            self.info.id = label.id;
+            if self.info.codec == label.codec {
+                self.info.kbps = label.kbps;
+                self.info.declared_kbps = label.declared_kbps;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_source(&mut self, file: &crate::catalog::AudioFile, position_ms: u64, cancelled: Arc<AtomicBool>) -> Result<(), String> {
         use crate::catalog::AudioStream;
         if cancelled.load(Ordering::Acquire) { return Err("Audio startup cancelled".into()); }
         let remote = match &file.1 {
-            None => return self.prepare_file_at(file.path(), position_ms),
+            None | Some(AudioStream::Cached { .. }) => return self.prepare_file_at(file.path(), position_ms),
             Some(AudioStream::Element(audio)) => {
                 self.stop_thread();
                 let extension=file.path().extension().and_then(|s|s.to_str());
@@ -333,7 +539,7 @@ impl StreamingPlayer {
                 self.remote_cancel = Some(cancelled);
                 return self.start_source(file.path(), position_ms, false, source, None);
             }
-            Some(AudioStream::Ranges(remote)) => remote.independent_reader(),
+            Some(AudioStream::Ranges(remote, ..)) => remote.independent_reader(),
         };
         self.stop_thread();
         let extension = file.path().extension().and_then(|value| value.to_str());
@@ -356,7 +562,20 @@ impl StreamingPlayer {
     }
 
     fn start_source(&mut self, path: &Path, position_ms: u64, playing: bool, source: AudioSource, remote_seek: Option<RemoteSeek>) -> Result<(), String> {
-        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = source;
+        let AudioSource { format, decoder, track_id, sample_rate, channels, duration, container, media_start } = source;
+        if let Some(track) = format.tracks().iter().find(|t| t.id == track_id) {
+            let params = &track.codec_params;
+            let info = StreamFormat::decoded(params);
+            self.info = StreamFormat { container, ..info };
+            if self.info.codec == "PCM" {
+                if let (Some(bits), Some(count)) = (self.info.bits, self.info.channels) {
+                    self.info.kbps = (sample_rate * count * bits + 500) / 1000;
+                }
+            }
+            self.codec = self.info.codec.clone();
+            self.bits = self.info.bits;
+            self.source_hz = params.sample_rate;
+        }
         let child = Arc::new(Mutex::new(None));
         let worker_child = child.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -365,7 +584,7 @@ impl StreamingPlayer {
 
         // A timed-out startup must never be able to affect the next track.
         let previous = self.shared.clone();
-        let fresh = Arc::new(Shared { output_id: self.output_id.clone(), ..Shared::new() });
+        let fresh = Arc::new(Shared { output_id: self.output_id.clone(), media_start, ..Shared::new() });
         fresh.volume.store(previous.volume.load(Ordering::Relaxed), Ordering::Relaxed);
         if let (Ok(config), Ok(mut target)) = (previous.effects.lock(), fresh.effects.lock()) {
             *target = *config;
@@ -566,6 +785,7 @@ impl StreamingPlayer {
             position_ms.min(self.duration.as_millis() as u64)
         };
         self.shared.seeking.store(true, Ordering::SeqCst);
+        self.shared.publish((0,0));
         self.shared.seek_ms.store(target, Ordering::SeqCst);
         self.shared.position_ms.store(target, Ordering::SeqCst);
         crate::catalog::playback_debug(format_args!("stage=seek_request position_ms={target}"));
@@ -574,6 +794,17 @@ impl StreamingPlayer {
     /// Positive duration fades in, negative fades out, zero restores normal gain.
     pub fn set_fade_ms(&self, duration: i32) {
         self.shared.fade_ms.store(duration, Ordering::Relaxed);
+    }
+
+    pub fn replace_after_first_pcm(&self, old: &Self) {
+        let _ = self.shared.predecessor.set(old.shared.retiring.clone());
+        self.set_fade_ms(40);
+    }
+
+    pub fn cancel_replacement(&self) {
+        self.shared.retiring.store(false, Ordering::Release);
+        self.shared.transition_frames.store(0, Ordering::Relaxed);
+        self.set_fade_ms(0);
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -588,11 +819,20 @@ impl StreamingPlayer {
     }
 
     /// Apply EQ/reverb at the next decoded packet boundary.
+    pub fn set_mix(&self, mono: bool, balance: i8, normalization: Option<u8>) {
+        if let Ok(mut config) = self.shared.effects.lock() {
+            config.mono = mono;
+            config.balance = f32::from(balance.clamp(-100, 100)) / 100.;
+            config.normalization = normalization;
+        }
+    }
+
     pub fn set_effects(&self, eq_enabled: bool, gains: &[f32], reverb_enabled: bool, reverb_level: f32) {
         if let Ok(mut config) = self.shared.effects.lock() {
             *config = PcmEffectsConfig {
                 gains: if eq_enabled { normalize_eq_gains(gains) } else { [0.0; 10] },
                 wet: if reverb_enabled && reverb_level.is_finite() { reverb_level.clamp(0.0, 1.0) } else { 0.0 },
+                ..*config
             };
         }
     }
@@ -618,7 +858,7 @@ fn spawn_sink(sample_rate: u32, channels: usize, output_id: &str) -> Result<Chil
             "--playback",
             "--raw",
             "--format",
-            "s16",
+            "f32",
             "--rate",
             &sample_rate.to_string(),
             "--channels",
@@ -633,7 +873,7 @@ fn spawn_sink(sample_rate: u32, channels: usize, output_id: &str) -> Result<Chil
 
 enum OutputSink {
     #[cfg(test)]
-    Test(Arc<Mutex<Vec<i16>>>),
+    Test(Arc<Mutex<Vec<f32>>>),
     Pipe { stdin: Option<std::process::ChildStdin>, child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize },
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     Native(desktop_output::NativeOutput),
@@ -673,13 +913,13 @@ impl OutputSink {
         Ok(Self::Pipe { stdin: Some(stdin), child, rate, channels })
     }
 
-    fn write(&mut self, samples: &[i16], shared: &Shared) -> Result<bool, String> {
+    fn write(&mut self, samples: &[f32], shared: &Shared) -> Result<bool, String> {
         self.write_pcm(samples, shared).inspect_err(|_| {
             shared.outcome.store(OUTPUT_FAILED, Ordering::SeqCst);
         })
     }
 
-    fn write_pcm(&mut self, samples: &[i16], shared: &Shared) -> Result<bool, String> {
+    fn write_pcm(&mut self, samples: &[f32], shared: &Shared) -> Result<bool, String> {
         match self {
             #[cfg(test)]
             Self::Test(samples_out) => {
@@ -688,7 +928,7 @@ impl OutputSink {
                 Ok(true)
             }
             Self::Pipe { stdin, channels, rate, .. } => {
-                stdin.as_mut().ok_or("audio pipe closed")?.write_all(bytemuck_i16(samples))
+                stdin.as_mut().ok_or("audio pipe closed")?.write_all(bytemuck_f32(samples))
                     .map_err(|error| format!("write PCM: {error}"))?;
                 // pw-cat has no consumption callback; submission is the closest clock.
                 if let Ok(mut window) = shared.vibe_window.try_lock() {
@@ -772,6 +1012,9 @@ fn wait_for_sink(child: &Mutex<Option<Child>>, shared: &Shared) -> Result<bool, 
 struct PcmEffectsConfig {
     gains: [f32; 10],
     wet: f32,
+    mono: bool,
+    balance: f32,
+    normalization: Option<u8>,
 }
 
 /// Per-decoder effect state, never shared across tracks or stereo channels.
@@ -782,6 +1025,10 @@ struct PcmEffects {
     limiter: Limiter,
     config: PcmEffectsConfig,
     boost: bool,
+    sample_rate: f32,
+    energy: f64,
+    measured: u64,
+    gain: f32,
 }
 
 impl PcmEffects {
@@ -792,11 +1039,20 @@ impl PcmEffects {
             limiter: Limiter::new(),
             config: PcmEffectsConfig::default(),
             boost: false,
+            sample_rate,
+            energy: 0.,
+            measured: 0,
+            gain: 1.,
         }
     }
 
     fn configure(&mut self, config: PcmEffectsConfig) {
         if self.config == config { return; }
+        if config.normalization.is_none() {
+            self.energy = 0.;
+            self.measured = 0;
+            self.gain = 1.;
+        }
         self.eq.set_enabled(config.gains.iter().any(|gain| *gain != 0.0));
         self.eq.set_gains(config.gains);
         self.boost = config.gains.iter().any(|gain| *gain > 0.0);
@@ -804,12 +1060,35 @@ impl PcmEffects {
         self.config = config;
     }
 
-    fn process(&mut self, samples: &mut [i16], channels: usize) {
+    fn process(&mut self, samples: &mut [f32], channels: usize) {
+        let mix = self.config;
         if !(channels == 1 || channels == 2) ||
-            (!self.eq.is_active() && self.config.wet <= 0.01) { return; }
+            (!self.eq.is_active() && mix.wet <= 0.01 && mix.normalization.is_none() && !mix.mono && mix.balance == 0.) { return; }
+        let mut step = 0.;
+        if let Some(level) = mix.normalization && !samples.is_empty() {
+            // Running track RMS, gated below -60 dBFS. Never scan ahead or amplify silence.
+            let power = samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
+            if power > samples.len() as f64 * 1e-6 {
+                self.energy += power;
+                self.measured += samples.len() as u64;
+                let rms = (self.energy / self.measured as f64).sqrt() as f32;
+                // Normal preserves mastered levels; Loud adds 3 dB before peak limiting.
+                let normal = (0.2512 / rms).clamp(1., 4.);
+                let target = match level {
+                    0 => (0.0631 / rms).clamp(0.1, 2.),
+                    2 => normal * 1.4125,
+                    _ => normal,
+                };
+                let ramp = if target < self.gain { 0.08 } else { 0.5 };
+                step = (target - self.gain) / (self.sample_rate * ramp).max((samples.len() / channels) as f32);
+            }
+        }
+        let balance = if mix.mono { 0. } else { mix.balance };
+        let left = 1. - balance.max(0.);
+        let right = 1. + balance.min(0.);
         for frame in samples.chunks_exact_mut(channels) {
-            let mut l = f32::from(frame[0]) / 32768.0;
-            let mut r = if channels == 2 { f32::from(frame[1]) / 32768.0 } else { l };
+            let mut l = frame[0];
+            let mut r = if channels == 2 { frame[1] } else { l };
             if channels == 2 {
                 let mut left = [l];
                 let mut right = [r];
@@ -822,12 +1101,17 @@ impl PcmEffects {
                 let (wet_l, wet_r) = self.reverb.process_frame(l, r);
                 l += wet_l; r += wet_r;
             }
-            if self.boost {
+            if mix.mono && channels == 2 { l = (l + r) * 0.5; r = l; }
+            self.gain += step;
+            l *= self.gain;
+            r *= self.gain;
+            if channels == 2 { l *= left; r *= right; }
+            if self.boost || mix.normalization.is_some() {
                 (l, r) = self.limiter.process_stereo(l, r);
             }
             if channels == 1 { l = (l + r) * 0.5; }
-            frame[0] = (l * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-            if channels == 2 { frame[1] = (r * 32768.0).round().clamp(-32768.0, 32767.0) as i16; }
+            frame[0] = l;
+            if channels == 2 { frame[1] = r; }
         }
     }
 }
@@ -869,9 +1153,11 @@ struct Fade {
 }
 
 impl Fade {
-    fn apply(&mut self, shared: &Shared, samples: &mut [i16], channels: usize, rate: u64) {
+    fn apply(&mut self, shared: &Shared, samples: &mut [f32], channels: usize, rate: u64) {
         let volume = f32::from_bits(shared.volume.load(Ordering::SeqCst));
-        let command = shared.fade_ms.load(Ordering::Relaxed);
+        let command = if shared.output_hz.load(Ordering::Relaxed) == 0 && shared.retiring.load(Ordering::Acquire) {
+            -40
+        } else { shared.fade_ms.load(Ordering::Relaxed) };
         if self.command != command {
             self.command = command;
             self.elapsed = 0;
@@ -879,16 +1165,16 @@ impl Fade {
         let length = u64::from(command.unsigned_abs()) * rate / 1000;
         if self.elapsed >= length {
             if command < 0 {
-                samples.fill(0);
+                samples.fill(0.);
             } else if (volume - 1.0).abs() > f32::EPSILON {
-                for sample in samples { *sample = (*sample as f32 * volume) as i16; }
+                for sample in samples { *sample *= volume; }
             }
             return;
         }
         for frame in samples.chunks_exact_mut(channels) {
             let t = self.elapsed.min(length) as f32 / length as f32;
             let gain = volume * if command < 0 { 1.0 - t } else { t };
-            for sample in frame { *sample = (*sample as f32 * gain) as i16; }
+            for sample in frame { *sample *= gain; }
             self.elapsed += 1;
         }
     }
@@ -901,16 +1187,16 @@ fn complementary_fades_span_packets_and_preserve_master_volume() {
     for (duration, expected) in [(5000, [0, 100, 200, 300, 400, 500]), (-5000, [500, 400, 300, 200, 100, 0])] {
         let mut fade = Fade::default();
         shared.fade_ms.store(duration, Ordering::Relaxed);
-        let mut pcm = [1000; 12];
+        let mut pcm = [1.; 12];
         for packet in pcm.chunks_mut(4) { fade.apply(&shared, packet, 2, 1); }
         for (frame, value) in pcm.chunks_exact(2).zip(expected) {
             assert_eq!(frame[0], frame[1]);
-            assert!((frame[0] - value).abs() <= 1);
+            assert!((frame[0] - value as f32 / 1000.).abs() <= 0.000001);
         }
         shared.fade_ms.store(0, Ordering::Relaxed);
-        pcm.fill(1000);
+        pcm.fill(1.);
         fade.apply(&shared, &mut pcm, 2, 1);
-        assert_eq!(pcm, [500; 12]);
+        assert_eq!(pcm, [0.5; 12]);
     }
 }
 
@@ -927,12 +1213,13 @@ fn decode_loop(
     let mut seek_started: Option<std::time::Instant> = None;
     let mut written_frames: u64 = 0;
     let mut submitted_frames: u64 = 0;
+    let mut meter = Meter::default();
     let mut output_started = false;
     let time_base = format.tracks().iter().find(|track| track.id == track_id)
         .and_then(|track| track.codec_params.time_base)
         .unwrap_or_else(|| symphonia::core::units::TimeBase::new(1, sample_rate as u32));
-    let mut seek_target_ts = None;
-    let mut buffer: Option<(SampleBuffer<i16>, symphonia::core::audio::SignalSpec)> = None;
+    let mut seek_target_ts = (shared.media_start > 0).then_some(shared.media_start);
+    let mut buffer: Option<(SampleBuffer<f32>, symphonia::core::audio::SignalSpec)> = None;
     let mut started = std::time::Instant::now();
     let mut pace_frames: u64 = 0;
     let mut rate_processor: Option<(usize, RateProcessor)> = None;
@@ -949,6 +1236,9 @@ fn decode_loop(
         let seek = shared.seek_ms.swap(SEEK_NONE, Ordering::SeqCst);
         if seek != SEEK_NONE {
             if output_started { output.reset(shared)?; }
+            shared.consumed_frames.store(0, Ordering::Relaxed);
+            meter = Meter::default();
+            shared.publish((0,0));
             shared.last_output.store(0, Ordering::Release);
             let seek_start = std::time::Instant::now();
             if let Some(remote) = &mut remote_seek && let RemoteIndex::Deferred(extension) = remote.index {
@@ -996,7 +1286,7 @@ fn decode_loop(
                 seek_ms(format.as_mut(), track_id, seek)
             };
             if let Ok(target_ts) = result {
-                seek_target_ts = Some(target_ts);
+                seek_target_ts = Some(target_ts.saturating_add(shared.media_start));
                 seek_started = Some(seek_start);
                 decoder.reset();
                 effects = PcmEffects::new(sample_rate.max(1) as f32);
@@ -1055,7 +1345,10 @@ fn decode_loop(
                 if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
                     shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
                 }
-                if output.drain(shared)? { break; }
+                if output.drain(shared)? {
+                    if !shared.stop.load(Ordering::Acquire) { shared.publish(meter.rates()); }
+                    break;
+                }
                 continue;
             }
             // A new seek supersedes a failed packet read. Reposition the
@@ -1071,11 +1364,17 @@ fn decode_loop(
             Ok(audio) => {
                 let spec = *audio.spec();
                 let total_frames = audio.frames();
+                #[cfg(test)]
+                if std::env::var_os("ORYVA_PACKET_TRACE").is_some() {
+                    use sha2::{Digest, Sha256};
+                    eprintln!("PACKET {} {} {} {} {} {} {} {} {:x}", packet.ts(), packet.dur(), packet.buf().len(),
+                        total_frames, packet.trim_start(), packet.trim_end(), time_base.numer, time_base.denom, Sha256::digest(packet.buf()));
+                }
                 let capacity = audio.capacity();
                 if buffer.as_ref().is_none_or(|(buffer, previous_spec)| {
                     *previous_spec != spec || buffer.capacity() < capacity * spec.channels.count()
                 }) {
-                    buffer = Some((SampleBuffer::<i16>::new(capacity as u64, spec), spec));
+                    buffer = Some((SampleBuffer::<f32>::new(capacity as u64, spec), spec));
                 }
                 let (buffer, _) = buffer.as_mut().unwrap();
                 buffer.copy_interleaved_ref(audio);
@@ -1086,10 +1385,13 @@ fn decode_loop(
                 // decoder preroll before submitting PCM to the output stream.
                 let skip = seek_target_ts.map_or(0, |target|
                     preroll_frames(target, packet.ts(), time_base, sample_rate, total_frames));
-                if skip >= total_frames { continue; }
+                let part = Payload::packet(&packet, time_base, spec.rate, total_frames, skip);
+                if skip >= total_frames || part.seconds <= 0. { continue; }
                 seek_target_ts = None;
-                let frames = total_frames - skip;
-                let samples = &mut buffer.samples_mut()[skip * channels..];
+                let frames = ((part.seconds * f64::from(spec.rate)).round() as usize).min(total_frames - skip);
+                if frames == 0 { continue; }
+                meter.push(part);
+                let samples = &mut buffer.samples_mut()[skip * channels..(skip + frames) * channels];
                 if let Ok(config) = shared.rate.try_lock() { rate = *config; }
                 let samples = if !rate.is_dry() || rate_processor.as_ref().is_some_and(|(_, p)| !p.is_idle()) {
                     if rate_processor.as_ref().is_none_or(|(c, _)| *c != channels) {
@@ -1132,6 +1434,10 @@ fn decode_loop(
                 // swallow a whole track ahead of playback.
                 let target = pace_frames * 1000 / sample_rate.max(1);
                 pace_output(shared, started, target);
+                let backend = shared.output_hz.load(Ordering::Relaxed);
+                let consumed = if backend == 0 { target.min(started.elapsed().as_millis() as u64) }
+                    else { shared.consumed_frames.load(Ordering::Relaxed) * 1000 / u64::from(backend) };
+                if let Some(rates) = meter.progress(target, consumed) { shared.publish(rates); }
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(SymphoniaError::IoError(error))
@@ -1152,7 +1458,10 @@ fn decode_loop(
                 if shared.seek_ms.load(Ordering::SeqCst) == SEEK_NONE {
                     shared.position_ms.store(written_frames * 1000 / sample_rate.max(1), Ordering::SeqCst);
                 }
-                if output.drain(shared)? { break; }
+                if output.drain(shared)? {
+                    if !shared.stop.load(Ordering::Acquire) { shared.publish(meter.rates()); }
+                    break;
+                }
                 continue;
             }
             Err(error) => return Err(format!("decode packet: {error}")),
@@ -1161,9 +1470,9 @@ fn decode_loop(
     Ok(())
 }
 
-/// Zero-copy view of an i16 slice as bytes (no additional allocation).
-fn bytemuck_i16(samples: &[i16]) -> &[u8] {
-    // Safety: i16 has no padding and the slice is contiguous; the returned
+/// Zero-copy view of a float slice as bytes (no additional allocation).
+fn bytemuck_f32(samples: &[f32]) -> &[u8] {
+    // Safety: f32 has no padding and the slice is contiguous; the returned
     // byte slice borrows the same memory for the same lifetime.
     unsafe {
         std::slice::from_raw_parts(samples.as_ptr() as *const u8, std::mem::size_of_val(samples))
@@ -1172,6 +1481,61 @@ fn bytemuck_i16(samples: &[i16]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires ORYVA_PACKET_FIXTURES and a configured audio sink"]
+    fn audit_packet_fixtures() {
+        let root = PathBuf::from(std::env::var_os("ORYVA_PACKET_FIXTURES").unwrap());
+        let mut player = StreamingPlayer::new().unwrap();
+        player.set_volume(0.);
+        for name in ["ref.m4a","ref.webm","ref.flac","ref-alac.m4a","ref.mp3","ref.ogg","ref.wav","from-aac.flac"] {
+            eprintln!("FIXTURE {name}");
+            let path = root.join(name);
+            let cache = cached_format(&path).unwrap();
+            player.prepare_file_at(&path,0).unwrap();
+            assert_eq!(player.measured_bps(), (0,0));
+            let label = player.stream_format();
+            player.play();
+            let start = std::time::Instant::now();
+            while !player.finished() && !player.failed() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(player.finished(), "{name}");
+            assert_eq!(player.stream_format(), label);
+            let (avg, current) = player.measured_bps();
+            eprintln!("AUDIT {name} avg={avg} current={current} cache={} {:?} backend={:?} first_us={:?}", cache.kbps, label, player.backend_format(), player.shared.first_output_us.load(Ordering::Relaxed));
+            assert!(avg > 0);
+            assert_eq!(avg, current);
+            assert_eq!(label.bits, label.lossless_codec().then_some(16));
+            assert_eq!(label.channels, Some(2));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libmp3lame and an audio sink"]
+    fn measured_mp3_320_and_flac_format() {
+        for (ext, codec) in [("mp3", "libmp3lame"), ("flac", "flac")] {
+            let file = tempfile::Builder::new().suffix(&format!(".{ext}")).tempfile().unwrap();
+            let mut command = std::process::Command::new("ffmpeg");
+            command.args(["-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                "anoisesrc=duration=3:sample_rate=44100:seed=42:amplitude=0.01", "-ac", "2",
+                "-sample_fmt", if ext == "mp3" { "s16p" } else { "f32" }, "-c:a", codec]);
+            if ext == "mp3" { command.args(["-b:a", "320k"]); }
+            assert!(command.arg(file.path()).status().unwrap().success());
+            let mut player = StreamingPlayer::new().unwrap();
+            player.set_volume(0.);
+            player.play_file(file.path()).unwrap();
+            let start = std::time::Instant::now();
+            while player.kbps() == 0 && !player.finished() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            eprintln!("{} {} kbps {:?} bit {:?} Hz", player.codec, player.kbps(), player.bits, player.source_hz);
+            assert_eq!(player.source_hz, Some(44100));
+            assert_eq!(player.codec, ext.to_ascii_uppercase());
+            if ext == "mp3" { assert_eq!(player.kbps(), 320); }
+            else { assert_eq!(player.bits, Some(16)); }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1434,20 +1798,77 @@ mod tests {
     }
 
     #[test]
+    fn stereo_mix_balance_normalization_and_silence() {
+        let mut effects = PcmEffects::new(48000.);
+        let mut stereo = [0.75, -0.25, 0.0625, 0.1875];
+        effects.configure(PcmEffectsConfig { mono: true, balance: -0.75, ..Default::default() });
+        effects.process(&mut stereo, 2);
+        assert_eq!(stereo, [0.25, 0.25, 0.125, 0.125]);
+        for (balance, expected) in [(1., [0., 0.75]), (-1., [0.75, 0.])] {
+            let mut frame = [0.75, 0.75];
+            effects.configure(PcmEffectsConfig { balance, ..Default::default() });
+            effects.process(&mut frame, 2);
+            assert_eq!(frame, expected);
+        }
+        for input in [300., 2000., 16000.].map(|s| s / 32768.) {
+            let mut fx = PcmEffects::new(48000.);
+            let mut previous = 0.;
+            for level in 0..=2 {
+                fx.configure(PcmEffectsConfig { normalization: Some(level), ..Default::default() });
+                let mut silence = [0.; 128];
+                fx.process(&mut silence, 2);
+                assert_eq!(silence, [0.; 128]);
+                let mut samples = vec![input; 48000];
+                fx.process(&mut samples, 1);
+                let output = samples[47999];
+                assert!(output > previous, "input={input} level={level} output={output}");
+                if level == 1 { assert!(output >= input - 10. / 32768.); }
+                if level == 2 { assert!((f32::from(output) / f32::from(previous) - 1.4125).abs() < 0.01); }
+                previous = output;
+            }
+        }
+    }
+
+    #[test]
     fn dry_pcm_is_bit_exact_and_eq_keeps_channels_separate() {
         let mut effects = PcmEffects::new(44100.0);
-        let mut original = [i16::MIN, 0, i16::MAX, 1];
+        let mut original = [-1., 0., 0.99999988, 1. / 8388608.];
         let copy = original;
         effects.process(&mut original, 2);
         assert_eq!(original, copy);
         let mut gains = [0.0; 10];
         gains[5] = 12.0;
-        effects.configure(PcmEffectsConfig { gains, wet: 0.0 });
-        let mut impulse = [0i16; 512];
-        impulse[0] = 12000;
+        effects.configure(PcmEffectsConfig { gains, ..Default::default() });
+        let mut impulse = [0f32; 512];
+        impulse[0] = 0.4;
         effects.process(&mut impulse, 2);
-        assert!(impulse[2..].iter().step_by(2).any(|sample| *sample != 0));
-        assert!(impulse[1..].iter().step_by(2).all(|sample| *sample == 0));
+        assert!(impulse[2..].iter().step_by(2).any(|sample| *sample != 0.));
+        assert!(impulse[1..].iter().step_by(2).all(|sample| *sample == 0.));
+    }
+
+    #[test]
+    fn pcm_precision_through_decode_dsp_and_sink() {
+        for (rate, bits) in [(44100u32,16u16),(48000,24),(96000,24),(192000,24),(96000,32)] {
+            let width = bits / 8;
+            let values = [1i32, -1, 257, -257, 12345, -12345, 0];
+            let bytes = values.len() as u32 * u32::from(width);
+            let mut wav = Vec::new();
+            wav.extend(b"RIFF"); wav.extend((36 + bytes).to_le_bytes()); wav.extend(b"WAVEfmt ");
+            wav.extend(16u32.to_le_bytes()); wav.extend(1u16.to_le_bytes()); wav.extend(1u16.to_le_bytes());
+            wav.extend(rate.to_le_bytes()); wav.extend((rate * u32::from(width)).to_le_bytes());
+            wav.extend(width.to_le_bytes()); wav.extend(bits.to_le_bytes());
+            wav.extend(b"data"); wav.extend(bytes.to_le_bytes());
+            for v in values { wav.extend(&v.to_le_bytes()[..width as usize]); }
+            let src = open_media_source(Box::new(std::io::Cursor::new(wav)), Some("wav")).unwrap();
+            let shared = Shared::new();
+            shared.playing.store(true, Ordering::Relaxed);
+            shared.volume.store(1f32.to_bits(), Ordering::Relaxed);
+            let samples = Arc::new(Mutex::new(Vec::new()));
+            decode_loop(src.format, src.decoder, src.track_id, rate.into(), &mut OutputSink::Test(samples.clone()), &shared, None).unwrap();
+            assert_eq!(*samples.lock().unwrap(), values.map(|v| v as f32 / (1u32 << (bits - 1)) as f32));
+            let expected = rate * u32::from(bits);
+            assert_eq!(shared.rates.load(Ordering::Acquire), (u64::from(expected) << 32) | u64::from(expected));
+        }
     }
 
     #[test]
@@ -1487,7 +1908,7 @@ mod tests {
         assert_eq!(paused_samples, 0);
         let samples = samples.lock().unwrap();
         assert_eq!(samples.len(), 800);
-        assert!(samples.iter().all(|sample| *sample == -1000));
+        assert!(samples.iter().all(|sample| *sample == -1000. / 32768.));
         assert_eq!(shared.position_ms.load(Ordering::SeqCst), 200);
         assert_eq!(shared.submitted_ms.load(Ordering::SeqCst), 100);
     }
@@ -1495,7 +1916,7 @@ mod tests {
     #[test]
     fn decoder_rate_changes_pcm_duration_not_track_timeline() {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oryva-ui/assets/data/oryva-fixture.wav");
-        let AudioSource { format, decoder, track_id, sample_rate, channels, duration } = open_source(&file).unwrap();
+        let AudioSource { format, decoder, track_id, sample_rate, channels, duration, .. } = open_source(&file).unwrap();
         let shared = Shared::new();
         *shared.rate.lock().unwrap() = RateConfig::new(2.0, 0.0, false);
         let samples = Arc::new(Mutex::new(Vec::new()));
@@ -1504,7 +1925,7 @@ mod tests {
         let expected = duration.as_millis() as u64;
         assert!(shared.position_ms.load(Ordering::SeqCst).abs_diff(expected) <= 1);
         assert!(shared.submitted_ms.load(Ordering::SeqCst).abs_diff(expected / 2) <= 1);
-        assert!(samples.iter().any(|sample| sample.abs_diff(0) > 100));
+        assert!(samples.iter().any(|sample| sample.abs() > 100. / 32768.));
         assert_eq!(samples.len() % channels, 0);
     }
 
@@ -1531,7 +1952,8 @@ mod tests {
         let started = std::time::Instant::now();
         player.play_file(&file).expect("open actual desktop audio output");
         assert!(player.is_playing());
-        wait_for(&player, || player.submitted_ms() >= 400);
+        wait_for(&player, || player.submitted_ms() >= 400 && player.kbps() > 0);
+        assert_eq!(player.measured_bps(), (128000,128000));
         assert!(player.position() >= Duration::from_millis(400));
         wait_for(&player, || player.first_output_at().is_some());
         let first = player.first_output_at().unwrap();
@@ -1542,6 +1964,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(220));
         assert_eq!(player.position(), paused, "paused output advanced");
         player.seek(0.5).unwrap();
+        assert_eq!(player.measured_bps(), (0,0));
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(player.position(), player.duration() / 2);
         player.play();
@@ -1549,6 +1972,7 @@ mod tests {
         for fraction in [0.25, 0.9] {
             let target = player.duration().mul_f32(fraction);
             player.seek(fraction).unwrap();
+            assert_eq!(player.measured_bps(), (0,0));
             wait_for(&player, || !player.is_seeking() && player.output_active()
                 && player.position().abs_diff(target) < Duration::from_millis(700));
             assert_eq!(player.first_output_at(), Some(first));
@@ -1574,7 +1998,7 @@ mod tests {
         let mut sink = OutputSink::Pipe {
             stdin: None, child: Arc::new(Mutex::new(None)), rate: 48000, channels: 2,
         };
-        assert!(sink.write(&[0, 0], &player.shared).is_err());
+        assert!(sink.write(&[0., 0.], &player.shared).is_err());
         assert!(player.failed() && player.output_failed());
         assert_eq!(player.position(), Duration::from_secs(42));
     }

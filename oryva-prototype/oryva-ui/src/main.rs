@@ -2335,6 +2335,12 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             "Unavailable on remote devices"
         } else { "" }.into());
         app.set_player_loading_audio(false);
+        app.set_audio_codec("".into());
+        app.set_audio_kbps(0);
+        app.set_average_kbps(0);
+        app.set_declared_kbps(0);
+        app.set_backend_hz(0);
+        app.set_backend_bits(0);
         app.set_player_load_progress(0);
         app.set_youtube_retry_session("".into());
         remote.publish(&app);
@@ -2392,6 +2398,16 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_repeat(state.desktop.repeat_index());
     app.set_player_loading(player.status == Status::Loading || seeking);
     app.set_player_loading_audio(player.status == Status::Loading);
+    let audio = state.desktop.audio.as_ref();
+    let codec = audio.map_or("", |a| a.codec.as_str());
+    if app.get_audio_codec().as_str() != codec { app.set_audio_codec(codec.into()); }
+    let (average, current_bps) = audio.map_or((0,0), |a| a.measured_bps());
+    app.set_audio_kbps((current_bps.saturating_add(500) / 1000) as i32);
+    app.set_average_kbps((average.saturating_add(500) / 1000) as i32);
+    app.set_declared_kbps(audio.map_or(0, |a| a.metadata().declared_kbps as i32));
+    let (hz, bits) = audio.map_or((0,0), |a| a.backend_format());
+    app.set_backend_hz(hz as i32);
+    app.set_backend_bits(bits as i32);
     app.set_player_load_progress(if player.status == Status::Loading {
         i32::from(state.desktop.audio_loading_percent())
     } else { 0 });
@@ -2945,6 +2961,32 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             state.borrow_mut().update_backdrop(&ui, active);
         }
     });
+    let stream_session = Rc::new(std::cell::Cell::new(0));
+    ui.global::<App>().on_inspect_stream({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let session = stream_session.clone();
+        move || if let Some(ui) = weak.upgrade() {
+            let state = state.borrow();
+            let desktop = &state.desktop;
+            let Some(audio) = &desktop.audio else { return };
+            session.set(desktop.player.queue().session());
+            let app = ui.global::<App>();
+            let choices = locale::stream_rows(ui.global::<Language>().get_selected() as usize,
+                &audio.stream_format(), desktop.stream_choices());
+            app.set_stream_choices(ModelRc::new(VecModel::from(choices)));
+        }
+    });
+    ui.global::<App>().on_switch_stream({
+        let state = state.clone();
+        move |index| if index >= 0 {
+            let mut state = state.borrow_mut();
+            if state.mirror.is_none() {
+                let choice = state.desktop.stream_choices().position(|f| f.id == index as u32);
+                if let Some(choice) = choice { state.desktop.switch_stream(stream_session.get(), choice); }
+            }
+        }
+    });
     ui.global::<App>().on_choose_quality({
         let weak = ui.as_weak();
         let state = state.clone();
@@ -3242,8 +3284,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 }
                 match page {
                     7 => {
-                        if !ui.global::<Auth>().get_busy() {
-                            ui.global::<Auth>().set_message("".into());
+                        let auth = ui.global::<Auth>();
+                        if !auth.get_locked() {
+                            if !auth.get_busy() { auth.set_message("".into()); }
                             app.set_creating_playlist(true);
                         }
                     }

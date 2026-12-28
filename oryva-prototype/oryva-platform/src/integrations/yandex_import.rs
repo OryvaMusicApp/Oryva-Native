@@ -347,7 +347,7 @@ fn choose(
         track,
         proposal: Some(Proposal {
             position,
-            original: format!("{title} — {artist}"),
+            original: if artist.is_empty() { title.to_owned() } else { format!("{title} — {artist}") },
             score,
         }),
     }))
@@ -507,7 +507,7 @@ fn match_with_recordings(
                 return Ok(Some(Matched { track: track.clone(), proposal: None }));
             }
             let duration = album.map(|a| a.durations[position]).filter(|ms| *ms > 0.);
-            if !saved.0.is_empty() && let Some(track) = saved.find(title,
+            if !artist.is_empty() && !saved.0.is_empty() && let Some(track) = saved.find(title,
                 &artist.split(", ").map(str::to_owned).collect::<Vec<_>>(), duration) {
                 if position < 3 { preview(position, &track); }
                 return Ok(Some(Matched { track, proposal: None }));
@@ -517,12 +517,17 @@ fn match_with_recordings(
                     if cancelled() {
                         return Err("");
                     }
-                    match catalog.search_recording(
-                        title,
-                        artist,
-                        Instant::now() + Duration::from_secs(18),
-                        &mut *inspect,
-                    ) {
+                    let result = if artist.is_empty() {
+                        let query = crate::chart_match::import_query(title, artist);
+                        if query.is_empty() { return Ok(None); }
+                        catalog.recording_candidates(&query, "track", title, artist).map(|tracks| {
+                            tracks.iter().for_each(&mut *inspect);
+                            None
+                        })
+                    } else {
+                        catalog.search_recording(title, artist, Instant::now() + Duration::from_secs(18), &mut *inspect)
+                    };
+                    match result {
                         Ok(track) => return Ok(track.filter(|t| album.is_none_or(|a| {
                             let ms = a.durations[position];
                             ms <= 0. || (t.duration_ms - ms).abs() <= 4000.
@@ -600,6 +605,40 @@ fn ordered<T: Send>(
         return Err("");
     }
     Ok(tracks.into_iter().flatten().collect())
+}
+
+#[test]
+fn spotify_soundtrack_with_different_credits_is_offered_for_review() {
+    let title = "Flower In A Hurricane (feat. Tame Impala, SZA)";
+    let artist = "Justice, Tame Impala, SZA, Grand Theft Auto VI";
+    assert_eq!(crate::chart_match::import_query(title, artist), "Justice flower in a hurricane");
+    let song = "Flower In A Hurricane [From Grand Theft Auto VI]";
+    let row = choose(0, title, artist, |inspect| {
+        let tracks = [
+            ("Other", song), ("Justice", "Flower In A Hurricane (Live)"),
+            ("Justice", "Flower In A Hurricane [From Grand Theft Auto VI Remix]"),
+            ("Justice, Tame Impala, SZA", song),
+        ].map(|(artists, name)| Track { id: "1".into(), title: name.into(), artists: artists.into(),
+            duration_ms: 224000., ..Default::default() });
+        Ok(select(title, artist, tracks.into_iter().inspect(inspect)))
+    }).unwrap().unwrap();
+    assert_eq!(row.track.artists, "Justice, Tame Impala, SZA");
+    assert_eq!(row.proposal.unwrap().position, 0);
+}
+
+#[test]
+fn missing_artist_requires_review_and_preserves_version() {
+    let title = "Flower In A Hurricane (feat. Tame Impala, SZA)";
+    assert_eq!(crate::chart_match::base_title(title), "flower in a hurricane");
+    let row = choose(0, title, "", |inspect| {
+        for name in ["Flower In A Hurricane (Live)", "Flower In A Hurricane Again", "Flower In A Hurricane"] {
+            inspect(&Track { id: "1".into(), title: name.into(), artists: "Justice".into(),
+                duration_ms: 224000., ..Default::default() });
+        }
+        Ok(None)
+    }).unwrap().unwrap();
+    assert_eq!(row.track.title, "Flower In A Hurricane");
+    assert_eq!(row.proposal.unwrap().original, title);
 }
 
 #[test]

@@ -604,29 +604,29 @@ impl Playlist {
                 let title = [&entity["name"], &entity["title"]].into_iter()
                     .find(|v| v.as_str().is_some_and(|s| !s.trim().is_empty() && s != "Spotify"))
                     .unwrap_or(&entity["title"]);
-                let spotify_song = |title: &Value, subtitle: &Value| {
+                let spotify_song = |title: &Value, item: &Value| {
                     let title = title.as_str()?.trim();
-                    let artist = subtitle
-                        .as_str()
-                        .unwrap_or("")
-                        .trim()
-                        .replace(",\u{a0}", ", ");
-                    let artist = if artist.is_empty() {
-                        "Spotify Artist".to_owned()
+                    let subtitle = item["subtitle"].as_str().unwrap_or_default().trim();
+                    let artist = if subtitle.is_empty() {
+                        let artists = &item["artists"];
+                        rows(artists.get("items").unwrap_or(artists))
+                            .filter_map(|a| a["name"].as_str().or_else(|| a["profile"]["name"].as_str()).or_else(|| a.as_str()))
+                            .map(str::trim).filter(|name| !name.is_empty())
+                            .collect::<Vec<_>>().join(", ")
                     } else {
-                        artist
+                        subtitle.replace(",\u{a0}", ", ")
                     };
                     (!title.is_empty()).then(|| (title.to_owned(), artist))
                 };
                 let tracks: Songs = if self.endpoint.contains("/embed/track/") {
-                    vec![spotify_song(title, &entity["subtitle"])?]
+                    vec![spotify_song(title, &entity)?]
                 } else {
                     if self.endpoint.contains("/embed/album/") {
                         art.album_artist = entity["subtitle"].as_str().unwrap_or_default().trim().into();
                     }
                     rows(&entity["trackList"])
                     .filter_map(|t| {
-                        let pair = spotify_song(&t["title"], &t["subtitle"])?;
+                        let pair = spotify_song(&t["title"], t)?;
                         if !art.album_artist.is_empty() && let Some(ms) = t["duration"].as_f64() {
                             art.timings.insert(pair.clone(), ms);
                         }
@@ -1475,6 +1475,21 @@ mod tests {
         }
         let link = parse(" https://music.youtube.com/watch?v=abc&list=PL_1&si=ignored ").unwrap();
         assert_eq!(link.endpoint, "https://www.youtube.com/playlist?list=PL_1");
+    }
+
+    #[test]
+    fn spotify_track_without_subtitle_uses_only_its_own_credits() {
+        let track = parse("open.spotify.com/track/abc").unwrap();
+        for (artists, expected) in [
+            (json!([{"name":"Justice"}, {"name":"Tame Impala"}, {"name":"SZA"}]), "Justice, Tame Impala, SZA"),
+            (json!({"items":[{"profile":{"name":"Justice"}}]}), "Justice"),
+            (Value::Null, ""),
+        ] {
+            let data = json!({"entity":{"name":"Flower In A Hurricane","artists":artists,
+                "trackList":[{"title":"Other","subtitle":"Else"}]}});
+            let html = format!("<script id=\"__NEXT_DATA__\">{data}</script>");
+            assert_eq!(track.decode(&html).unwrap().1[0].1, expected);
+        }
     }
 
     #[test]

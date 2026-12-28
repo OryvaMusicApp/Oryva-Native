@@ -76,7 +76,7 @@ pub fn outputs() -> Vec<(String, String)> {
         }
         if rows.len() > 1 { return rows; }
     }
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     {
         use cpal::traits::{DeviceTrait, HostTrait};
         if let Ok(devices) = cpal::default_host().output_devices() {

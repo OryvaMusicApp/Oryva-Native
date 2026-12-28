@@ -292,13 +292,18 @@ impl ItemConsts for Flickable {
 }
 
 impl Flickable {
-    /// Oryva: register scrollable rows on the actual touch hit path only.
+    /// Oryva: register gesture owners on the actual touch hit path only.
     pub(crate) fn register_touch_path(
         self: Pin<&Self>,
         item: &ItemRc,
         horizontal_child: bool,
+        slider: bool,
     ) -> bool {
         let mut inner = self.data.inner.borrow_mut();
+        // A slider owns the entire drag, even when the finger crosses the scroll axis.
+        if slider {
+            inner.pressed_mouse_state = None;
+        }
         inner.horizontal_child = horizontal_child;
         horizontal_child || self.content_width() > Self::geometry_without_virtual_keyboard(item).width_length()
     }

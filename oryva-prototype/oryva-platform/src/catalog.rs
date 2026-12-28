@@ -425,8 +425,9 @@ struct RawChartEntry {
 }
 
 pub(crate) enum AudioStream {
+    Cached { cache: crate::audio_cache::AudioCache, id: String, current: crate::streaming::StreamFormat, choices: Vec<(oryva_core::player_state::AudioQuality, crate::streaming::StreamFormat)> },
     Element(crate::element::Audio),
-    Ranges(crate::remote_audio::RemoteAudio),
+    Ranges(crate::remote_audio::RemoteAudio, Vec<DirectAudio>),
     Hls(crate::soundcloud::HlsAudio),
 }
 
@@ -479,13 +480,36 @@ impl AudioLoad<'_> {
 }
 
 impl AudioFile {
+    pub fn current_format(&self) -> Option<&crate::streaming::StreamFormat> {
+        match &self.1 {
+            Some(AudioStream::Cached { current, .. }) => Some(current),
+            Some(AudioStream::Ranges(_, choices)) => choices.first().map(|c| &c.info),
+            _ => None,
+        }
+    }
+
+    pub fn alternatives(&self) -> impl Iterator<Item = &crate::streaming::StreamFormat> {
+        let (direct, cached) = match &self.1 {
+            Some(AudioStream::Ranges(_, choices)) => (choices.as_slice(), &[][..]),
+            Some(AudioStream::Cached { choices, .. }) => (&[][..], choices.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        direct.iter().skip(1).map(|choice| &choice.info)
+            .chain(cached.iter().map(|(_, info)| info))
+    }
+
+    fn with_choices(mut self, choices: Vec<DirectAudio>) -> Self {
+        if let Some(AudioStream::Ranges(_, target)) = &mut self.1 { *target = choices; }
+        self
+    }
+
     pub fn path(&self) -> &Path {
         self.0.path()
     }
-    pub fn is_streaming(&self) -> bool { self.1.is_some() }
+    pub fn is_streaming(&self) -> bool { !matches!(self.1, None | Some(AudioStream::Cached { .. })) }
     pub fn recovery(&self, position_ms: u64) -> AudioRecovery {
         let refused = match &self.1 {
-            Some(AudioStream::Ranges(remote)) => remote.refused_url().cloned(),
+            Some(AudioStream::Ranges(remote, ..)) => remote.refused_url().cloned(),
             _ => None,
         };
         AudioRecovery { refused, position_ms, ..Default::default() }
@@ -494,7 +518,7 @@ impl AudioFile {
         // Keep a unique path identity for repeat/reopen; this is not a cache file.
         let identity = tempfile::Builder::new().prefix("oryva-stream-").suffix(suffix)
             .tempfile().map_err(|_| "Could not create stream identity")?;
-        Ok(Self(identity, Some(AudioStream::Ranges(remote))))
+        Ok(Self(identity, Some(AudioStream::Ranges(remote, Vec::new()))))
     }
 }
 
@@ -1189,11 +1213,13 @@ impl Catalog {
         mut inspect: impl FnMut(&Track)) -> Result<Option<Track>, String> {
         if title.trim().is_empty() || artist.trim().is_empty() { return Ok(None); }
         let query = format!("{} {}", artist.trim(), title.trim());
+        let short = chart_match::import_query(title, artist);
+        let short = if chart_match::normalize(&short) == chart_match::normalize(&query) { &query } else { &short };
         let mut successful = false;
         let mut last_error = String::new();
         let mut attempted = HashSet::new();
         let mut fallback = None;
-        for (text, kind) in [(query.as_str(), "track"), (query.as_str(), "all"), (title, "track")] {
+        for (text, kind) in [(query.as_str(), "track"), (short.as_str(), "track"), (query.as_str(), "all"), (title, "track")] {
             if Instant::now() >= deadline {
                 return fallback.map(Some).ok_or_else(|| "Chart lookup timed out".into());
             }
@@ -1481,7 +1507,7 @@ impl Catalog {
             }
         };
         let size = match &file.1 {
-            Some(AudioStream::Ranges(remote)) => remote.len(),
+            Some(AudioStream::Ranges(remote, ..)) => remote.len(),
             _ => std::fs::metadata(file.path()).map_err(|_| "Could not inspect Oryva server audio")?.len(),
         };
         if size != stream.size { return Err("Oryva server audio size mismatch".into()); }
@@ -1913,16 +1939,52 @@ impl Catalog {
         &self, data: &serde_json::Value, agent: &'static str, quality: oryva_core::player_state::AudioQuality,
         cancelled: &AtomicBool, progress: Option<&AtomicU8>,
     ) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
-        let DirectAudio { url, quality, suffix, length } = direct_audio_formats(data, quality).next()
-            .ok_or("No supported YouTube account audio")?;
+        let mut choices: Vec<_> = direct_audio_formats(data, quality).collect();
+        for choice in &mut choices { choice.agent = agent; }
+        let selected = choices.first().ok_or("No supported YouTube account audio")?;
+        let quality = selected.quality;
         report_load_progress(progress, 55);
         let remote = crate::remote_audio::RemoteAudio::probe_youtube(
-            self.youtube_direct.clone(), url, agent, length, cancelled, MEDIA_IO_TIMEOUT,
+            self.youtube_direct.clone(), selected.url.clone(), agent, selected.length, cancelled, MEDIA_IO_TIMEOUT,
         )?;
         report_load_progress(progress, 86);
-        let audio = AudioFile::streaming(remote, suffix)?;
+        let audio = AudioFile::streaming(remote, selected.suffix)?;
         report_load_progress(progress, 89);
-        Ok((audio, quality))
+        Ok((audio.with_choices(choices), quality))
+    }
+
+    pub fn switch_stream(&self, file: &AudioFile, index: usize, cancel: &AtomicBool) -> Result<AudioFile, String> {
+        if cancel.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+        if let Some(AudioStream::Cached { cache, id, choices, .. }) = &file.1 {
+            let (quality, _) = choices.get(index).ok_or("Unknown cached variant")?;
+            return cache.get_playable(id, *quality).ok_or_else(|| "Cached audio unavailable".into());
+        }
+        let Some(AudioStream::Ranges(_, choices)) = &file.1 else { return Err("No stream variants".into()) };
+        let index = index.checked_add(1).ok_or("Unknown stream variant")?;
+        let selected = choices.get(index).ok_or("Unknown stream variant")?;
+        let open = |choice: &DirectAudio| {
+            let remote = crate::remote_audio::RemoteAudio::probe_youtube(
+                self.youtube_direct.clone(), choice.url.clone(), choice.agent, choice.length, cancel, MEDIA_IO_TIMEOUT,
+            )?;
+            AudioFile::streaming(remote, choice.suffix)
+        };
+        let mut next = choices.clone();
+        match open(selected) {
+            Ok(audio) => {
+                next.swap(0, index);
+                Ok(audio.with_choices(next))
+            }
+            Err(error) => {
+                if cancel.load(Ordering::Relaxed) || is_rate_limited(&error)
+                    || error.contains("HTTP 401") || error.contains("HTTP 403") { return Err(error); }
+                next.remove(index);
+                let Some(best) = next.iter().enumerate().max_by_key(|(_, c)| c.info.rank()).map(|(i, _)| i)
+                    else { return Err(error) };
+                if best == 0 || next[best].info.rank() <= next[0].info.rank() { return Err(error); }
+                next.swap(0, best);
+                Ok(open(&next[0])?.with_choices(next))
+            }
+        }
     }
 
     /// Only the foreground account profile receives authorization. Never pass
@@ -2076,7 +2138,7 @@ impl Catalog {
                 }
                 continue;
             }
-            for DirectAudio { url, quality: actual_quality, suffix, length } in formats {
+            for DirectAudio { url, quality: actual_quality, suffix, length, .. } in formats {
                 if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
                 let timeout = deadline.saturating_duration_since(Instant::now());
                 if timeout.is_zero() { break; }
@@ -2084,14 +2146,16 @@ impl Catalog {
                 let result = if mode.progressive() {
                     report_load_progress(progress, 18);
                     let probe_timeout = timeout.min(Duration::from_secs(if prefetch { 3 } else { 8 }));
-                    crate::remote_audio::RemoteAudio::probe_youtube(self.media_client(probe_timeout)?, url,
+                    crate::remote_audio::RemoteAudio::probe_youtube(self.media_client(probe_timeout)?, url.clone(),
                         profile.user_agent, length, cancelled, probe_timeout).and_then(|remote| {
                         let bytes = remote.len();
                         report_load_progress(progress, 86);
                         let audio = AudioFile::streaming(remote, suffix)?;
                         report_load_progress(progress, 89);
                         playback_debug(format_args!("stage=stream_ready track={id} profile={} bytes={bytes}", profile.name));
-                        Ok(audio)
+                        let mut choices = stream_choices(&body, quality, profile.user_agent, &url);
+                        choices.retain(|choice| !mode.excludes(&choice.url));
+                        Ok(audio.with_choices(choices))
                     })
                 } else {
                     let request = self.media_client(timeout)?.get(url).header("User-Agent", profile.user_agent);
@@ -2603,11 +2667,22 @@ fn youtube_media_url(url: &Url) -> bool {
         && url.path() == "/videoplayback"
 }
 
-struct DirectAudio {
+#[derive(Clone)]
+pub(crate) struct DirectAudio {
+    info: crate::streaming::StreamFormat,
+    agent: &'static str,
     url: Url,
     quality: oryva_core::player_state::AudioQuality,
     suffix: &'static str,
     length: Option<u64>,
+}
+
+fn stream_choices(body: &serde_json::Value, quality: oryva_core::player_state::AudioQuality,
+    agent: &'static str, current: &Url) -> Vec<DirectAudio> {
+    let mut choices: Vec<_> = direct_audio_formats(body, quality)
+        .map(|mut choice| { choice.agent = agent; choice }).collect();
+    choices.sort_by_key(|choice| choice.url != *current);
+    choices
 }
 
 fn direct_audio_formats(
@@ -2619,16 +2694,17 @@ fn direct_audio_formats(
         .filter(|_| body.pointer("/playabilityStatus/status").and_then(|v| v.as_str()) == Some("OK"))
         .map_or(&[][..], Vec::as_slice);
     let order = match requested {
-        AudioQuality::High => [141, 140, 251, 250, 139, 249],
+        AudioQuality::High | AudioQuality::Kbps320 | AudioQuality::Lossless => [141, 140, 251, 250, 139, 249],
         AudioQuality::Standard => [140, 251, 141, 250, 139, 249],
         AudioQuality::Low => [139, 249, 250, 140, 251, 141],
     };
-    order.into_iter().filter_map(move |itag| {
+    let mut choices: Vec<_> = order.into_iter().filter_map(move |itag| {
         formats.iter().find_map(|format| {
             if format.get("itag")?.as_u64()? != itag || format.get("drmFamilies").is_some() { return None; }
             let mime = format.get("mimeType")?.as_str()?;
             let suffix = match (itag, mime.split(';').next()) {
-                (139..=141, Some("audio/mp4")) => ".m4a",
+                (139..=141, Some("audio/mp4")) if mime.split(';').skip(1)
+                    .all(|p| !p.trim().starts_with("codecs=") || p.trim().trim_start_matches("codecs=").trim_matches('"') == "mp4a.40.2") => ".m4a",
                 (249..=251, Some("audio/webm")) if mime.split(';').skip(1)
                     .any(|param| matches!(param.trim(), "codecs=\"opus\"" | "codecs=opus")) => ".webm",
                 _ => return None,
@@ -2641,9 +2717,30 @@ fn direct_audio_formats(
                 139 | 249 | 250 => AudioQuality::Low,
                 _ => AudioQuality::Standard,
             };
-            Some(DirectAudio { url, quality, suffix, length })
+            let codec = if suffix == ".webm" { "Opus" } else { "AAC" };
+            let number = |name| format.get(name).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            let reported = |name| number(name).filter(|rate| (1000..=100_000_000).contains(rate));
+            let rate = reported("averageBitrate").or_else(|| reported("bitrate"));
+            let channels = number("audioChannels");
+            if channels.is_some_and(|c| !(1..=2).contains(&c)) { return None; }
+            let quality = if matches!(rate, Some(319_500..=320_499)) { AudioQuality::Kbps320 } else { quality };
+            let info = crate::streaming::StreamFormat {
+                codec: codec.into(), kbps: rate.map_or(0, |v| ((v + 500) / 1000) as u32),
+                id: itag as u32,
+                declared_kbps: reported("bitrate").or(rate).map_or(0, |v| ((v + 500) / 1000) as u32),
+                container: if suffix == ".webm" { "WebM" } else { "MP4" },
+                channels: channels.filter(|c| (1..=32).contains(c)).map(|n| n as u32),
+                hz: number("audioSampleRate").filter(|h| (8000..=768000).contains(h)).map(|h| h as u32),
+                bits: None,
+            };
+            Some(DirectAudio { url, quality, suffix, length, info, agent: "Oryva" })
         })
-    })
+    }).collect();
+    choices.sort_by_key(|choice| (
+        !matches!(requested, AudioQuality::Lossless | AudioQuality::High) && choice.quality != requested,
+        std::cmp::Reverse(choice.info.rank()),
+    ));
+    choices.into_iter()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2962,6 +3059,26 @@ pub mod audio_test_fixtures {
         AudioFile(file, None)
     }
 
+    pub fn switchable_tone() -> (Catalog, AudioFile, std::thread::JoinHandle<Vec<String>>) {
+        use oryva_core::player_state::AudioQuality;
+        let (origin, server) = serve(vec![
+            ("206 Partial Content", "audio/wav", fixture()),
+            ("429 Too Many Requests", "text/plain", vec![]),
+            ("502 Bad Gateway", "text/plain", vec![]),
+            ("206 Partial Content", "audio/wav", fixture()),
+        ]);
+        let catalog = Catalog::with_origin(&origin).unwrap();
+        let choices: Vec<_> = [("current", 48000), ("requested", 128000), ("best", 256000)]
+            .into_iter().map(|(name, bitrate)| DirectAudio {
+                url: catalog.oryva.join(name).unwrap(), agent: "test", length: None,
+                quality: AudioQuality::Standard, suffix: ".wav",
+                info: crate::streaming::StreamFormat { codec: name.into(), kbps: bitrate / 1000, ..Default::default() },
+            }).collect();
+        let remote = crate::remote_audio::RemoteAudio::probe_youtube(catalog.youtube_direct.clone(),
+            choices[0].url.clone(), "test", None, &AtomicBool::new(false), MEDIA_IO_TIMEOUT).unwrap();
+        (catalog, AudioFile::streaming(remote, ".wav").unwrap().with_choices(choices), server)
+    }
+
     pub fn vibe_and_tone() -> (Catalog, AudioFile, std::thread::JoinHandle<Vec<String>>) {
         let songs = (0..20).map(|i| serde_json::json!({
             "id": format!("fixture{i:04}"), "title": format!("Synth {i}"), "durationMs": 15_000,
@@ -3011,6 +3128,19 @@ mod audio_transport_tests {
     use super::audio_test_fixtures::*;
     use oryva_core::player_state::AudioQuality;
     use std::{io::{BufRead, BufReader}, net::TcpListener};
+
+    #[test]
+    fn switch_respects_throttling_and_recovers_from_gateway_failure() {
+        let (catalog, file, server) = switchable_tone();
+        let cancel = AtomicBool::new(false);
+        assert!(catalog.switch_stream(&file, 9, &cancel).is_err());
+        assert!(catalog.switch_stream(&file, 0, &cancel).err().unwrap().contains("429"));
+        let next = catalog.switch_stream(&file, 0, &cancel).unwrap();
+        assert_eq!(next.alternatives().next().unwrap().codec, "current");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[3].contains("best"));
+    }
 
     #[test]
     fn playback_backoff_requires_repeated_failures_expires_and_resets_on_success() {
@@ -3078,7 +3208,7 @@ mod audio_transport_tests {
         });
         let client = Client::builder().no_proxy().build().unwrap();
         let file = AudioLoad::Playback.public_relay(client, url, || false, None).unwrap();
-        let Some(AudioStream::Ranges(remote)) = &file.1 else { panic!("expected stream"); };
+        let Some(AudioStream::Ranges(remote, ..)) = &file.1 else { panic!("expected stream"); };
         ready.send(()).unwrap();
         let mut bytes = vec![];
         remote.independent_reader().open(Default::default()).read_to_end(&mut bytes).unwrap();
@@ -3216,7 +3346,7 @@ mod audio_transport_tests {
     #[test]
     fn denied_range_and_broken_relay_recover_a_complete_matching_recording() {
         let (catalog, file, server) = denied_stream_and_replacement();
-        let Some(AudioStream::Ranges(remote)) = &file.1 else { panic!("expected stream"); };
+        let Some(AudioStream::Ranges(remote, ..)) = &file.1 else { panic!("expected stream"); };
         let mut bytes = vec![];
         let error = remote.independent_reader().open(Default::default()).read_to_end(&mut bytes).unwrap_err();
         assert!(error.to_string().contains("HTTP 403"));
@@ -3458,6 +3588,42 @@ mod audio_transport_tests {
     }
 
     #[test]
+    fn comparable_opus_wins_over_higher_aac_but_manual_and_decoder_limits_apply() {
+        let mut body = serde_json::json!({
+            "playabilityStatus":{"status":"OK"},
+            "streamingData":{"adaptiveFormats":[
+                {"itag":141,"mimeType":"audio/mp4","bitrate":140000,"url":"https://rr1.googlevideo.com/videoplayback"},
+                {"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","averageBitrate":128000,"bitrate":155000,"url":"https://rr2.googlevideo.com/videoplayback"},
+                {"itag":139,"mimeType":"audio/mp4","url":"https://rr3.googlevideo.com/videoplayback"}
+            ]}
+        });
+        let best = direct_audio_formats(&body, AudioQuality::High).next().unwrap().info;
+        assert_eq!((best.id, best.declared_kbps, best.kbps), (251,155,128));
+        let low = direct_audio_formats(&body, AudioQuality::Low).next().unwrap().info;
+        assert_eq!((low.id, low.kbps), (139,0));
+        body["streamingData"]["adaptiveFormats"][1]["audioChannels"] = serde_json::json!(6);
+        assert_eq!(direct_audio_formats(&body, AudioQuality::High).next().unwrap().info.id, 141);
+    }
+
+    #[test]
+    fn prefers_reported_320_and_falls_back_to_highest_available_rate() {
+        let mut body = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": 141, "mimeType": "audio/mp4", "averageBitrate": 256000, "url": "https://rr1.googlevideo.com/videoplayback" },
+                { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "averageBitrate": 320000, "url": "https://rr2.googlevideo.com/videoplayback" }
+            ]}
+        });
+        let preferred = direct_audio_formats(&body, AudioQuality::Kbps320).next().unwrap();
+        assert_eq!((preferred.info.codec.as_str(), preferred.info.kbps), ("Opus", 320));
+        assert_eq!(preferred.quality, AudioQuality::Kbps320);
+        body["streamingData"]["adaptiveFormats"][1]["averageBitrate"] = serde_json::json!(128000);
+        let fallback = direct_audio_formats(&body, AudioQuality::Kbps320).next().unwrap();
+        assert_eq!((fallback.info.codec.as_str(), fallback.info.kbps), ("AAC", 256));
+        assert_eq!(fallback.quality, AudioQuality::High);
+    }
+
+    #[test]
     fn direct_aac_selection_respects_quality_and_rejects_untrusted_media() {
         use oryva_core::player_state::AudioQuality;
         let mut body = serde_json::json!({
@@ -3474,6 +3640,11 @@ mod audio_transport_tests {
         assert_eq!(suffix, ".m4a");
         assert_eq!(quality, AudioQuality::Standard);
         assert_eq!(url.host_str(), Some("rr1.googlevideo.com"));
+        let choices = stream_choices(&body, AudioQuality::Lossless, "test", &url);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].quality, AudioQuality::Standard);
+        assert_eq!(choices[1].quality, AudioQuality::Low);
+        assert!(choices.iter().all(|c| c.info.codec == "AAC"));
         assert_eq!(direct_audio_formats(&body, AudioQuality::Low).next().unwrap().quality, AudioQuality::Low);
         let formats = body["streamingData"]["adaptiveFormats"].as_array_mut().unwrap();
         formats.drain(..4);

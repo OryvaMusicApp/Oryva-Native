@@ -124,13 +124,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
                 scroll_backdrop();
                 assert!(settings.get_autoplay());
-                click(window, right - 64.0, top + 240.0);
+                click(window, right - 64.0, top + 182.0);
                 assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
             }
             2 => {
                 assert_eq!(app.get_scroll_offset(), 0.0, "scrolling the backdrop moved Home");
                 assert!(!settings.get_playback_entries().iter().any(|e| e.id == crate::SettingId::TrackClick));
-                click(window, right - 85.0, top + 299.0);
+                click(window, right - 85.0, top + 241.0);
                 assert!(!settings.get_resume(), "startup mode did not change");
             }
             3 => {
@@ -243,6 +243,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Streaming Quality".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Audio);
                 assert!(settings.get_show_quality() && !settings.get_show_diagnostics());
+                settings.invoke_change_mix(true, 2, true, -35);
+                assert!(settings.get_normalize_volume() && settings.get_mono_audio());
+                assert_eq!(settings.get_channel_balance(), -35);
             }
             10 => {
                 // Allow the popup to acquire focus and finish closing before
@@ -278,6 +281,8 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                     .expect("reopen fixture before a playback checkpoint");
                 let prefs = &restored.player.preferences;
                 assert!(!prefs.autoplay_similar);
+                assert!(prefs.normalize_volume && prefs.mono_audio);
+                assert_eq!((prefs.normalization_level, prefs.channel_balance), (2, -35));
                 assert_eq!(prefs.track_double_click_behavior, "play");
                 assert_eq!(prefs.default_playback_context, oryva_core::player_state::DefaultPlaybackContext::Empty);
                 assert!(!prefs.pause_on_device_change);
@@ -718,6 +723,13 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 click(window, x, y);
             }
             1 if app.get_now_index() == 0 && app.get_playing() && playing && submitted >= 400 => {
+                app.invoke_inspect_stream();
+                let rows = app.get_stream_choices();
+                let current = slint::Model::row_data(&rows, 1).unwrap();
+                let details = current.detail;
+                assert!(details.contains("128 kbps") && details.contains("16 bit") && details.contains("8 kHz"), "{details}");
+                assert!(!current.title.contains("Lossless"));
+                assert_eq!(current.index, -1);
                 click(window, center, player_y);
                 assert!(!app.get_playing());
             }
@@ -969,7 +981,8 @@ fn exercise(ui: &MainWindow, step: i32) -> Result<(), &'static str> {
         }
         12 => {
             require(ui.get_queue_model().row_data(1).is_some_and(|row| row.current), "queue omitted the active row")?;
-            let second_row = ui.get_content_top() + 205.0;
+            // The desktop drawer omits the fullscreen Back row.
+            let second_row = ui.get_content_top() + 59.0 + 1.5 * 68.0;
             drag(window, 1114.0, second_row, second_row + 68.0);
             require(ui.get_queue_model().row_data(2).is_some_and(|row| row.index == 1 && row.current),
                 "queue reorder did not keep the active occurrence")?;
@@ -3224,6 +3237,101 @@ mod menu_tests {
     }
 
     #[test]
+    fn mobile_equalizer_keeps_touch_when_sheet_can_scroll() {
+        use i_slint_core::{input::TouchPhase::*, lengths::LogicalPoint, platform::InternalEvent};
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 350));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_fullscreen_player(true);
+        app.set_eq_enabled(true);
+        app.set_eq_gains(slint::ModelRc::new(slint::VecModel::from(vec![0.; 10])));
+        let band = Rc::new(Cell::new((-1, 0.)));
+        app.on_set_eq_band({ let band = band.clone(); move |i, gain| band.set((i, gain)) });
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        app.set_effects_open(true);
+        clock.settled_frame(&ui);
+        let touch = |phase, y| ui.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+            id: 0, position: LogicalPoint::new(34., y), phase,
+            event_time: None, history: Default::default(),
+        }));
+        touch(Started, 285.);
+        touch(Moved, 225.);
+        assert_eq!(band.get(), (0, 12.));
+        touch(Moved, 345.);
+        touch(Ended, 345.);
+        assert_eq!(band.get(), (0, -12.));
+    }
+
+    #[test]
+    fn mobile_balance_tracks_drag_and_locks_in_mono() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let settings = ui.global::<crate::Settings>();
+        settings.set_page(crate::SettingsPage::Audio);
+        settings.set_show_quality(false);
+        settings.set_audio_entries(slint::ModelRc::new(slint::VecModel::from(vec![crate::SettingEntry {
+            id: crate::SettingId::Balance, title: "Channel balance".into(), ..Default::default()
+        }])));
+        let weak = ui.as_weak();
+        settings.on_preview_balance(move |value| weak.upgrade().unwrap().global::<crate::Settings>().set_channel_balance(value));
+        let commits = Rc::new(Cell::new(0));
+        settings.on_change_mix({ let n = commits.clone(); move |_, _, _, _| n.set(n.get() + 1) });
+        ui.global::<Shell>().set_settings_open(true);
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        settings.set_mobile_detail(true);
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join("balance.png"),
+                frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
+        let window = ui.window();
+        let button = PointerEventButton::Left;
+        let position = LogicalPosition::new(195., 112.);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        for x in [65., 325.] {
+            window.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, 112.) });
+            let balance = settings.get_channel_balance();
+            assert!((balance as f32 - (x - 195.) / 1.62).abs() < 3., "x={x} balance={balance}");
+            assert_eq!(commits.get(), 0);
+        }
+        window.dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(325., 112.), button });
+        let saved = settings.get_channel_balance();
+        settings.set_mono_audio(true);
+        clock.settled_frame(&ui);
+        click(window, 65., 112.);
+        settings.set_mono_audio(false);
+        assert_eq!(settings.get_channel_balance(), saved);
+        assert_eq!(commits.get(), 1);
+
+        // A scrollable page must not steal a finger that started on the slider.
+        use i_slint_core::{input::TouchPhase::*, lengths::LogicalPoint, platform::InternalEvent};
+        let mut rows = vec![crate::SettingEntry { id: crate::SettingId::Balance, ..Default::default() }];
+        rows.extend((0..20).map(|_| crate::SettingEntry { id: crate::SettingId::Mono, ..Default::default() }));
+        settings.set_audio_entries(slint::ModelRc::new(slint::VecModel::from(rows)));
+        clock.settled_frame(&ui);
+        let touch = |phase, x, y| window.dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+            id: 0, position: LogicalPoint::new(x, y), phase,
+            event_time: None, history: Default::default(),
+        }));
+        touch(Started, 195., 112.);
+        touch(Moved, 180., 74.);
+        touch(Moved, 65., 65.);
+        assert!(settings.get_channel_balance() < -75);
+        assert_eq!(commits.get(), 1);
+        touch(Ended, 65., 65.);
+        assert_eq!(commits.get(), 2);
+    }
+
+    #[test]
     fn mobile_profile_opens_sessions_and_music_in_reduced_viewport() {
         use crate::{Settings, SettingsPage};
         let clock = SnapshotClock::install();
@@ -3691,6 +3799,7 @@ mod menu_tests {
             }
         });
         ui.show().unwrap();
+        auth.set_busy(true);
         app.set_creating_playlist(true);
         slint::platform::update_timers_and_animations();
         std::thread::sleep(Duration::from_millis(220));
@@ -3699,6 +3808,9 @@ mod menu_tests {
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Mix".into() });
         click(ui.window(), 504., 493.);
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: "Demo".into() });
+        click(ui.window(), 720., 560.);
+        assert!(submissions.borrow().is_empty());
+        auth.set_busy(false);
         click(ui.window(), 720., 560.);
         click(ui.window(), 720., 560.);
         assert_eq!(&*submissions.borrow(), &[("Mix".to_owned(), "Demo".to_owned())]);
@@ -4031,8 +4143,13 @@ mod menu_tests {
         }
         click(window, 360., 27.);
         clock.settled_frame(&ui);
-        for (x, side) in [(95., -1), (315., 1), (95., -1)] {
-            click(window, x, 58.);
+        app.set_audio_codec("AAC".into());
+        app.set_audio_kbps(138);
+        let inspections = Rc::new(Cell::new(0));
+        app.on_inspect_stream({ let n = inspections.clone(); move || n.set(n.get() + 1) });
+        clock.settled_frame(&ui);
+        for (x, side) in [(95., -1), (195., 2), (315., 1), (95., -1)] {
+            click(window, x, if side == 2 { 132. } else { 58. });
             clock.settled_frame(&ui);
             assert_eq!(ui.get_player_audio_page(), side);
             assert!(app.get_player_menu() && !app.get_speed_open() && !app.get_effects_open());
@@ -4045,6 +4162,7 @@ mod menu_tests {
             assert_eq!(ui.get_player_audio_page(), 0);
             assert!(app.get_player_menu());
         }
+        assert_eq!(inspections.get(), 1);
         click(window, 195., 600.);
         clock.settled_frame(&ui);
         assert!(!app.get_player_menu());
@@ -4904,10 +5022,29 @@ mod menu_tests {
         }])));
         ui.on_add_playlist_track({ let h = hit.clone(); move |i| h.set(i) });
         ui.on_move_playlist_item({ let h = hit.clone(); move |a,b| h.set(100 + a*10 + b) });
+        let deleted = Rc::new(Cell::new(0));
+        ui.on_delete_playlist({ let n = deleted.clone(); move || n.set(n.get() + 1) });
         ui.window().set_size(PhysicalSize::new(390, 800));
         ui.show().unwrap();
         for width in [390, 320] {
             ui.window().set_size(PhysicalSize::new(width, 800));
+            let before = deleted.get();
+            app.set_deleting_playlist(true);
+            clock.settled_frame(&ui);
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Back.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Back.into() });
+            assert!(!app.get_deleting_playlist() && app.get_page() == 8);
+            for confirm in [false, true] {
+                app.set_deleting_playlist(true);
+                let dialog = clock.settled_frame(&ui);
+                if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                    image::save_buffer(std::path::PathBuf::from(dir).join(format!("delete-{width}.png")),
+                        dialog.as_bytes(), dialog.width(), dialog.height(), image::ColorType::Rgba8).unwrap();
+                }
+                click(ui.window(), width as f32 * if confirm { 0.72 } else { 0.28 }, 466.);
+                assert!(!app.get_deleting_playlist());
+                assert_eq!(deleted.get(), before + i32::from(confirm));
+            }
             let frame = clock.settled_frame(&ui);
             if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
                 image::save_buffer(std::path::PathBuf::from(dir).join(format!("playlist-{width}.png")),
@@ -5356,7 +5493,11 @@ mod menu_tests {
         assert!(!app.get_library_context_open() && !removed.get());
         right_click(ui.window(), 145.0, y);
         click(ui.window(), 205.0, y + 94.0);
-        click(ui.window(), 690., 425.);
+        click(ui.window(), 510., 454.);
+        assert!(!app.get_library_context_open() && !removed.get(), "cancel keeps the playlist");
+        right_click(ui.window(), 145.0, y);
+        click(ui.window(), 205.0, y + 94.0);
+        click(ui.window(), 690., 454.);
         assert!(!app.get_library_context_open() && removed.get(), "only the confirmation deletes");
         ui.hide().unwrap();
     }
@@ -5432,6 +5573,21 @@ mod menu_tests {
         app.set_now_index(0);
         let main_left = 1200.0 - ui.get_content_width() - 6.0;
         let center = main_left + ui.get_content_width() / 2.0;
+        let inspections = Rc::new(Cell::new(0));
+        app.on_inspect_stream({ let count = inspections.clone(); move || count.set(count.get() + 1) });
+        app.set_audio_codec("FLAC".into());
+        app.set_stream_choices(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::StreamRow { title: "Automatic".into(), detail: "Best available".into(), index: 0 },
+            crate::StreamRow { title: "128 kbps".into(), detail: "AAC".into(), index: -1 },
+        ])));
+        click(ui.window(), center - 104., player_y);
+        assert_eq!(inspections.get(), 1, "mini audio formats");
+        std::thread::sleep(Duration::from_millis(32));
+        slint::platform::update_timers_and_animations();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        std::thread::sleep(Duration::from_millis(170));
+        slint::platform::update_timers_and_animations();
+        app.set_audio_codec("".into());
         if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
             let frame = ui.window().take_snapshot().unwrap();
             image::RgbaImage::from_raw(frame.width(), frame.height(),
@@ -5561,6 +5717,16 @@ mod menu_tests {
         let cover: Vec<_> = ui.get_fullscreen_cover_bounds().iter().collect();
         let bounds: Vec<_> = ui.get_fullscreen_player_bounds().iter().collect();
         assert!(bounds[1].abs() < 1.0, "fullscreen animation did not settle: {bounds:?}");
+        app.set_audio_codec("AAC".into());
+        app.set_audio_kbps(128);
+        click(ui.window(), 540.0, 56.0);
+        assert_eq!(inspections.get(), 2, "fullscreen audio formats");
+        std::thread::sleep(Duration::from_millis(32));
+        slint::platform::update_timers_and_animations();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+        std::thread::sleep(Duration::from_millis(170));
+        slint::platform::update_timers_and_animations();
+        app.set_audio_codec("".into());
         click(ui.window(), 600.0, 17.0);
         assert!(app.get_quality_open());
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });

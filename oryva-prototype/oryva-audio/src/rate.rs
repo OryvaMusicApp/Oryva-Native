@@ -33,16 +33,15 @@ pub struct RateProcessor {
     fraction: f64,
     delay: usize,
     remaining_delay: usize,
-    input: Vec<f32>,
     output: Vec<f32>,
 }
 impl RateProcessor {
     pub fn new(sample_rate: f32, channels: usize) -> Self {
         Self { sample_rate, channels, stretch: None, config: RateConfig::default(),
-            fraction: 0.0, delay: 0, remaining_delay: 0, input: Vec::new(), output: Vec::new() }
+            fraction: 0.0, delay: 0, remaining_delay: 0, output: Vec::new() }
     }
     pub fn is_idle(&self) -> bool { self.stretch.is_none() }
-    pub fn process(&mut self, input: &[i16], config: RateConfig, result: &mut Vec<i16>) {
+    pub fn process(&mut self, input: &[f32], config: RateConfig, result: &mut Vec<f32>) {
         result.clear();
         if config.is_dry() {
             self.flush(result);
@@ -65,22 +64,20 @@ impl RateProcessor {
         let exact = frames as f64 / f64::from(config.rate) + self.fraction;
         let output_frames = exact.floor() as usize;
         self.fraction = exact - output_frames as f64;
-        self.input.clear();
-        self.input.extend(input.iter().map(|&s| f32::from(s) / 32768.0));
         self.output.resize(output_frames * self.channels, 0.0);
-        stretch.process_interleaved(&self.input, frames, &mut self.output, output_frames);
+        stretch.process_interleaved(input, frames, &mut self.output, output_frames);
         let discard = self.remaining_delay.min(output_frames);
         self.remaining_delay -= discard;
-        result.extend(self.output[discard * self.channels..].iter().copied().map(to_i16));
+        result.extend(self.output[discard * self.channels..].iter().copied());
     }
     /// Append the delayed tail; preserve the calculated output duration even
     /// for a clip shorter than the initial algorithmic delay.
-    pub fn flush(&mut self, result: &mut Vec<i16>) {
+    pub fn flush(&mut self, result: &mut Vec<f32>) {
         if let Some(mut stretch) = self.stretch.take() {
             let mut tail = vec![vec![0.0; self.delay]; self.channels];
             stretch.flush_with_rate(&mut tail, self.delay, self.config.rate);
             for frame in self.remaining_delay..self.delay {
-                result.extend(tail.iter().map(|channel| to_i16(channel[frame])));
+                result.extend(tail.iter().map(|channel| channel[frame]));
             }
         }
         self.fraction = 0.0;
@@ -89,14 +86,14 @@ impl RateProcessor {
         self.config = RateConfig::default();
     }
 }
-fn to_i16(s: f32) -> i16 { (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn tone(rate: f32, pitch: f32, linked: bool) -> (usize, f32) {
         let sr = 16_000.0;
-        let input: Vec<i16> = (0..32_000).map(|i| (10000.0 * (std::f32::consts::TAU * 440.0 * i as f32 / sr).sin()) as i16).collect();
+        let input: Vec<f32> = (0..32_000).map(|i| 0.3 * (std::f32::consts::TAU * 440.0 * i as f32 / sr).sin()).collect();
         let mut processor = RateProcessor::new(sr, 1);
         let mut all = Vec::new();
         let mut packet = Vec::new();
@@ -106,7 +103,7 @@ mod tests {
         }
         processor.flush(&mut all);
         let mid = &all[4000..all.len()-4000];
-        let crossings = mid.windows(2).filter(|s| s[0] <= 0 && s[1] > 0).count();
+        let crossings = mid.windows(2).filter(|s| s[0] <= 0. && s[1] > 0.).count();
         (all.len(), crossings as f32 * sr / mid.len() as f32)
     }
     #[test]
@@ -120,7 +117,7 @@ mod tests {
     #[test]
     fn dry_is_exact_and_short_tail_has_expected_duration() {
         let mut processor = RateProcessor::new(48000.0, 2);
-        let input = vec![123i16,-456].repeat(100);
+        let input = vec![0.123f32,-0.456].repeat(100);
         let mut out = Vec::new();
         processor.process(&input, RateConfig::default(), &mut out);
         assert_eq!(out,input);

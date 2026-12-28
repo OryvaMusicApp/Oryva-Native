@@ -317,6 +317,7 @@ export component SortPopup inherits PopupWindow {
 }
 
 export component MenuItem inherits Rectangle {
+    in property <string> description;
     in property <bool> show-hover: true;
     in property <bool> checked;
     in property <string> text;
@@ -331,7 +332,7 @@ export component MenuItem inherits Rectangle {
     callback clicked();
     height: (Shell.mobile ? max(44px, row-height) : row-height) + (separator ? 11px : 0px);
     accessible-role: button;
-    accessible-label: text;
+    accessible-label: description == "" ? text : text + ", " + description;
     accessible-enabled: enabled;
     accessible-item-selected: checked;
     accessible-action-default => { if root.enabled { root.clicked(); } }
@@ -345,14 +346,20 @@ export component MenuItem inherits Rectangle {
         border-radius: 7px;
         background: root.enabled && root.show-hover && (hit.has-hover || keys.has-focus) ? Theme.hover : transparent;
         opacity: root.enabled ? 1 : 0.4;
-        Image {
+        if root.description == "": Image {
             x: root.large-action ? 12px : 8px; width: root.large-action ? 20px : 16px; height: self.width;
             source: root.icon; colorize: root.icon-color;
         }
-        Text {
+        if root.description == "": Text {
             x: root.large-action ? 44px : 32px; width: parent.width - self.x - (root.checked ? 32px : 8px);
             text: root.text; color: root.ink; font-size: root.large-action ? 15px : 13px;
             vertical-alignment: center; overflow: elide;
+        }
+        if root.description != "": VerticalLayout {
+            x: 9px; width: parent.width - (root.checked ? 42px : 18px);
+            alignment: center; spacing: 3px;
+            Text { text: root.text; color: root.ink; font-size: 15px; overflow: elide; }
+            Text { text: root.description; color: Theme.secondary; font-size: 13px; overflow: elide; }
         }
         if root.checked: Image {
             x: parent.width - 26px; width: 18px; height: 18px;

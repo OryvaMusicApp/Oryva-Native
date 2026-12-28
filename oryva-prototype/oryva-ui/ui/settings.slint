@@ -17,7 +17,7 @@ export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, n
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports, ClassicCover, OverlayRemember }
 export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
-export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray, Crossfade, OverlayRemember }
+export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray, Crossfade, OverlayRemember, Normalize, Mono, Balance }
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
@@ -58,6 +58,13 @@ export global Settings {
     in-out property <length> profile-body-offset: 0px;
     in property <[SettingsGroup]> groups;
     in property <[SettingEntry]> playback-entries;
+    in property <[SettingEntry]> audio-entries;
+    in property <bool> normalize-volume;
+    in property <int> normalization-level;
+    in property <bool> mono-audio;
+    in property <int> channel-balance;
+    callback change-mix(bool, int, bool, int);
+    callback preview-balance(int);
     in property <[SettingEntry]> theme-entries;
     in property <[SettingEntry]> library-entries;
     in property <[SettingEntry]> overlay-entries;
@@ -1568,7 +1575,7 @@ component AudioQualitySelect inherits Rectangle {
         trigger-width: root.width; trigger-height: root.height;
         opened => { option-keys.focus(); }
         option-keys := FocusScope {
-            height: 231.5px;
+            height: 18px + Settings.quality-modes.length * 43.5px - 4px;
             init => { self.focus(); }
             function choose(index: int) {
                 Settings.set-quality(index);
@@ -1616,7 +1623,24 @@ component AudioQualitySelect inherits Rectangle {
     }
 }
 
+component AudioRouteSelect inherits SettingSelect {
+    in property <SettingEntry> route;
+    audio-output: root.route.id == SettingId.Output;
+    label: Language.t(root.route.title);
+    options: self.audio-output ? Settings.output-labels : ["Off", "5 s", "10 s", "15 s", "20 s"];
+    selected: self.audio-output ? Settings.output-index : Settings.crossfade-index;
+    chosen(index) => {
+        if self.audio-output { Settings.choose-output(index); }
+        else { Settings.choose-crossfade(index); }
+    }
+}
+
 component ColorScale inherits VerticalLayout {
+    in property <bool> controlled;
+    in property <bool> enabled: true;
+    callback preview(float);
+    callback selected(float);
+    in property <string> display-value: round(root.value) + root.unit;
     in property <string> label;
     in property <string> unit: "%";
     in property <brush> gradient;
@@ -1624,19 +1648,23 @@ component ColorScale inherits VerticalLayout {
     in-out property <float> value;
     callback changed();
     function update(v: float) {
+        if !root.enabled { return; }
+        if root.controlled { root.selected(clamp(round(v), 0, root.maximum)); return; }
         root.value = clamp(round(v), 0, root.maximum);
         root.changed();
     }
-    height: 46px;
+    height: root.controlled && Shell.mobile ? 64px : 46px;
+    opacity: root.enabled ? 1 : 0.4;
     HorizontalLayout {
         Text { text: root.label; font-size: 13px; color: Theme.secondary; }
         Text {
-            text: round(root.value) + root.unit; horizontal-alignment: right;
+            text: root.display-value; horizontal-alignment: right;
             font-size: 12px; font-family: "SF Pro Display"; color: Theme.secondary;
         }
     }
     keys := FocusScope {
-        height: 26px;
+        height: root.controlled && Shell.mobile ? 44px : 26px;
+        enabled: root.enabled; accessible-enabled: root.enabled;
         accessible-role: slider; accessible-label: root.label;
         accessible-value: root.value; accessible-value-minimum: 0; accessible-value-maximum: root.maximum;
         accessible-value-step: 1; accessible-orientation: horizontal;
@@ -1658,14 +1686,80 @@ component ColorScale inherits VerticalLayout {
             drop-shadow-color: #0008; drop-shadow-blur: 4px; drop-shadow-offset-y: 1px;
         }
         hit := TouchArea {
+            enabled: root.enabled;
             mouse-cursor: pointer;
-            function pick() { root.update((self.mouse-x - 3px) / (self.width - 6px) * root.maximum); }
+            function pick() {
+                let v = clamp((self.mouse-x - 3px) / max(1px, self.width - 6px) * root.maximum, 0, root.maximum);
+                if root.controlled { root.preview(round(v)); } else { root.update(v); }
+            }
             pointer-event(event) => {
                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
                     keys.focus(); self.pick();
                 }
+                if root.controlled && event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                    self.pick(); root.update(root.value);
+                }
+                if root.controlled && event.kind == PointerEventKind.cancel { root.update(root.value); }
             }
             moved => { if self.pressed { self.pick(); } }
+        }
+    }
+}
+
+component AudioControls inherits SettingCard {
+    for entry in Settings.audio-entries: VerticalLayout {
+        if entry.id == SettingId.Normalize: SettingRow {
+            title: Language.t(entry.title); description: Language.t(entry.description);
+            SettingSwitch {
+                label: Language.t(entry.title); checked: Settings.normalize-volume;
+                toggled(value) => { Settings.change-mix(value, Settings.normalization-level, Settings.mono-audio, Settings.channel-balance); }
+            }
+        }
+        if entry.id == SettingId.Normalize && Settings.normalize-volume: HorizontalLayout {
+            padding-left: 16px; padding-right: 16px; padding-bottom: 10px; spacing: 4px;
+            for name[index] in ["Quiet", "Normal", "Loud"]: SettingButton {
+                horizontal-stretch: 1; label: Language.t(name);
+                selected: Settings.normalization-level == index;
+                clicked => { Settings.change-mix(true, index, Settings.mono-audio, Settings.channel-balance); }
+            }
+        }
+        if entry.id == SettingId.Mono: SettingRow {
+            title: Language.t(entry.title); description: Language.t(entry.description);
+            SettingSwitch {
+                label: Language.t(entry.title); checked: Settings.mono-audio;
+                toggled(value) => { Settings.change-mix(Settings.normalize-volume, Settings.normalization-level, value, Settings.channel-balance); }
+            }
+        }
+        if entry.id == SettingId.Balance: VerticalLayout {
+            padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 10px;
+            ColorScale {
+                label: Language.t(entry.title); maximum: 200;
+                enabled: !Settings.mono-audio;
+                value: self.enabled ? Settings.channel-balance + 100 : 100;
+                controlled: true;
+                display-value: !self.enabled || Settings.channel-balance == 0 ? Language.t("Centered") :
+                    (Settings.channel-balance < 0 ? "L " : "R ") + abs(Settings.channel-balance) + "%";
+                gradient: Theme.ink.with-alpha(0.13);
+                preview(v) => { if v != self.value { Settings.preview-balance(round(v - 100)); } }
+                selected(v) => {
+                    Settings.change-mix(Settings.normalize-volume, Settings.normalization-level, Settings.mono-audio,
+                        round(v - 100));
+                }
+            }
+        }
+        if entry.id == SettingId.Output || entry.id == SettingId.Crossfade: VerticalLayout {
+            init => { if entry.id == SettingId.Output { Settings.refresh-outputs(); } }
+            if Shell.mobile: MobileSettingRow {
+                title: Language.t(entry.title); description: Language.t(entry.description);
+                Rectangle {
+                    height: 36px;
+                    AudioRouteSelect { route: entry; width: 100%; }
+                }
+            }
+            if !Shell.mobile: SettingRow {
+                title: Language.t(entry.title); description: Language.t(entry.description);
+                AudioRouteSelect { route: entry; width: 206px; }
+            }
         }
     }
 }
@@ -2697,6 +2791,7 @@ export component SettingsDialog inherits Rectangle {
             x: 0px; y: 0px; width: Shell.mobile ? parent.width : 248px; height: parent.height;
             if Shell.mobile: MobileGlass {
                 z: 1; y: 0px; height: root.toolbar-bottom + 63px + 24px;
+                cover-edge: true;
                 opacity: clamp(-nav.content-y / 24px, 0, 1);
             }
             Rectangle {
@@ -2722,11 +2817,8 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
             Rectangle {
-                x: 13px; y: (Shell.mobile ? root.toolbar-bottom : 0px) + 63px;
+                x: 13px; y: Shell.mobile ? 0px : 63px;
                 width: parent.width - 24px; height: parent.height - self.y - 1px;
-                clip: Shell.mobile;
-                border-top-left-radius: Shell.mobile ? 14px : 0px;
-                border-top-right-radius: self.border-top-left-radius;
             nav := ScrollView {
                 changed content-y => {
                     if Settings.profile-scroll { Settings.profile-nav-offset = self.content-y; }
@@ -2737,6 +2829,7 @@ export component SettingsDialog inherits Rectangle {
                 content-width: self.visible-width;
                 VerticalLayout {
                     spacing: 14px; alignment: start;
+                    padding-top: Shell.mobile ? root.toolbar-bottom + 63px : 0px;
                     padding-bottom: 12px + root.scroll-end-inset;
                     if Settings.groups.length == 0: HorizontalLayout {
                         padding-left: 10px;
@@ -2819,12 +2912,12 @@ export component SettingsDialog inherits Rectangle {
             border-radius: Shell.mobile ? 0px : 20px; background: Shell.mobile ? Theme.canvas : Theme.surface.transparentize(0.66); clip: true;
             if Shell.mobile: MobileGlass {
                 z: 1; y: 0px; height: root.toolbar-bottom + 24px;
-                cover-edge: Settings.page == SettingsPage.Profile;
+                cover-edge: true;
             }
             VerticalLayout {
                 padding-left: Shell.mobile ? 14px : Settings.page == SettingsPage.Account ? 20px : 24px;
                 padding-right: self.padding-left;
-                padding-top: Shell.mobile ? (Settings.page == SettingsPage.Profile ? 0px : root.toolbar-bottom + 8px)
+                padding-top: Shell.mobile ? 0px
                     : Settings.page == SettingsPage.Account ? 14px : 24px;
                 spacing: Settings.page == SettingsPage.Account ? 20px : 14px;
                 if !Shell.mobile: HorizontalLayout {
@@ -2847,9 +2940,6 @@ export component SettingsDialog inherits Rectangle {
                 }
                 page-viewport := Rectangle {
                     vertical-stretch: 1;
-                    clip: Shell.mobile && Settings.page != SettingsPage.Profile;
-                    border-top-left-radius: self.clip ? 14px : 0px;
-                    border-top-right-radius: self.border-top-left-radius;
                     body := ScrollView {
                     changed content-y => {
                         if Settings.profile-scroll { Settings.profile-body-offset = self.content-y; }
@@ -2891,7 +2981,7 @@ export component SettingsDialog inherits Rectangle {
                         ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
                     content-width: self.visible-width;
                     rows := VerticalLayout {
-                        padding-top: Shell.mobile && Settings.page == SettingsPage.Profile ? root.toolbar-bottom + 8px : 0px;
+                        padding-top: Shell.mobile ? root.toolbar-bottom + 8px : 0px;
                         spacing: 16px; alignment: start; padding-bottom: 16px + root.scroll-end-inset;
                         if Shell.mobile && Settings.page != SettingsPage.Account && Settings.page != SettingsPage.Profile && Settings.description != "": HorizontalLayout {
                             padding-left: Settings.page == SettingsPage.About ? 42px : 0px;
@@ -2929,7 +3019,6 @@ export component SettingsDialog inherits Rectangle {
                             }
                         }
                         if Settings.page == SettingsPage.Playback && !root.managing && Settings.playback-entries.length > 0: SettingCard {
-                            init => { Settings.refresh-outputs(); }
                             for entry in Settings.playback-entries: playback-row := VerticalLayout {
                                 property <bool> stacked: Shell.mobile && (entry.id == SettingId.TrackClick || entry.id == SettingId.Resume);
                                 if playback-row.stacked: MobileSettingRow {
@@ -2960,18 +3049,6 @@ export component SettingsDialog inherits Rectangle {
                                 if entry.id == SettingId.Exclusions: AccountButton {
                                     height: 34px; width: 118px; label: Language.t("Manage");
                                     clicked => { Settings.manage-hidden("", false); root.managing = true; }
-                                }
-                                if entry.id == SettingId.Crossfade: SettingSelect {
-                                    label: Language.t(entry.title);
-                                    options: ["Off", "5 s", "10 s", "15 s", "20 s"];
-                                    selected: Settings.crossfade-index;
-                                    chosen(index) => { Settings.choose-crossfade(index); }
-                                }
-                                if entry.id == SettingId.Output: SettingSelect {
-                                    audio-output: true;
-                                    label: Language.t(entry.title); width: 206px;
-                                    options: Settings.output-labels; selected: Settings.output-index;
-                                    chosen(index) => { Settings.choose-output(index); }
                                 }
                                 if entry.id == SettingId.Autoplay: SettingSwitch {
                                     label: Language.t(entry.title); checked: Settings.autoplay;
@@ -3076,6 +3153,7 @@ export component SettingsDialog inherits Rectangle {
                                 AudioQualitySelect { width: 210px; }
                             }
                         }
+                        if Settings.page == SettingsPage.Audio && Settings.audio-entries.length > 0: AudioControls {}
                         if Settings.page == SettingsPage.Storage && Settings.query == "": UsageSummary {}
                         if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0 && Settings.storage-entries[0].id == SettingId.LocalFiles: DownloadSettings {
                             pending <=> body.pending-storage;

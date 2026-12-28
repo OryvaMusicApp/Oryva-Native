@@ -11,7 +11,7 @@ use std::{
 use oryva_core::{client_track::Track, player_state::AudioQuality};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::AudioFile;
+use crate::catalog::{AudioFile, AudioStream};
 
 #[derive(Clone)]
 pub struct AudioCache {
@@ -70,7 +70,8 @@ impl AudioCache {
         key.update([match quality {
             AudioQuality::Low => 0,
             AudioQuality::Standard => 1,
-            AudioQuality::High => 2,
+            AudioQuality::High | AudioQuality::Lossless => 2,
+            AudioQuality::Kbps320 => 3,
         }]);
         key.update(id.as_bytes());
         self.root.join(format!("{:x}.audio", key.finalize()))
@@ -119,7 +120,7 @@ impl AudioCache {
         let Some(track) = &self.track else { return Ok(()) };
         let config = self.config.lock().expect("cache lock");
         if generation != config.generation || config.limit == 0 { return Ok(()); }
-        for quality in [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High] {
+        for quality in AudioQuality::CACHED {
             let path = self.path(&track.id, quality);
             if self.contains(&track.id, quality) && Self::metadata(&path).is_none_or(|old|
                 old.id != track.id || old.cover_url.is_empty() && !track.cover_url.is_empty()) {
@@ -145,7 +146,7 @@ impl AudioCache {
         let mut seen = std::collections::HashSet::new();
         let tracks = entries.into_iter().filter_map(|(_, path)| {
             let track = Self::metadata(&path)?;
-            let valid = [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High]
+            let valid = AudioQuality::CACHED
                 .into_iter().any(|q| self.path(&track.id, q) == path);
             (valid && seen.insert(track.id.clone())).then_some(track)
         }).collect();
@@ -193,8 +194,22 @@ impl AudioCache {
     /// the detached copy before using it, so a bad cache hit cannot prevent
     /// a fresh download. A successful replacement overwrites the bad entry.
     pub fn get_playable(&self, id: &str, quality: AudioQuality) -> Option<AudioFile> {
-        let audio = self.get(id, quality)?;
-        crate::streaming::validate_audio_file(audio.path()).ok()?;
+        let mut audio = self.get(id, quality)?;
+        let mut current_label = crate::streaming::cached_format(audio.path())?;
+        let current = self.path(id, quality);
+        let mut choices = Vec::new();
+        for candidate in AudioQuality::CACHED {
+            let path = self.path(id, candidate);
+            if path == current { continue; }
+            if let Ok(meta) = fs::symlink_metadata(&path) && meta.is_file()
+                && let Some(label) = crate::streaming::cached_format(&path)
+                && label != current_label && !choices.iter().any(|(_, existing)| existing == &label) {
+                choices.push((candidate, label));
+            }
+        }
+        current_label.id = quality as u32 + 1;
+        for (q, f) in &mut choices { f.id = *q as u32 + 1; }
+        audio.1 = Some(AudioStream::Cached { cache: self.clone(), id: id.into(), current: current_label, choices });
         Some(audio)
     }
 
@@ -213,12 +228,11 @@ impl AudioCache {
     }
 
     pub fn watch_stream(&self, id: &str, quality: AudioQuality, audio: &AudioFile, generation: u64) {
-        use crate::catalog::AudioStream;
         match &audio.1 {
             Some(AudioStream::Element(remote)) => remote.attach_cache(self.clone(), id, quality, generation),
-            Some(AudioStream::Ranges(remote)) => remote.attach_cache(self.clone(), id, quality, generation),
+            Some(AudioStream::Ranges(remote, ..)) => remote.attach_cache(self.clone(), id, quality, generation),
             Some(AudioStream::Hls(hls)) => hls.attach_cache(self.clone(), id, quality, generation),
-            None => {}
+            None | Some(AudioStream::Cached { .. }) => {}
         }
     }
 
@@ -298,7 +312,7 @@ impl AudioCache {
             if meta.len() == 0 || meta.len() > config.limit { return Ok(()); }
             let path = old.root.join(&name);
             let Some(track) = Self::metadata(&path) else { return Ok(()) };
-            if ![AudioQuality::Low, AudioQuality::Standard, AudioQuality::High]
+            if !AudioQuality::CACHED
                 .into_iter().any(|q| old.path(&track.id, q) == path) { return Ok(()); }
             let dest = self.root.join(name);
             match fs::hard_link(&path, &dest) {
@@ -323,7 +337,7 @@ impl AudioCache {
         let mut config = self.config.lock().expect("cache lock");
         config.generation = config.generation.wrapping_add(1);
         self.changed();
-        for quality in [AudioQuality::Low, AudioQuality::Standard, AudioQuality::High] {
+        for quality in AudioQuality::CACHED {
             let path = self.path(id, quality);
             self.remove_entry(path.file_name().expect("cache filename"))?;
         }
@@ -650,6 +664,17 @@ mod tests {
                 .get_playable("track", AudioQuality::Standard)
                 .is_some()
         );
+        let mut bytes = fs::read(valid.path()).unwrap();
+        bytes[24..28].copy_from_slice(&16000u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&32000u32.to_le_bytes());
+        fs::write(valid.path(), bytes).unwrap();
+        cache.put("track", AudioQuality::High, &valid, generation).unwrap();
+        let current = cache.get_playable("track", AudioQuality::Lossless).unwrap();
+        assert!(!current.is_streaming());
+        assert_eq!(current.alternatives().count(), 1);
+        assert_eq!(current.alternatives().next().unwrap().kbps, 128);
+        let other = AudioCache::new(profile.path(), "other", 1024 * 1024);
+        assert!(other.get_playable("track", AudioQuality::High).is_none());
     }
 
     #[test]

@@ -506,6 +506,9 @@ pub struct Desktop {
     pub library: LikedLibrary,
     pub player: PlayerState,
     pub audio: Option<StreamingPlayer>,
+    switching_stream: bool,
+    queued_variant: Option<(u64, u32)>,
+    switch_backup: Option<AudioReady>,
     transition: Option<crossfade::Preparation>,
     outgoing: Option<AudioReady>,
     crossfade_output_ms: f64,
@@ -787,6 +790,7 @@ impl Desktop {
                 last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
                 output_retried: false,
                 source_retry_new_history: None,
+                switching_stream: false, switch_backup: None, queued_variant: None,
                 failed_load: None,
                 range_recovery: None,
                 playback_diagnostics: Default::default(),
@@ -853,6 +857,7 @@ impl Desktop {
             reopen_output: false,
             output_retried: false,
             source_retry_new_history: None,
+            switching_stream: false, switch_backup: None, queued_variant: None,
             failed_load: None,
             range_recovery: None,
             playback_diagnostics: Default::default(),
@@ -1308,6 +1313,7 @@ impl Desktop {
             audio.set_volume(volume);
         }
         if let Some(old) = &self.outgoing { old.audio.set_volume(volume); }
+        if let Some(old) = &self.switch_backup { old.audio.set_volume(volume); }
     }
 
     pub fn toggle_mute(&mut self) {
@@ -1320,8 +1326,15 @@ impl Desktop {
         }
     }
 
+    pub fn sync_mix(&self) {
+        for audio in self.audio.iter().chain(self.outgoing.iter().map(|old| &old.audio)) {
+            let prefs = &self.player.preferences;
+            audio.set_mix(prefs.mono_audio, prefs.channel_balance, prefs.normalize_volume.then_some(prefs.normalization_level));
+        }
+    }
+
     pub fn sync_effects(&self) {
-        if let Some(audio) = &self.audio {
+        for audio in self.audio.iter().chain(self.outgoing.iter().map(|old| &old.audio)) {
             let prefs = &self.player.preferences;
             audio.set_effects(prefs.is_eq_enabled, &prefs.eq_gains, prefs.is_reverb_enabled, prefs.reverb_level as f32);
             audio.set_rate(prefs.playback_rate as f32, prefs.pitch_semitones as f32, prefs.is_pitch_linked);
@@ -1355,8 +1368,29 @@ impl Desktop {
     }
 
     pub fn accept_ready_audio(&mut self) {
+        if self.queued_variant.is_some() && self.audio_downloads.can_start()
+            && let Some((session, id)) = self.queued_variant.take() {
+            let index = self.stream_choices().position(|f| f.id == id);
+            if let Some(index) = index { self.switch_stream(session, index); }
+        }
         self.poll_audio_download();
         self.poll_audio_open();
+        if let (Some(_), Some(new)) = (&self.switch_backup, &self.audio) {
+            if new.failed() || (new.finished() && new.first_output_at().is_none()) {
+                let old = self.switch_backup.take().unwrap();
+                old.audio.cancel_replacement();
+                if matches!(self.player.status, Status::Playing | Status::Loading) { old.audio.play(); }
+                self.audio_lifecycle.retire(AudioReady { audio: self.audio.replace(old.audio).unwrap(), file: self.remote_file.take() });
+                self.remote_file = old.file;
+                let restored = self.audio.as_ref().unwrap();
+                self.player.position_ms = restored.position().as_millis() as f64;
+                if !restored.duration().is_zero() { self.player.duration_ms = restored.duration().as_millis() as f64; }
+            } else if let Some(start) = new.first_output_at() {
+                if start.elapsed() >= Duration::from_millis(300) {
+                    self.audio_lifecycle.retire(self.switch_backup.take().unwrap());
+                }
+            }
+        }
     }
 
     pub fn change_output(&mut self, id: String) {
@@ -1415,7 +1449,7 @@ impl Desktop {
         }
         self.poll_radio_refill();
         self.maybe_refill_early();
-        if self.crossfade(advance) { return; }
+        if !self.switching_stream && self.switch_backup.is_none() && self.crossfade(advance) { return; }
         self.maybe_prefetch_audio();
         self.history.retry_pending();
         self.checkpoint_history(false, false, false);
@@ -1548,6 +1582,7 @@ impl Desktop {
                 self.cancel_audio_request();
                 if let Some(audio) = &self.audio { audio.pause(); }
                 if let Some(old) = &self.outgoing { old.audio.pause(); }
+                if let Some(old) = &self.switch_backup { old.audio.pause(); }
                 if self.player.queue().current().is_none() {
                     self.cancel_prefetch();
                     self.reopen_output = false;
@@ -1580,6 +1615,7 @@ impl Desktop {
             }
             PlayerEffect::Seek(position) => {
                 self.cancel_transition();
+                if let Some(old) = self.switch_backup.take() { self.audio_lifecycle.retire(old); }
                 if let Some(audio) = self.audio.as_ref().filter(|_| !self.reopen_output) {
                     if self.player.duration_ms > 0.0 {
                         audio.seek_to_ms(position as u64);
@@ -1731,7 +1767,41 @@ impl Desktop {
         ));
     }
 
+    pub fn stream_choices(&self) -> impl Iterator<Item = &oryva_platform::streaming::StreamFormat> {
+        self.remote_file.iter().flat_map(|file| file.alternatives())
+    }
+
+    pub fn switch_stream(&mut self, session: u64, index: usize) {
+        let Some(id) = self.stream_choices().nth(index).map(|f| f.id) else { return };
+        if session != self.player.queue().session()
+            || !(matches!(self.player.status, Status::Playing | Status::Paused)
+                || self.player.status == Status::Loading && self.switch_backup.is_some())
+            || self.audio.is_none() { return; }
+        if self.switching_stream { self.cancel_audio_request(); }
+        if self.audio_opening.is_some() { return; }
+        self.queued_variant = None;
+        if !self.audio_downloads.can_start() {
+            self.queued_variant = Some((session, id));
+            return;
+        }
+        let (Some(catalog), Some(file)) = (self.catalog.clone(), self.remote_file.clone()) else { return };
+        let (sender, result) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let wake = self.audio_lifecycle.wake.clone();
+        if std::thread::Builder::new().name("oryva-stream-switch".into()).spawn(move || {
+            let next = catalog.switch_stream(&file, index, &flag).map(Arc::new);
+            if sender.send(next).is_ok() { wake.notify(); }
+        }).is_err() { return; }
+        self.cancel_transition();
+        self.switching_stream = true;
+        self.audio_downloads.active = Some(AudioDownload { session, cancelled, result, progress: Default::default() });
+    }
+
     fn retire_audio(&mut self) {
+        self.queued_variant = None;
+        if let Some(old) = self.switch_backup.take() { self.audio_lifecycle.retire(old); }
+        if self.switching_stream { self.cancel_audio_request(); }
         self.cancel_transition();
         if let Some(audio) = self.audio.take() {
             self.audio_lifecycle.retire(AudioReady { audio, file: self.remote_file.take() });
@@ -1767,6 +1837,38 @@ impl Desktop {
         let Some(result) = self.audio_opening.as_ref().and_then(AudioOpening::take_ready) else { return };
         let Some(pending) = self.audio_opening.take() else { return };
         let session = pending.session;
+        if self.switching_stream {
+            self.switching_stream = false;
+            if self.player.queue().session() != session || !matches!(self.player.status, Status::Playing | Status::Paused | Status::Loading) {
+                if let Ok(ready) = result { self.audio_lifecycle.retire(ready); }
+                return;
+            }
+            // Keep the old stream playing through probe, seek and device setup.
+            if let Ok(ready) = result {
+                if let Some(old) = &self.audio {
+                    self.player.position_ms = old.position().as_millis() as f64;
+                    self.history.restarted_output(old.submitted_ms());
+                }
+                if ready.audio.failed() || ready.audio.output_id != self.player.preferences.audio_output_id {
+                    self.audio_lifecycle.retire(ready);
+                    return;
+                }
+                if self.audio.as_ref().is_some_and(|a| a.first_output_at().is_none()) && self.switch_backup.is_some() {
+                    if let Some(unheard) = self.audio.take() {
+                        self.audio_lifecycle.retire(AudioReady { audio: unheard, file: self.remote_file.take() });
+                    }
+                    let old = self.switch_backup.as_ref().unwrap();
+                    old.audio.cancel_replacement();
+                    ready.audio.replace_after_first_pcm(&old.audio);
+                } else if let Some(old) = self.switch_backup.take() { self.audio_lifecycle.retire(old); }
+                if let Some(audio) = self.audio.take() {
+                    ready.audio.replace_after_first_pcm(&audio);
+                    self.switch_backup = Some(AudioReady { audio, file: self.remote_file.take() });
+                }
+                self.accept_opened(pending, Ok(ready));
+            }
+            return;
+        }
         if self.player.status != Status::Loading || self.player.queue().session() != session {
             if let Ok(ready) = result { self.audio_lifecycle.retire(ready); }
             return;
@@ -1787,6 +1889,7 @@ impl Desktop {
                 }
                 // Settings and seek can change while the device is opening.
                 audio.set_volume(prefs.volume as f32);
+                audio.set_mix(prefs.mono_audio, prefs.channel_balance, prefs.normalize_volume.then_some(prefs.normalization_level));
                 audio.set_effects(prefs.is_eq_enabled, &prefs.eq_gains, prefs.is_reverb_enabled, prefs.reverb_level as f32);
                 audio.set_rate(prefs.playback_rate as f32, prefs.pitch_semitones as f32, prefs.is_pitch_linked);
                 let duration = audio.duration().as_millis() as f64;
@@ -1799,7 +1902,7 @@ impl Desktop {
                         self.history.start(self.player_owner.as_deref(), track, self.player.queue().context().map(str::to_owned), self.player.duration_ms.max(0.0) as u64);
                     }
                 }
-                audio.play();
+                if self.player.status != Status::Paused { audio.play(); }
                 self.audio = Some(audio);
                 self.remote_file = file;
                 report_progress(&self.audio_progress, 96);
@@ -1930,7 +2033,7 @@ impl Desktop {
                     .or_else(|| cache.as_ref().and_then(|cache| {
                         cache.get_playable(&id, quality).or_else(|| {
                             // High can resolve to a Standard AAC cache entry.
-                            if quality == oryva_core::player_state::AudioQuality::High && oryva_platform::catalog::youtube_video_id(&id).is_some() {
+                            if matches!(quality, oryva_core::player_state::AudioQuality::High | oryva_core::player_state::AudioQuality::Lossless) && oryva_platform::catalog::youtube_video_id(&id).is_some() {
                                 cache.get_playable(&id, oryva_core::player_state::AudioQuality::Standard)
                             } else if id.starts_with("el:") {
                                 crate::downloads::QUALITIES.into_iter().filter(|q| *q != quality)
@@ -2043,6 +2146,16 @@ impl Desktop {
     }
 
     fn poll_audio_download(&mut self) {
+        if self.switching_stream {
+            if let Some((session, result)) = self.audio_downloads.take_ready() {
+                if session == self.player.queue().session() && let Ok(file) = result {
+                    self.schedule_audio(session, self.player.position_ms, file.path().to_owned(), Some(file), false);
+                } else {
+                    self.switching_stream = false;
+                }
+            }
+            return;
+        }
         if let Some((session, result)) = self.audio_downloads.take_ready()
             && self.player.status == Status::Loading && self.player.queue().session() == session {
             self.range_recovery = None;
@@ -2113,6 +2226,8 @@ impl Desktop {
     }
 
     fn cancel_audio_request(&mut self) {
+        self.switching_stream = false;
+        self.queued_variant = None;
         self.range_recovery = None;
         self.playback_diagnostics.awaiting_pcm = false;
         if let Some(pending) = self.audio_opening.take() { self.audio_lifecycle.cancel(pending); }
@@ -2171,6 +2286,40 @@ mod audio_download_tests {
     }
 
     #[test]
+    fn stream_switch_preserves_queue_position_and_old_source_on_network_error() {
+        use oryva_platform::catalog::audio_test_fixtures::offline_tone;
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        desktop.play_tracks(vec![Track { id: "original".into(), ..Track::default() },
+            Track { id: "next".into(), ..Track::default() }], 0, "test");
+        desktop.cancel_audio_request();
+        desktop.player.set_status(Status::Paused, None);
+        desktop.player.position_ms = 420.;
+        let session = desktop.player.queue().session();
+        let original = Arc::new(offline_tone());
+        desktop.remote_file = Some(original.clone());
+        for error in ["HTTP 403", "HTTP 429", "timeout"] {
+            let (sender, _) = start(&mut desktop.audio_downloads, session);
+            desktop.switching_stream = true;
+            sender.send(Err(error.into())).unwrap();
+            desktop.poll_audio_download();
+            assert!(!desktop.switching_stream);
+            assert!(Arc::ptr_eq(&original, desktop.remote_file.as_ref().unwrap()));
+            assert_eq!(desktop.player.position_ms, 420.);
+            assert_eq!(desktop.player.queue().session(), session);
+            assert_eq!(desktop.player.queue().current().unwrap().id, "original");
+            assert_eq!(desktop.player.status, Status::Paused);
+        }
+        let (sender, _) = start(&mut desktop.audio_downloads, session);
+        desktop.switching_stream = true;
+        sender.send(Ok(Arc::new(offline_tone()))).unwrap();
+        desktop.poll_audio_download();
+        let opening = desktop.audio_opening.as_ref().unwrap();
+        assert_eq!((opening.session, opening.position_ms, opening.new_history), (session, 420., false));
+        desktop.cancel_audio_request();
+        assert!(!desktop.switching_stream && desktop.audio_opening.is_none());
+    }
+
+    #[test]
     fn upcoming_download_is_adopted_for_current_session() {
         let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
         let track = Track { id: "next".into(), ..Track::default() };
@@ -2189,6 +2338,42 @@ mod audio_download_tests {
         assert_eq!(desktop.audio_loading_percent(), 42);
         sender.send(Err("prefetched result".into())).unwrap();
         assert!(matches!(desktop.audio_downloads.take_ready(), Some((99, Err(message))) if message == "prefetched result"));
+    }
+
+    #[test]
+    #[ignore = "requires a configured output device (CI uses ALSA null)"]
+    fn actual_output_transport_switch_while_paused() {
+        use oryva_platform::catalog::audio_test_fixtures::switchable_tone;
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        desktop.play_tracks(vec![Track { id: "original".into(), duration_ms: 15000., ..Track::default() }], 0, "test");
+        desktop.cancel_audio_request();
+        let (catalog, file, server) = switchable_tone();
+        desktop.catalog = Some(catalog);
+        let session = desktop.player.queue().session();
+        let mut audio = StreamingPlayer::new().unwrap();
+        audio.prepare_audio_file_at(&file, 3200).unwrap();
+        desktop.remote_file = Some(Arc::new(file));
+        desktop.audio = Some(audio);
+        desktop.player.set_status(Status::Paused, None);
+        desktop.player.position_ms = 3200.;
+        let preference = desktop.player.preferences.audio_quality;
+        for expected in ["requested", "current"] {
+            desktop.switch_stream(session, 0);
+            assert!(desktop.switching_stream);
+            let started = Instant::now();
+            while desktop.switching_stream {
+                desktop.accept_ready_audio();
+                assert!(started.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(desktop.stream_choices().next().unwrap().codec, expected);
+            assert_eq!(desktop.player.queue().session(), session);
+            assert_eq!(desktop.player.preferences.audio_quality, preference);
+            assert_eq!(desktop.player.status, Status::Paused);
+            assert_eq!(desktop.player.position_ms, 3200.);
+            assert!(!desktop.audio.as_ref().unwrap().is_playing());
+        }
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 
     #[test]

@@ -136,6 +136,10 @@ pub struct Preferences {
     pub global_shortcuts_enabled: bool,
     pub pause_on_device_change: bool,
     pub crossfade_seconds: u8,
+    pub normalize_volume: bool,
+    pub normalization_level: u8,
+    pub mono_audio: bool,
+    pub channel_balance: i8,
     pub audio_output_id: String,
     pub audio_quality: AudioQuality,
     /// Fullscreen artwork: all effects, balanced, lite, or static blur.
@@ -207,6 +211,10 @@ impl Default for Preferences {
             global_shortcuts_enabled: false,
             pause_on_device_change: true,
             crossfade_seconds: 0,
+            normalize_volume: false,
+            normalization_level: 1,
+            mono_audio: false,
+            channel_balance: 0,
             audio_output_id: String::new(),
             audio_quality: AudioQuality::High,
             fullscreen_visual_quality: 0,
@@ -284,9 +292,27 @@ pub struct ShortcutBinding {
 pub enum AudioQuality {
     Low,
     Standard,
+    #[serde(rename = "320", alias = "320kbps")]
+    Kbps320,
+    Lossless,
     #[default]
     #[serde(other)]
     High,
+}
+
+impl AudioQuality {
+    pub const CACHED: [Self; 4] = [Self::Kbps320, Self::High, Self::Standard, Self::Low];
+}
+
+#[test]
+fn audio_quality_preferences_round_trip() {
+    for (name, expected) in [("low", AudioQuality::Low), ("standard", AudioQuality::Standard),
+        ("high", AudioQuality::High), ("320", AudioQuality::Kbps320), ("lossless", AudioQuality::Lossless)] {
+        let prefs: Preferences = serde_json::from_value(serde_json::json!({"audioQuality": name})).unwrap();
+        assert_eq!(prefs.audio_quality, expected);
+        assert_eq!(serde_json::to_value(prefs).unwrap()["audioQuality"], name);
+    }
+    assert_eq!(serde_json::from_str::<Preferences>("{}").unwrap().audio_quality, AudioQuality::High);
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -693,7 +719,10 @@ mod transport_tests {
         assert_eq!(value["playbackRate"], 1.25);
         assert_eq!(value["reverbLevel"], 0.2);
         assert_eq!(value["crossfadeSeconds"], 15);
-        assert_eq!(serde_json::from_str::<Preferences>("{}").unwrap().crossfade_seconds, 0);
+        let defaults = serde_json::from_str::<Preferences>("{}").unwrap();
+        assert_eq!(defaults.crossfade_seconds, 0);
+        assert!(!defaults.normalize_volume && !defaults.mono_audio);
+        assert_eq!((defaults.normalization_level, defaults.channel_balance), (1, 0));
     }
 
     #[test]

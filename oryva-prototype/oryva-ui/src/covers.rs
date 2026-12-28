@@ -77,7 +77,13 @@ fn larger_artwork(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() { return None; }
     match parsed.host_str()? {
-        "yt3.googleusercontent.com" | "lh3.googleusercontent.com" | "lh3.ggpht.com" => {
+        "yt3.googleusercontent.com" | "lh3.googleusercontent.com" | "lh3.ggpht.com" | "yt3.ggpht.com" => {
+            if let Some((base, size)) = url.rsplit_once("=s") {
+                let suffix = size.trim_start_matches(|c: char| c.is_ascii_digit());
+                let side = size[..size.len() - suffix.len()].parse::<u32>().ok()?;
+                return ((1..1024).contains(&side) && (suffix.is_empty() || suffix.starts_with('-')))
+                    .then(|| format!("{base}=s1024{suffix}"));
+            }
             let (base, size) = url.rsplit_once("=w")?;
             let (width, rest) = size.split_once("-h")?;
             let suffix = rest.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -94,6 +100,8 @@ fn larger_artwork(url: &str) -> Option<String> {
 fn large_art_preserves_crop_options_and_skips_signed_and_nonsquare_urls() {
     let base = "https://yt3.googleusercontent.com/cover";
     assert_eq!(larger_artwork(&format!("{base}=w120-h120-l90-rj")), Some(format!("{base}=w1024-h1024-l90-rj")));
+    assert_eq!(larger_artwork("https://yt3.ggpht.com/channel=s88-c-k"), Some("https://yt3.ggpht.com/channel=s1024-c-k".into()));
+    assert!(larger_artwork(&format!("{base}=s1600-c")).is_none());
     for suffix in ["=w120-h90", "=w120-h120?sig=test", "=w1600-h1600"] {
         assert!(larger_artwork(&format!("{base}{suffix}")).is_none());
     }
@@ -282,7 +290,10 @@ impl CoverCache {
                         let mut decoded = decode(&request, &fetch, None);
                         if decoded.decoded.is_err() && request.refresh.is_none()
                             && let Some(original) = request.fallback.take() {
-                            request.source = CoverSource::Remote(original.clone());
+                            request.source = match request.source {
+                                CoverSource::Banner(_) => CoverSource::Banner(original.clone()),
+                                _ => CoverSource::Remote(original.clone()),
+                            };
                             let entry = request.disk.as_ref().and_then(|cache| cache.lookup_cover(&original));
                             decoded = decode(&request, &fetch, entry.as_ref().map(|e| e.bytes.as_slice()));
                         }
@@ -344,7 +355,7 @@ impl CoverCache {
             } else {
                 let mut source = source();
                 let mut fallback = None;
-                if target >= 256 && !key.blurred && let CoverSource::Remote(url) = &mut source
+                if target >= 256 && !key.blurred && let (CoverSource::Remote(url) | CoverSource::Banner(url)) = &mut source
                     && let Some(large) = larger_artwork(url) {
                     fallback = Some(std::mem::replace(url, large.into()));
                 }
@@ -1003,6 +1014,13 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(cache.poll().unwrap().0, key);
         assert!(cache.pixels(key).is_some());
+        assert_eq!(*calls.lock().unwrap(), ["https://yt3.googleusercontent.com/cover=w1024-h1024", url]);
+        calls.lock().unwrap().clear();
+        let banner = CoverKey { cover: 1, ..key };
+        cache.get_or_request(banner, || CoverSource::Banner(url.into()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cache.poll().unwrap().0, banner);
+        assert_eq!(cache.pixels(banner).unwrap().height(), 120);
         assert_eq!(*calls.lock().unwrap(), ["https://yt3.googleusercontent.com/cover=w1024-h1024", url]);
     }
 

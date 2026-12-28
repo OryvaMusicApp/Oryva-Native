@@ -28,6 +28,7 @@ export { Shell, Theme, Settings, SettingsGroup, SettingsPage, SettingsTab, Setti
 // ---------------------------------------------------------------------------
 
 export struct ArtistSource { title: string, url: string }
+export struct StreamRow { title: string, detail: string, index: int }
 
 export struct CollectionRow {
     artist-origin-id: string,
@@ -232,6 +233,15 @@ export global App {
     in-out property <bool> devices-open;
     in-out property <bool> volume-open;
     callback choose-quality(int);
+    callback inspect-stream();
+    callback switch-stream(int);
+    in property <string> audio-codec;
+    in property <int> audio-kbps;
+    in property <int> average-kbps;
+    in property <int> declared-kbps;
+    in property <int> backend-hz;
+    in property <int> backend-bits;
+    in property <[StreamRow]> stream-choices;
     callback backdrop-tick(bool);
     callback vibe-tick(bool);
     public function volume-wheel(step: float) {
@@ -895,6 +905,59 @@ component PlaylistPanel inherits MenuSurface {
     transform-scale-x: 0.95 + 0.05 * self.opacity;
     transform-scale-y: self.transform-scale-x;
     states [ mobile when Shell.mobile: { background: Theme.elevated; backdrop-blur: 0px; } ]
+}
+
+component DeletePlaylistContent inherits VerticalLayout {
+    in property <string> title;
+    in property <string> provider;
+    in property <int> fallback-slot;
+    in property <int> cover-slot;
+    in property <[int]> artwork;
+    in property <bool> editable;
+    callback cancel();
+    callback confirm();
+    spacing: 18px;
+    HorizontalLayout {
+        spacing: 14px;
+        PlaylistArtwork {
+            width: 68px; height: 68px; border-radius: 12px;
+            custom: root.cover-slot; slots: root.artwork;
+            provider: root.provider; fallback-slot: root.fallback-slot;
+        }
+        VerticalLayout {
+            alignment: center; spacing: 5px;
+            Text {
+                text: Language.t("Delete playlist?"); font-size: 18px; font-weight: 700;
+                color: Theme.foreground; wrap: word-wrap;
+            }
+            Text {
+                text: root.title; font-size: 15px; font-weight: 500; color: Theme.secondary;
+                overflow: elide; min-width: 0px;
+            }
+        }
+    }
+    Text {
+        text: Language.t("This playlist will be permanently deleted.");
+        color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        SettingButton {
+            height: 48px; corner-radius: 13px; horizontal-stretch: 1;
+            label: Language.t("Cancel"); font-size: 15px; font-weight: 600;
+            text-color: Theme.foreground;
+            background: Theme.ink.with-alpha(self.hovered ? 0.15 : 0.09);
+            clicked => { root.cancel(); }
+        }
+        SettingButton {
+            height: 48px; corner-radius: 13px; horizontal-stretch: 1;
+            label: Language.t("Delete"); font-size: 15px; font-weight: 600;
+            icon: @image-url("icons/trash.svg"); icon-size: 17px; centered-icon: true;
+            icon-tint: white; text-color: white; background: self.hovered ? #b91d36 : #cd2340;
+            enabled: root.editable && !Auth.busy && !App.pin-busy && !Auth.locked;
+            clicked => { root.confirm(); }
+        }
+    }
 }
 
 component LiftedArtwork inherits PlaylistArtwork {
@@ -4126,6 +4189,12 @@ component PlayerActions inherits VerticalLayout {
         }
     }
     Rectangle { height: 6px; }
+    if App.audio-codec != "": PlayerActionItem {
+        text: Language.t("Sound quality") + " · " + (App.audio-kbps > 0
+            ? App.audio-kbps + " " + Language.t("kbps") : App.audio-codec);
+        icon: @image-url("icons/headphones.svg");
+        clicked => { App.inspect-stream(); root.audio(2); }
+    }
     PlayerActionItem {
         text: Language.t("Comments"); icon: @image-url("icons/player-comments.svg");
         enabled: Comments.supported;
@@ -4330,6 +4399,72 @@ component PlayerDetails inherits Rectangle {
     }
 }
 
+component StreamChoices inherits VerticalLayout {
+    callback dismiss();
+    for row[i] in App.stream-choices: MenuItem {
+        text: row.title; description: row.detail; checked: i > 0 && row.index < 0;
+        row-height: 52px;
+        clicked => { if row.index >= 0 { App.switch-stream(row.index); } root.dismiss(); }
+    }
+    Text {
+        height: 24px; horizontal-alignment: center; vertical-alignment: center;
+        color: Theme.secondary; font-size: 11px; overflow: elide;
+        text: (App.declared-kbps > 0 ? App.declared-kbps + " " + Language.t("kbps") + " · " : "")
+            + (App.average-kbps > 0 ? "Ø " + App.average-kbps + " " + Language.t("kbps") + " · " : "")
+            + "PCM f32" + (App.backend-hz > 0 ? " → " + App.backend-hz + " Hz / " + App.backend-bits + " " + Language.t("bit") : "");
+    }
+}
+
+component StreamBadge inherits Rectangle {
+    private property <int> track: App.now-index;
+    changed track => { if formats.is-open { formats.close(); } }
+    width: 72px; height: 32px;
+    visible: App.audio-codec != "";
+    accessible-role: button;
+    accessible-label: Language.t("Sound quality") + ": " + caption.text;
+    accessible-action-default => { root.open(); }
+    function open() { App.inspect-stream(); formats.show(); }
+    Rectangle {
+        height: 22px; border-radius: 7px;
+        background: hit.has-hover || keys.has-focus ? Theme.hover : Theme.elevated;
+        animate background { duration: App.reduced-motion ? 0ms : 120ms; }
+        caption := Text {
+            text: App.audio-kbps == 0 ? App.audio-codec : App.audio-kbps + " " + Language.t("kbps");
+            color: Theme.foreground; font-size: 11px; font-weight: 600;
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+        }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.open(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.open(); } }
+    formats := LibraryPopup {
+        dropdown: true; align-left: true;
+        origin: root.absolute-position; button: root.absolute-position;
+        trigger-width: root.width; trigger-height: root.height;
+        panel-width: min(364px, Shell.window-width - 24px);
+        inset: 8px;
+        VerticalLayout {
+            Rectangle {
+                height: 46px;
+                Text {
+                    x: 9px; text: Language.t("Sound quality"); color: Theme.foreground;
+                    font-size: 16px; font-weight: 600; vertical-alignment: center;
+                }
+                Rectangle {
+                    x: 9px; width: parent.width - 18px; y: parent.height - 1px;
+                    height: 1px; background: Theme.ink.with-alpha(0.15);
+                }
+            }
+            Rectangle { height: 8px; }
+            StreamChoices { dismiss => { formats.dismiss(); } }
+        }
+    }
+}
+
 component FullscreenPlayer inherits Rectangle {
     out property <length> footer: Shell.mobile ? clamp(self.height - 334px, 44px, 108px) : 0px;
     private property <float> fade-progress: self.details-reveal * self.details-reveal * (3 - 2 * self.details-reveal);
@@ -4344,6 +4479,9 @@ component FullscreenPlayer inherits Rectangle {
     changed details-reveal => { if self.details-reveal == 0 { self.details-at-top = true; } }
     private property <bool> menu-visible: player-actions.is-open;
     out property <int> audio-page;
+    private property <bool> showing-formats;
+    private property <int> stream-track: App.now-index;
+    changed stream-track => { if self.audio-page == 2 { self.audio-page = 0; } }
     private property <bool> switch-after-menu;
     changed menu-visible => {
         App.player-menu = self.menu-visible;
@@ -4961,11 +5099,11 @@ component FullscreenPlayer inherits Rectangle {
             height: actions.preferred-height * (1 - abs(self.slide))
                 + max(0, -self.slide) * equalizer.height + max(0, self.slide) * speed.height;
             strip := Rectangle {
-                width: 3 * pager.stride; y: 0px; x: -(1 + root.audio-page) * pager.stride;
+                width: 3 * pager.stride; y: 0px; x: -(1 + min(1, root.audio-page)) * pager.stride;
                 animate x { duration: App.reduced-motion ? 0ms : 300ms; easing: cubic-bezier(0.35, 0, 0.2, 1); }
                 actions := PlayerActions {
                     x: pager.stride; y: 0px; width: pager.width;
-                    audio(side) => { root.audio-page = side; }
+                    audio(side) => { root.showing-formats = side == 2; root.audio-page = side; }
                     switch-view => { root.switch-after-menu = true; }
                     dismiss => { player-actions.dismiss(); }
                 }
@@ -4978,14 +5116,25 @@ component FullscreenPlayer inherits Rectangle {
                 speed := VerticalLayout {
                     x: 2 * pager.stride; y: 0px;
                     width: pager.width; height: self.preferred-height; spacing: 4px;
-                    AudioBack { back => { root.audio-page = 0; } }
-                    PlaybackRatePanel {}
+                    AudioBack {
+                        back => { root.audio-page = 0; }
+                        if root.showing-formats: Text {
+                            x: 48px; width: parent.width - 52px; height: parent.height;
+                            text: Language.t("Sound quality"); color: Theme.foreground;
+                            vertical-alignment: center; font-size: 16px; font-weight: 600; overflow: elide;
+                        }
+                    }
+                    if root.showing-formats: StreamChoices { dismiss => { player-actions.dismiss(); } }
+                    if !root.showing-formats: PlaybackRatePanel {}
                 }
             }
         }
     }
     if App.quality-open || root.provider-reveal > 0: TouchArea {
         clicked => { App.quality-open = false; App.lyrics-picker = false; }
+    }
+    if !Shell.mobile: StreamBadge {
+        x: max(4px, toolbar.x - self.width - 8px); y: toolbar.y + toolbar.height + 4px;
     }
     toolbar := Rectangle {
         visible: !Shell.mobile || (root.lyrics-reveal > 0 && root.show-provider);
@@ -7672,7 +7821,7 @@ component LibraryIndex inherits Rectangle {
         z: 3; x: parent.width - 68px; y: parent.height - 64px - Shell.dock-space;
         width: 44px; height: 44px; radius: 14px; icon-size: 22px;
         icon: @image-url("icons/add.svg"); primary: true; label: Language.t("Create playlist");
-        enabled: App.catalog-enabled && !Auth.busy;
+        enabled: App.catalog-enabled;
         clicked => { App.nav(7); }
     }
     if root.entries.length == 0: VerticalLayout {
@@ -9297,7 +9446,7 @@ component OryvaMiniPlayer inherits Rectangle {
     track-info := VerticalLayout {
         // Desktop MiniPlayer keeps the text and cover fixed on track changes.
         x: 72px; y: 0.5px; height: parent.height;
-        width: min(144px, max(0px, title.natural-width, artist.natural-width + badges));
+        width: min(144px, App.audio-codec == "" ? 144px : max(0px, root.width / 2 - 270px), max(0px, title.natural-width, artist.natural-width + badges));
         property <length> badges: App.now-explicit ? 19px : 0px;
         spacing: 4px; alignment: center;
         title := PlayerTitle { mini: true; height: 18px; }
@@ -9323,6 +9472,7 @@ component OryvaMiniPlayer inherits Rectangle {
         disabled-opacity: 1;
         clicked => { root.close-popovers(); App.toggle-like(App.now-index); }
     }
+    StreamBadge { x: parent.width / 2 - 140px; y: 16px; }
     Rectangle {
         x: (parent.width - self.width) / 2; y: 15px; width: 110px; height: 34px;
         TouchArea {}
@@ -9657,9 +9807,13 @@ export component MainWindow inherits Window {
     in-out property <int> draft-revision;
     in-out property <image> draft-art;
     property <bool> draft-open: App.creating-playlist && !Auth.locked;
+    property <bool> draft-submitted;
+    property <bool> draft-saving: self.draft-submitted && Auth.busy;
+    changed draft-saving => { if !self.draft-saving { self.draft-submitted = false; } }
     changed draft-open => {
         root.draft-revision += 1;
         if !self.draft-open {
+            self.draft-submitted = false;
             if Settings.import-from-link && Settings.import-ready && !Settings.import-saving && !Settings.import-retry {
                 Settings.cancel-import();
             }
@@ -9914,7 +10068,7 @@ export component MainWindow inherits Window {
             }
             if App.creating-playlist {
                 if event.text == Key.Escape || (root.mobile && event.text == Key.Back) {
-                    if !Auth.busy { App.creating-playlist = false; }
+                    if !root.draft-saving { App.creating-playlist = false; }
                     return accept;
                 }
                 return reject;
@@ -11260,14 +11414,20 @@ export component MainWindow inherits Window {
         draft-layer := Rectangle {
             z: 8;
             property <float> progress: root.draft-open ? 1 : 0;
-            animate progress { duration: root.draft-open ? 280ms : 140ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate progress { duration: root.mobile ? 0ms : root.draft-open ? 280ms : 140ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
             visible: self.progress > 0 && !Auth.locked;
-            DialogBackdrop { origin: shortcuts.absolute-position; progress: draft-layer.progress; }
-            TouchArea { clicked => { if !Auth.busy { App.creating-playlist = false; } } }
+            DialogBackdrop { origin: shortcuts.absolute-position; progress: draft-layer.progress; backdrop-blur: root.mobile ? 0px : 4px * self.progress; }
+            TouchArea { clicked => { if !root.draft-saving { App.creating-playlist = false; } } }
             if draft-layer.progress > 0: draft := Rectangle {
                 property <bool> importing: !Auth.enabled || (!self.pending && (self.import-active || (self.submitted && Settings.import-complete)));
                 property <bool> pending: App.playlist-picker-track >= 0 || App.picking-selection;
                 property <bool> valid: App.has-query(title-field.text) && !root.choosing-art && !Auth.busy && Auth.enabled;
+                function save() {
+                    if self.valid {
+                        root.save-playlist-title(title-field.text, description.text);
+                        root.draft-submitted = Auth.busy;
+                    }
+                }
                 width: min(440px, parent.width - 32px);
                 property <bool> submitted;
                 init => { if self.import-active { self.submitted = true; } }
@@ -11285,12 +11445,12 @@ export component MainWindow inherits Window {
                 transform-scale-y: self.transform-scale-x;
                 opacity: draft-layer.progress;
                 border-radius: 20px; border-width: 1px; border-color: Theme.border;
-                background: draft.importing ? Theme.elevated : Theme.elevated.transparentize(0.1); backdrop-blur: 24px;
-                drop-shadow-blur: 80px; drop-shadow-color: #0006; drop-shadow-offset-y: 24px;
+                background: root.mobile || draft.importing ? Theme.elevated : Theme.elevated.transparentize(0.1); backdrop-blur: root.mobile ? 0px : 24px;
+                drop-shadow-blur: root.mobile ? 0px : 80px; drop-shadow-color: root.mobile ? transparent : #0006; drop-shadow-offset-y: 24px;
                 TouchArea {}
                 if !draft.confirming: Text { x: 20px; y: draft.importing ? 21px : 18px; height: 22px; text: Language.t(draft.importing ? "Import" : "Create playlist"); font-size: 18px; font-weight: 500; color: Theme.foreground; }
                 if !draft.confirming: Text { x: 20px; y: draft.importing ? 47px : 42px; height: draft.importing ? 40px : 17px; width: parent.width - 70px; wrap: word-wrap; overflow: elide; text: Language.t(draft.importing ? "Paste a link from YouTube, SoundCloud, Spotify, Deezer, Apple Music or Yandex Music" : draft.pending ? "Add to playlist" : "Create a brand new empty playlist"); font-size: 13px; color: draft.importing ? Theme.secondary : Theme.tertiary; }
-                if !draft.confirming: ChromeButton { x: parent.width - 52px; y: 16px; width: 32px; height: 32px; label: Language.t("Close"); icon: @image-url("icons/close.svg"); enabled: !Auth.busy; clicked => { App.creating-playlist = false; } }
+                if !draft.confirming: ChromeButton { x: parent.width - 52px; y: 16px; width: 32px; height: 32px; label: Language.t("Close"); icon: @image-url("icons/close.svg"); enabled: !root.draft-saving; clicked => { App.creating-playlist = false; } }
                 if !draft.pending && !draft.confirming: Rectangle {
                     x: 20px; y: draft.importing ? 101px : 73px; width: parent.width - 40px; height: 38px; border-radius: 12px; background: draft.importing ? Theme.hover : Theme.surface;
                     Rectangle {
@@ -11326,11 +11486,11 @@ export component MainWindow inherits Window {
                         }
                     }
                     title-field := FormInput {
-                        x: 0px; y: 96px; width: parent.width; height: 44px; enabled: !Auth.busy;
+                        x: 0px; y: 96px; width: parent.width; height: 44px; enabled: !root.draft-saving;
                         limit: 50; trailing: 46px;
                         placeholder-text: Language.t("Playlist name");
                         init => { if !draft.importing { self.focus(); } }
-                        accepted => { if draft.valid { root.save-playlist-title(self.text, description.text); } }
+                        accepted => { draft.save(); }
                         Text { x: parent.width - 60px; width: 46px; horizontal-alignment: right; vertical-alignment: center; text: App.utf16-length(title-field.text) + "/50"; font-size: 11px; color: Theme.tertiary; }
                     }
                     Rectangle {
@@ -11348,7 +11508,7 @@ export component MainWindow inherits Window {
                             content-width: self.visible-width; content-height: max(self.visible-height, description.preferred-height);
                             description := TextInput {
                                 x: 0px; y: 0px; width: parent.visible-width; height: parent.content-height;
-                                enabled: !Auth.busy; single-line: false; wrap: word-wrap; page-height: parent.visible-height;
+                                enabled: !root.draft-saving; single-line: false; wrap: word-wrap; page-height: parent.visible-height;
                                 font-size: 14px; color: Theme.foreground; accessible-label: Language.t("Description (optional)");
                                 edited => { self.text = App.limit-text(self.text, 300); }
                                 cursor-position-changed(point) => {
@@ -11427,8 +11587,8 @@ export component MainWindow inherits Window {
                 Text { x: 20px; y: parent.height - 70px; width: parent.width - 40px; height: 22px; text: Language.t(Auth.message); color: Theme.secondary; font-size: 12px; overflow: elide; }
                 if !draft.importing: AccountButton {
                     x: parent.width - self.width - 20px; y: parent.height - 48px; width: 160px; height: 32px; primary: true;
-                    label: Language.t(Auth.busy ? "Creating playlist…" : "Create playlist"); enabled: draft.valid;
-                    clicked => { root.save-playlist-title(title-field.text, description.text); }
+                    label: Language.t(root.draft-saving ? "Creating playlist…" : "Create playlist"); enabled: draft.valid;
+                    clicked => { draft.save(); }
                 }
                 if draft.importing && draft.import-active: HorizontalLayout {
                     x: 20px; y: parent.height - 54px; width: parent.width - 40px; height: 38px; spacing: 8px;
@@ -11653,20 +11813,15 @@ export component MainWindow inherits Window {
                 reveal: self.entered ? 1 : 0;
                 animate reveal { duration: App.reduced-motion ? 0ms : 210ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                 Timer { interval: 16ms; running: !confirmation.entered; triggered => { confirmation.entered = true; } }
-                width: min(420px, parent.width - 28px); height: 164px; background: Theme.elevated; border-radius: 14px;
+                width: min(400px, parent.width - 28px); height: deletion.preferred-height;
+                background: Theme.elevated; border-radius: 22px;
                 TouchArea {}
-                VerticalLayout {
-                    padding: 20px; spacing: 10px;
-                    Text { text: root.playlist-title; overflow: elide; font-weight: 700; font-size: 18px; color: Theme.foreground; }
-                    Text { text: Language.t("This playlist will be permanently deleted."); wrap: word-wrap; color: Theme.secondary; }
-                    HorizontalLayout {
-                        spacing: 8px; height: 34px;
-                        Button { text: Language.t("Cancel"); clicked => { App.deleting-playlist = false; } }
-                        Button {
-                            text: Language.t("Delete"); enabled: root.playlist-editable && !Auth.busy && !App.pin-busy;
-                            clicked => { App.deleting-playlist = false; root.delete-playlist(); }
-                        }
-                    }
+                deletion := DeletePlaylistContent {
+                    padding: 20px; title: root.playlist-title; editable: root.playlist-editable;
+                    provider: root.playlist-pin.provider; fallback-slot: root.playlist-pin.fallback-slot;
+                    cover-slot: root.playlist-cover-slot; artwork: root.playlist-artwork;
+                    cancel => { App.deleting-playlist = false; shortcuts.focus(); }
+                    confirm => { App.deleting-playlist = false; shortcuts.focus(); root.delete-playlist(); }
                 }
             }
         }
@@ -11699,6 +11854,7 @@ export component MainWindow inherits Window {
                     && App.library-context-entry.kind >= 1 && App.library-context-entry.kind <= 5;
                 property <bool> regular: self.can-pin && App.library-context-entry.kind <= 4;
                 property <bool> confirming;
+                property <bool> deleting: self.confirming && App.library-context-entry.kind == 4;
                 width: self.confirming ? min(390px, parent.width - 32px) : root.mobile ? min(268px, parent.width - 32px) : self.regular ? 294px : 184px;
                 height: library-actions.preferred-height;
                 x: root.mobile || self.confirming ? (parent.width - self.width) / 2 : clamp(App.library-context-x, 8px, max(8px, parent.width - self.width - 8px));
@@ -11738,23 +11894,33 @@ export component MainWindow inherits Window {
                             App.pin-collection(entry);
                         }
                     }
-                    if library-menu.confirming: Text {
+                    if library-menu.deleting: DeletePlaylistContent {
+                        title: App.library-context-entry.title; editable: library-menu.regular;
+                        provider: App.library-context-entry.provider; fallback-slot: App.library-context-entry.fallback-slot;
+                        cover-slot: App.library-context-entry.cover-slot; artwork: App.library-context-entry.artwork;
+                        cancel => { App.library-context-open = false; shortcuts.focus(); }
+                        confirm => {
+                            let entry = App.library-context-entry;
+                            App.library-context-open = false; shortcuts.focus();
+                            App.update-library(entry, false);
+                        }
+                    }
+                    if library-menu.confirming && !library-menu.deleting: Text {
                         text: App.library-context-entry.title; color: Theme.foreground;
                         font-size: 17px; font-weight: 600; overflow: elide; height: 25px;
                     }
-                    if library-menu.confirming: Text {
-                        text: Language.t(App.library-context-entry.kind == 4
-                            ? "This playlist will be permanently deleted." : "This item will be removed from your library.");
+                    if library-menu.confirming && !library-menu.deleting: Text {
+                        text: Language.t("This item will be removed from your library.");
                         wrap: word-wrap; color: Theme.secondary; font-size: 13px;
                     }
-                    if library-menu.confirming: HorizontalLayout {
+                    if library-menu.confirming && !library-menu.deleting: HorizontalLayout {
                         padding-top: 8px; spacing: 8px;
                         AccountButton {
                             label: Language.t("Cancel");
                             clicked => { App.library-context-open = false; shortcuts.focus(); }
                         }
                         AccountButton {
-                            label: Language.t(App.library-context-entry.kind == 4 ? "Delete" : "Remove");
+                            label: Language.t("Remove");
                             background: #c62837; enabled: !Auth.busy && !App.pin-busy;
                             clicked => {
                                 let entry = App.library-context-entry;
