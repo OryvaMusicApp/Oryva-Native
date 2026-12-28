@@ -2389,6 +2389,13 @@ pub(super) fn player_credits(track: &Track) -> Vec<CollectionRow> {
     rows
 }
 
+pub(super) fn playback_credits(track: &Track, stored: Option<&Track>) -> Vec<CollectionRow> {
+    let queued = player_credits(track);
+    let Some(stored) = stored.filter(|s| s.id == track.id) else { return queued };
+    let catalog = player_credits(stored);
+    if catalog.len() > queued.len() { catalog } else { queued }
+}
+
 pub(super) fn card_credits(track: &Track) -> ModelRc<CollectionRow> {
     if let Some(artists) = track.artist_list.as_ref().filter(|list| !list.is_empty()) {
         if artists.len() == 1 {
@@ -2403,6 +2410,29 @@ pub(super) fn card_credits(track: &Track) -> ModelRc<CollectionRow> {
     let rows = player_credits(track);
     if rows.len() < 2 { return Default::default(); }
     ModelRc::new(VecModel::from(rows))
+}
+
+#[test]
+fn remixer_keeps_own_id_alongside_original_performers() {
+    let track = Track {
+        id: "fixture:remix".into(),
+        artists: "Алла Пугачёва, Atomic Heart".into(),
+        artist_id: Some("UC-remixer".into()),
+        artist_list: Some(vec![oryva_core::client_track::ArtistCredit {
+            name: "Geoffplaysguitar".into(), id: Some("UC-remixer".into()),
+        }]),
+        ..Default::default()
+    };
+    let credits = player_credits(&track);
+    assert_eq!(credits.iter().map(|r| (r.title.as_str(), r.id.as_str())).collect::<Vec<_>>(),
+        [("Алла Пугачёва", ""), ("Atomic Heart", ""), ("Geoffplaysguitar", "UC-remixer")]);
+    assert_eq!(card_credits(&track).row_count(), 3);
+    let mut queued = track.clone();
+    queued.artists = "Geoffplaysguitar".into();
+    assert_eq!(playback_credits(&queued, Some(&track)).len(), 3);
+    assert_eq!(playback_credits(&track, Some(&queued)).len(), 3);
+    queued.id = "fixture:other".into();
+    assert_eq!(playback_credits(&queued, Some(&track)).len(), 1);
 }
 
 #[test]

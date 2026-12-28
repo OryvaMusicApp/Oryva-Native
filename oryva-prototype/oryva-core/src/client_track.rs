@@ -80,7 +80,13 @@ impl Track {
             credits.push(ArtistCredit { id, name: part.into() });
         }
         if credits.len() < 2 { return; }
-        if !name.is_empty() && !name.contains(',') && !credits.iter().any(|c| c.name.to_lowercase() == name.to_lowercase()) { return; }
+        if !name.is_empty() && !name.contains(',') && !credits.iter().any(|c| c.name.to_lowercase() == name.to_lowercase()) {
+            // A remix can list the original performers in the byline and only the remixer by ID.
+            credits.push(ArtistCredit {
+                name: name.into(),
+                id: first.and_then(|a| a.id.clone()).or_else(|| self.artist_id.clone()),
+            });
+        }
         self.artist_id.clone_from(&credits[0].id);
         self.artists = credits.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
         self.artist_list = Some(credits);

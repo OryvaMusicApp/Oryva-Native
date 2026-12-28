@@ -244,6 +244,7 @@ struct State {
     mixes: Vec<home::MixCard>,
     has_server_mixes: bool,
     shown_index: Option<usize>,
+    credits_dirty: bool,
     mirror: Option<connect::Mirror>,
     remote_notice_until: Option<Instant>,
     effects_view: effects::ViewCache,
@@ -712,6 +713,9 @@ impl State {
             track.separate_artists();
             if let Some(&index) = self.remote_indices.get(&track.id) {
                 let old = &self.remote_tracks[&index];
+                if self.shown_index == Some(index) && (track.artist_list != old.artist_list || track.artists != old.artists) {
+                    self.credits_dirty = true;
+                }
                 if track.id.starts_with("local:") {
                     if track.liked_at.is_none() { track.liked_at = old.liked_at.clone(); }
                     if old.cover_url != track.cover_url {
@@ -721,7 +725,11 @@ impl State {
                     self.remote_tracks.insert(index, track);
                 } else if track.liked_at.is_some() {
                     if track.music_video_type.is_none() { track.music_video_type.clone_from(&old.music_video_type); }
-                    if track.artist_list.is_none() { track.artist_list.clone_from(&old.artist_list); }
+                    if old.artist_list.as_ref().map_or(0, Vec::len) > track.artist_list.as_ref().map_or(0, Vec::len) {
+                        track.artist_list.clone_from(&old.artist_list);
+                        track.artist_id.clone_from(&old.artist_id);
+                        track.artists.clone_from(&old.artists);
+                    }
                     if track.album.is_none() { track.album.clone_from(&old.album); }
                     if track.release_date.is_none() { track.release_date.clone_from(&old.release_date); }
                     if track.cover_url.is_empty() { track.cover_url.clone_from(&old.cover_url); }
@@ -1759,6 +1767,7 @@ fn run_ui(
         mixes,
         has_server_mixes: false,
         shown_index: None,
+        credits_dirty: false,
         mirror: None,
         remote_notice_until: None,
         effects_view: effects::ViewCache::default(),
@@ -2288,8 +2297,12 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_now_index(index.map_or(-1, |index| index as i32));
         let stored = index.and_then(|i| state.track(i)).cloned();
         state.collections.releases.select(ui, current, stored.as_ref());
-        app.set_now_artists(current.map_or("", |track| track.artists.as_str()).into());
-        let mut credits = current.map(collections::player_credits).unwrap_or_default();
+    }
+    if artwork_changed || state.credits_dirty {
+        state.credits_dirty = false;
+        let stored = index.filter(|_| remote.is_none()).and_then(|i| state.track(i));
+        let mut credits = current.map(|t| collections::playback_credits(t, stored)).unwrap_or_default();
+        app.set_now_artists(credits.iter().map(|c| c.title.as_str()).collect::<Vec<_>>().join(", ").into());
         for credit in &mut credits {
             if !credit.id.is_empty() && let Some(artist) = state.saved_artists.iter().cloned()
                 .chain(app.get_search_collections().iter()).find(|row| row.kind == collections::ARTIST && row.id == credit.id && row.cover_slot > 0) {
@@ -2300,6 +2313,8 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         let n = credits.len().min(3);
         state.collections.load_portraits(catalog, state.covers.disk.as_ref(), &mut credits[..n], ui.global::<Language>().get_selected() as usize);
         app.set_now_credits(ModelRc::new(VecModel::from(credits)));
+    }
+    if artwork_changed {
         app.set_now_explicit(current.is_some_and(|track| track.explicit == Some(true)));
         app.set_now_origin(current.map_or(TrackOrigin::Unmarked, |track| track_origin(&track.id)));
         app.set_now_liked(current.is_some_and(|track| if state.liked_indices.is_some() {
