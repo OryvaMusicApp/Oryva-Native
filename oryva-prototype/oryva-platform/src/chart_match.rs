@@ -113,6 +113,14 @@ pub fn artist_name_matches(left: &str, right: &str) -> bool {
     let b = normalize(right);
     if a.is_empty() || b.is_empty() { return false; }
     if a == b || a.replace(' ', "") == b.replace(' ', "") { return true; }
+    if artist_aliases(&a).contains(&b.as_str()) { return true; }
+    let a = romanized(left);
+    let b = romanized(right);
+    // Transliteration is used for exact words only, not substring guesses.
+    !a.is_empty() && a == b
+}
+
+pub(crate) fn artist_aliases(normalized: &str) -> &'static [&'static str] {
     // Same aliases used by the Electron matcher, without partial substring
     // matching which can turn a tribute performer into the original artist.
     const ALIASES: &[&[&str]] = &[
@@ -131,11 +139,7 @@ pub fn artist_name_matches(left: &str, right: &str) -> bool {
         &["даня милохин","danya milohin"], &["христина соловій","khrystyna soloviy"],
         &["тоня матвієнко","тоня матвиенко","tonya matvienko","tonya matviienko","антонина петровна матвиенко"],
     ];
-    if ALIASES.iter().any(|names| names.contains(&a.as_str()) && names.contains(&b.as_str())) { return true; }
-    let a = romanized(left);
-    let b = romanized(right);
-    // Transliteration is used for exact words only, not substring guesses.
-    !a.is_empty() && a == b
+    ALIASES.iter().copied().find(|names| names.contains(&normalized)).unwrap_or_default()
 }
 
 pub fn release_key(title: &str) -> String {

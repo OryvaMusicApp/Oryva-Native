@@ -258,6 +258,8 @@ struct ArtistInfo {
     discography: Option<ArtistCatalog>,
     verified: bool,
     releases: [Vec<ArtistRelease>; 2],
+    #[serde(default)]
+    confirmed_releases: Vec<ArtistRelease>,
     fallback: String,
     warning: String,
 }
@@ -608,7 +610,7 @@ fn release_rows(state: &mut State, mut releases: Vec<ArtistRelease>, seen: &mut 
             Some("single") => Some(crate::locale::lookup(language, "Single").to_owned()),
             _ => None,
         };
-        let count = r.total_tracks.or(r.track_count).filter(|n| *n > 1.)
+        let count = r.total_tracks.or(r.track_count).filter(|n| *n > 1. && !r.id.starts_with("apple-release:"))
             .map(|n| crate::locale::media_count(language, n as i32, true).to_string());
         let subtitle = [kind, year, count].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let mut tile = row(ALBUM, &r.id, &r.title, &subtitle, "");
@@ -1075,7 +1077,7 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
         .and_then(|owner| crate::desktop::profile_dir().ok().map(|dir|
             oryva_platform::artwork_cache::ArtworkCache::library(&dir, owner)));
     std::thread::spawn(move || {
-        let key = if target_kind == ARTIST { format!("artist-v7:{target_id}:{title}") }
+        let key = if target_kind == ARTIST { format!("artist-v8:{target_id}:{title}") }
             else { format!("collection:{target_kind}:{target_id}") };
         if let Some(bytes) = cache.as_ref().and_then(|disk| disk.read(&key, std::time::Duration::from_secs(180)))
             && let Ok(collection) = serde_json::from_slice::<Collection>(&bytes)
@@ -1237,11 +1239,13 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
                         .filter_map(|t| reference.rank(t).map(|rank| (rank, t.cover_url.clone())))
                         .min_by_key(|(rank, _)| *rank).map(|(_, url)| url).unwrap_or_default();
                 }
+                page.artist.confirmed_releases = catalog.confirmed_releases(&reference);
                 page.artist.discography = Some(reference);
             }
         }
         if let (Some(disk), Ok(collection)) = (cache, &result)
             && collection.artist.warning.is_empty() && !collection.tracks.is_empty()
+            && !collection.tracks.iter().any(|t| t.catalog_unavailable == Some(true))
             && let Ok(bytes) = serde_json::to_vec(collection)
         {
             let _ = disk.store_if_changed(&key, &bytes);
@@ -1812,7 +1816,11 @@ fn set_tracks(ui: &MainWindow, state: &mut State, indices: Vec<usize>, artist_ti
                 crate::downloads::QUALITIES.into_iter().any(|q| files.contains(&t.id, q)))).collect()));
         }
     }
-    app.set_detail_tracks(model(indices.iter().map(|&index| state.track_row(index)).collect()));
+    app.set_detail_tracks(model(indices.iter().map(|&index| {
+        let mut row = state.track_row(index);
+        if state.track(index).is_some_and(|t| t.catalog_unavailable == Some(true)) { row.index = -1; }
+        row
+    }).collect()));
     state.collections.indices = indices;
     filter_detail(ui, state);
 }
@@ -1847,7 +1855,7 @@ fn filter_detail(ui: &MainWindow, state: &mut State) {
     let mut first = -1;
     for &pos in &order {
         let Some(t) = track(pos).filter(|t| query.matches(t)) else { continue };
-        if first < 0 && t.only_on_device.is_none() { first = pos as i32; }
+        if first < 0 && t.only_on_device.is_none() && t.catalog_unavailable != Some(true) { first = pos as i32; }
         matches.push(pos as i32);
         if query.is_active() { marks.push(query.marks(t)); }
     }
@@ -1878,10 +1886,12 @@ fn collection_action(ui: &MainWindow, state: &mut State, action: CollectionActio
     };
     if context.is_empty() || rows.row_count() == 0 { return; }
     let indices: Vec<_> = if app.get_page() == 9 {
-        state.collections.ordered_indices(|_| true).collect()
+        state.collections.ordered_indices(|_| true)
+            .filter(|&i| state.track(i).is_some_and(|t| t.catalog_unavailable != Some(true))).collect()
     } else {
         rows.iter().filter_map(|row| usize::try_from(row.index).ok()).collect()
     };
+    if indices.is_empty() { return; }
     match action {
         CollectionAction::Play if state.mirror.is_none() && state.desktop.player.queue().context() == Some(context.as_str()) => {
             state.desktop.toggle();
@@ -2123,7 +2133,7 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
             state.collections.current = Some(target.clone());
             app.set_detail_pinned(is_pinned(state, &target));
             update_saved_status(ui, state);
-            if target.kind == ARTIST && ui.get_mobile() {
+            if target.kind == ARTIST {
                 let (bio, sources) = artist_bio(&collection.description);
                 app.set_detail_description(bio.into());
                 app.set_artist_sources(ModelRc::new(VecModel::from(sources)));
@@ -2131,7 +2141,9 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
                 app.set_detail_description(collection.description.into());
             }
             app.set_detail_ready(true);
-            app.set_detail_status(if collection.tracks.is_empty() { "No results found" } else { "" }.into());
+            app.set_detail_status(if collection.tracks.is_empty() { "No results found" }
+                else if collection.tracks.iter().all(|t| t.catalog_unavailable == Some(true)) { "No playable tracks" }
+                else { "" }.into());
             let artist_titles = if target.kind == ARTIST {
                 collection.tracks.iter().map(|t| t.title.as_str().into()).collect::<Vec<_>>()
             } else { Vec::new() };
@@ -2139,6 +2151,8 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
             set_tracks(ui, state, indices, &artist_titles);
             let mut rows = search_rows(state, collection.related);
             if target.kind == ARTIST {
+                // The initial tracks can omit entire releases from the matched Apple artist.
+                ArtistCatalog::merge_releases(&mut collection.artist.releases, collection.artist.confirmed_releases);
                 let [albums, singles] = collection.artist.releases;
                 let mut seen = HashSet::new();
                 let language = ui.global::<crate::Language>().get_selected() as usize;
@@ -2156,7 +2170,7 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
     }
 }
 
-// Keep attribution accessible separately from the mobile artist introduction.
+// Keep attribution accessible separately from the artist introduction.
 fn source_url(token: &str) -> Option<url::Url> {
     if token.trim_end_matches([')', ']', '>', ',', ';']).ends_with("...")
         || token.contains('…') { return None; }
@@ -2793,7 +2807,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let mut tracks = Vec::new();
             for &pos in &state.collections.order {
                 let index = state.collections.indices[pos];
-                let Some(track) = state.track(index).filter(|t| t.only_on_device.is_none()) else { continue };
+                let Some(track) = state.track(index).filter(|t| t.only_on_device.is_none() && t.catalog_unavailable != Some(true)) else { continue };
                 let row = if target.kind == ARTIST { rows.row_data(pos) } else { None };
                 if pos == position as usize { start = Some(tracks.len()); }
                 tracks.push(playback_track(track, index, row));

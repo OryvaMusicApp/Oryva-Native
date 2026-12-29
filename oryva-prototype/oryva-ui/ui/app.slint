@@ -4,7 +4,7 @@
 
 import { Button, Slider, LineEdit, ListView, ScrollView } from "std-widgets.slint";
 import { ChromeButton, TrackLikeButton, MobileGlass, MobileNav, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
-import { OryvaMenu, LibraryPopup, SortPopup, MenuItem, MenuSurface, SheetDrag } from "menu.slint";
+import { OryvaMenu, LibraryPopup, SortPopup, MenuItem, MenuSurface, PlayerMenuSurface, SheetDrag } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption, SessionRow } from "login.slint";
 import { DonationDialog, Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSegments, SettingSelect, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
 import { SettingsEqualizer, EqPresetGroup, EqPreset } from "settings-equalizer.slint";
@@ -1790,6 +1790,8 @@ component QueueSwipe inherits Rectangle {
 }
 
 component TrackListRow inherits QueueSwipe {
+    private property <bool> unavailable: self.album-row && self.track.index < 0;
+    opacity: self.unavailable ? 0.48 : 1;
     queue-index: Shell.mobile && !App.selecting && !App.mirroring && self.track.only-on-device == ""
         && (self.liked-actions || self.track-actions || self.collection-row) ? self.track.index : -1;
     in property <bool> album-row;
@@ -1982,7 +1984,7 @@ component TrackListRow inherits QueueSwipe {
         horizontal-alignment: end; vertical-alignment: center;
     }
     row-keys := FocusScope {
-        enabled: (root.history-row || root.local-actions || root.playlist-row || root.collection-row) && root.track.only-on-device == "";
+        enabled: !root.unavailable && (root.history-row || root.local-actions || root.playlist-row || root.collection-row) && root.track.only-on-device == "";
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 if !event.repeat { root.activate-now(); }
@@ -2006,7 +2008,7 @@ component TrackListRow inherits QueueSwipe {
     row-hit := CoverTouch {
         property <bool> held;
         property <bool> deferred;
-        enabled: !root.selecting;
+        enabled: !root.selecting && !root.unavailable;
         property <int> track-index: root.track.index;
         changed track-index => { play-single-click.stop(); hold.stop(); }
         mouse-cursor: (root.history-row || root.local-actions || root.playlist-row) && root.track.only-on-device == "" ? MouseCursor.pointer : MouseCursor.default;
@@ -2067,7 +2069,7 @@ component TrackListRow inherits QueueSwipe {
     }
     artist-hit := TouchArea {
         visible: root.show-artist && !root.separate-artists;
-        enabled: root.artist-plays == "" && !root.selecting && (root.history-row || root.collection-row
+        enabled: !root.unavailable && root.artist-plays == "" && !root.selecting && (root.history-row || root.collection-row
             || root.search-smoke-row || (root.playlist-row && root.track-actions))
             && root.track.artists != "" && root.track.only-on-device == "";
         x: (Shell.mobile && root.liked-actions && root.playlist-row ? 72px
@@ -2105,7 +2107,7 @@ component TrackListRow inherits QueueSwipe {
         title: root.track.title; artists: root.track.artists; date: root.date-added; origin: root.track.origin;
         artist-position: root.artist-row ? root.position : -1;
         mix: root.mix-row; recent-key: root.recent-key;
-        visible: root.track-actions && !root.selecting;
+        visible: root.track-actions && !root.selecting && !root.unavailable;
         states [ mobile-row when Shell.mobile && root.playlist-row: { width: 44px; height: 44px; } ]
         x: parent.width - self.width - (Shell.mobile && root.playlist-row ? 0px : root.history-row ? 8px : 6px); y: (parent.height - self.height) / 2;
         index: root.track.index;
@@ -2128,7 +2130,7 @@ component TrackListRow inherits QueueSwipe {
     if root.selecting: SelectionHit {
         artist: root.artist-row;
         accessible-label: root.track.title + " · " + root.track.artists;
-        position: root.position; identity: root.identity; available: root.track.only-on-device == "";
+        position: root.position; identity: root.identity; available: root.track.only-on-device == "" && !root.unavailable;
     }
     if root.like-label != "": TrackLikeButton {
         x: parent.width - self.width - 8px; y: (parent.height - self.height) / 2;
@@ -4412,16 +4414,19 @@ component StreamChoices inherits VerticalLayout {
         row-height: 52px;
         clicked => { if row.index >= 0 { App.switch-stream(row.index); } root.dismiss(); }
     }
-    Text {
-        height: 24px; horizontal-alignment: center; vertical-alignment: center;
-        color: Theme.foreground; font-size: 12px; overflow: elide;
-        text: App.live-bitrate;
-    }
-    Text {
-        height: 24px; horizontal-alignment: center; vertical-alignment: center;
-        color: Theme.secondary; font-size: 11px; overflow: elide;
-        text: (App.declared-kbps > 0 ? Language.t("Declared") + ": " + App.declared-kbps + " " + Language.t("kbps") + " · " : "")
-            + "PCM f32" + (App.backend-hz > 0 ? " → " + App.backend-hz + " Hz / " + App.backend-bits + " " + Language.t("bit") : "");
+    VerticalLayout {
+        padding-left: 9px; padding-right: 9px;
+        Text {
+            height: 24px; horizontal-alignment: left; vertical-alignment: center;
+            color: Theme.foreground; font-size: 12px; overflow: elide;
+            text: App.live-bitrate;
+        }
+        Text {
+            height: 24px; horizontal-alignment: right; vertical-alignment: center;
+            color: Theme.secondary; font-size: 11px; overflow: elide;
+            text: (App.declared-kbps > 0 ? Language.t("Declared") + ": " + App.declared-kbps + " " + Language.t("kbps") + " · " : "")
+                + "PCM f32" + (App.backend-hz > 0 ? " → " + App.backend-hz + " Hz / " + App.backend-bits + " " + Language.t("bit") : "");
+        }
     }
 }
 
@@ -4436,8 +4441,9 @@ component StreamBadge inherits Rectangle {
     function open() { App.inspect-stream(); formats.show(); }
     Rectangle {
         height: 22px; border-radius: 7px;
-        background: hit.has-hover || keys.has-focus ? Theme.hover : Theme.elevated;
-        animate background { duration: App.reduced-motion ? 0ms : 120ms; }
+        background: Theme.hover;
+        border-width: keys.has-focus ? 1px : 0px;
+        border-color: Theme.secondary;
         caption := Text {
             text: App.audio-kbps == 0 ? App.audio-codec : App.audio-kbps + " " + Language.t("kbps");
             color: Theme.foreground; font-size: 11px; font-weight: 600;
@@ -4452,6 +4458,7 @@ component StreamBadge inherits Rectangle {
     }
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.open(); } }
     formats := LibraryPopup {
+        player-menu: true;
         dropdown: true; align-left: true;
         origin: root.absolute-position; button: root.absolute-position;
         trigger-width: root.width; trigger-height: root.height;
@@ -5202,14 +5209,11 @@ component FullscreenPlayer inherits Rectangle {
         selected: App.visual-quality;
         choose(i) => { App.choose-quality(i); App.quality-open = false; }
     }
-    if root.provider-reveal > 0 && root.show-provider: Rectangle {
+    if root.provider-reveal > 0 && root.show-provider: PlayerMenuSurface {
         x: Shell.mobile ? (parent.width - self.width) / 2 : toolbar.x + provider-button.x + (provider-button.width - self.width) / 2;
         y: toolbar.y + 40px + (1 - root.provider-reveal) * 8px;
         opacity: root.provider-reveal * (Shell.mobile ? root.lyrics-reveal : 1);
         width: 216px; height: choices.preferred-height + 14px;
-        background: #10131aa6;
-        backdrop-blur: 28px; border-radius: 16px;
-        drop-shadow-color: #00000038; drop-shadow-blur: 38px; drop-shadow-offset-y: 14px;
         TouchArea {}
         choices := VerticalLayout {
             x: 7px; y: 7px; width: parent.width - 14px; height: self.preferred-height; spacing: 4px;
@@ -6952,6 +6956,7 @@ component HomeCollection inherits Rectangle {
     changed positions => { if !root.daily { App.collection-positions = root.positions; App.selection-anchor = -1; } }
     init => { if !root.daily { App.collection-positions = root.positions; } }
     property <bool> ready: tracks.length > 0;
+    property <bool> playable: ready && (root.mix || App.detail-first-match >= 0);
     property <bool> added;
     changed context => { search.text = ""; root.added = false; list.content-y = 0px; }
     function play(position: int) {
@@ -7035,7 +7040,7 @@ component HomeCollection inherits Rectangle {
                     height: Shell.mobile ? 136px : root.stacked ? 132px : 40px;
                     play := PlaylistToolbarButton {
                         x: 0px; y: Shell.mobile ? 12px : root.stacked ? 8px : 4px; height: 36px; width: root.stacked ? parent.width : 108px;
-                        enabled: root.ready; primary: true; label: Language.t(root.active ? "Pause" : "Play all");
+                        enabled: root.playable; primary: true; label: Language.t(root.active ? "Pause" : "Play all");
                         caption: self.label; show-caption: true; caption-size: 13.5px;
                         icon-left: max(4px, (self.width - self.caption-width - 22px) / 2); caption-left: self.icon-left + 22px;
                         icon: root.active ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
@@ -7046,7 +7051,7 @@ component HomeCollection inherits Rectangle {
                         height: 36px; spacing: 8px;
                         width: root.stacked ? parent.width : self.preferred-width;
                         PlaylistToolbarButton {
-                            height: 36px; width: Shell.mobile ? max(36px, info.width - (!root.mix && Auth.enabled ? 132px : 44px)) : root.mix ? 236px : 136px; enabled: root.ready;
+                            height: 36px; width: Shell.mobile ? max(36px, info.width - (!root.mix && Auth.enabled ? 132px : 44px)) : root.mix ? 236px : 136px; enabled: root.playable;
                             label: Language.t("Add to queue"); caption: self.label; show-caption: true;
                             icon-left: max(4px, (self.width - self.caption-width - 22px) / 2); caption-left: self.icon-left + 22px;
                             icon: root.added ? @image-url("icons/check.svg") : @image-url("icons/add.svg");
@@ -7057,7 +7062,7 @@ component HomeCollection inherits Rectangle {
                             }
                         }
                         PlaylistToolbarButton {
-                            width: 36px; height: 36px; enabled: root.ready;
+                            width: 36px; height: 36px; enabled: root.playable;
                             label: "Shuffle"; icon: @image-url("icons/shuffle.svg");
                             clicked => { App.collection-shuffle(); }
                         }
@@ -8771,8 +8776,12 @@ component ArtistPage inherits Rectangle {
                 animate opacity { duration: 250ms; easing: ease-out; }
             }
             Rectangle {
+                y: 0px; height: parent.height + 2px;
                 background: @linear-gradient(180deg, transparent 0%, Theme.surface.transparentize(0.66) 42%,
                     Theme.surface.transparentize(0.51) 50%, Theme.surface.transparentize(0.12) 76%, Theme.surface 96%);
+            }
+            if !Shell.mobile: Rectangle {
+                background: @linear-gradient(90deg, Theme.surface.with-alpha(0.75) 0%, Theme.surface.with-alpha(0.62) 35%, transparent 80%);
             }
             info := VerticalLayout {
                 x: root.inset; width: parent.width - self.x * 2;
@@ -8800,7 +8809,7 @@ component ArtistPage inherits Rectangle {
                         text: App.detail-description; wrap: word-wrap; overflow: elide;
                         font-size: 13px; color: Theme.secondary; line-height-factor: 1.33;
                         height: root.bio-expanded ? self.preferred-height : min(42px, self.preferred-height);
-                        animate height { duration: Shell.mobile && !App.reduced-motion ? 280ms : 0ms; easing: ease-in-out; }
+                        animate height { duration: App.reduced-motion ? 0ms : 280ms; easing: ease-in-out; }
                     }
                     if bio.preferred-height > 42px || App.artist-sources.length > 0: HorizontalLayout {
                         height: Shell.mobile ? 30px : 18px; spacing: 18px; alignment: start;
@@ -9483,7 +9492,6 @@ component OryvaMiniPlayer inherits Rectangle {
         disabled-opacity: 1;
         clicked => { root.close-popovers(); App.toggle-like(App.now-index); }
     }
-    StreamBadge { x: parent.width / 2 - 140px; y: 16px; }
     Rectangle {
         x: (parent.width - self.width) / 2; y: 15px; width: 110px; height: 34px;
         TouchArea {}

@@ -480,6 +480,20 @@ impl AudioLoad<'_> {
 }
 
 impl AudioFile {
+    pub fn preferred_alternative(&self, quality: oryva_core::player_state::AudioQuality) -> Option<usize> {
+        use oryva_core::player_state::AudioQuality;
+        if quality == AudioQuality::High {
+            let current = self.current_format()?.rank();
+            return self.alternatives().enumerate().filter(|(_, f)| f.rank() > current)
+                .max_by_key(|(_, f)| f.rank()).map(|(i, _)| i);
+        }
+        match &self.1 {
+            Some(AudioStream::Cached { choices, .. }) => choices.iter().position(|(q, _)| *q == quality),
+            Some(AudioStream::Ranges(_, choices)) => choices.iter().position(|c| c.quality == quality)?.checked_sub(1),
+            _ => None,
+        }
+    }
+
     pub fn current_format(&self) -> Option<&crate::streaming::StreamFormat> {
         match &self.1 {
             Some(AudioStream::Cached { current, .. }) => Some(current),

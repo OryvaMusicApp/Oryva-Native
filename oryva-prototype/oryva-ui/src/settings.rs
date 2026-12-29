@@ -1075,7 +1075,7 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
 }
 
 const AUDIO_SEARCH: &str = include_str!("../assets/audio-settings-search.tsv");
-const QUALITY_MODES: [AudioQuality; 3] = [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low];
+pub(super) const QUALITY_MODES: [AudioQuality; 3] = [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low];
 
 fn quality_matches(query: &str) -> bool {
     query.is_empty() || ["Preferred default quality", "Download quality", "Maximum available", "Standard Quality", "Data saver"]
@@ -1825,6 +1825,9 @@ fn install_playback(ui: &MainWindow, state: Rc<RefCell<State>>) {
             settings.set_mono_audio(mono);
             settings.set_channel_balance(balance);
             state.desktop.sync_mix();
+            if let Some(remote) = &mut state.mirror {
+                remote.audio(crate::connect::AudioChange::Mix { normalize, level: level as u8, mono, balance: balance as i8 });
+            }
             state.save_playback_preferences(&ui);
         }
     });
@@ -1836,6 +1839,9 @@ fn install_playback(ui: &MainWindow, state: Rc<RefCell<State>>) {
             if !(0..=4).contains(&index) { return; }
             let mut state = state.borrow_mut();
             state.desktop.player.preferences.crossfade_seconds = index as u8 * 5;
+            if let Some(remote) = &mut state.mirror {
+                remote.audio(crate::connect::AudioChange::Crossfade { seconds: index as u8 * 5 });
+            }
             ui.global::<Settings>().set_crossfade_index(index);
             state.save_playback_preferences(&ui);
         }
@@ -2421,7 +2427,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 state.desktop.player.preferences.download_quality = quality;
                 ui.global::<Settings>().set_download_quality(index);
             } else {
-                state.desktop.player.preferences.audio_quality = quality;
+                state.desktop.apply_stream_quality(quality);
+                if let Some(remote) = &mut state.mirror {
+                    remote.audio(crate::connect::AudioChange::Quality { index: index as u8 });
+                }
                 ui.global::<Settings>().set_quality(index);
             }
             state.save_playback_preferences(&ui);

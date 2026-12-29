@@ -85,7 +85,7 @@ impl Mirror {
     fn reserve(&mut self, kind: &str) -> bool {
         // A skip/load changes the meaning of a seek; coalesce only within
         // the trailing batch of slider commands.
-        let slider = |s: &str| matches!(s, "seek" | "volume" | "rate" | "pitch");
+        let slider = |s: &str| matches!(s, "seek" | "volume" | "rate" | "pitch" | "mix" | "effects" | "crossfade" | "quality");
         if slider(kind) {
             let start = self.commands.iter().rposition(|a| !slider(a["type"].as_str().unwrap_or("")))
                 .map_or(0, |i| i + 1);
@@ -98,6 +98,13 @@ impl Mirror {
             return false;
         }
         true
+    }
+
+    pub(crate) fn audio(&mut self, change: super::AudioChange) {
+        let Ok(action) = serde_json::to_value(change) else { return };
+        if self.reserve(action["type"].as_str().unwrap_or_default()) {
+            self.commands.push(action);
+        }
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -193,6 +200,24 @@ fn now_playing_exposes_remote_transport() {
     assert!(position >= 3000.0 && position <= 30100.0);
     assert_eq!(rate, 1.5);
     assert_eq!(mirror.id(), "phone");
+}
+
+#[test]
+fn audio_changes_coalesce_per_setting_and_preserve_transport_order() {
+    use super::AudioChange;
+    let data = json!({"track":{"id":"fixture:1","title":"Test","artists":"A","durationMs":12000},
+                      "status":"playing"});
+    let mut m = Mirror::snapshot("fixture", 1, &data).unwrap();
+    m.audio(AudioChange::Crossfade { seconds: 5 });
+    m.audio(AudioChange::Quality { index: 1 });
+    m.audio(AudioChange::Crossfade { seconds: 10 });
+    m.skip(true);
+    m.audio(AudioChange::Crossfade { seconds: 15 });
+    assert_eq!(m.commands.len(), 4);
+    assert_eq!(m.commands[0]["type"], "quality");
+    assert_eq!(m.commands[1]["seconds"], 10);
+    assert_eq!(m.commands[2]["type"], "next");
+    assert_eq!(m.commands[3]["seconds"], 15);
 }
 
 #[test]

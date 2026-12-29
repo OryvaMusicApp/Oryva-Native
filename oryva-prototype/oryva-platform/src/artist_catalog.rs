@@ -1,5 +1,6 @@
 //! Public discographies provide evidence for attribution, never playback URLs.
 use super::{Catalog, Track, json, release_key};
+use oryva_core::catalog::{ArtistRelease, Cover};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -17,6 +18,18 @@ pub struct ArtistCatalog {
 }
 
 impl ArtistCatalog {
+    pub fn merge_releases(shelves: &mut [Vec<ArtistRelease>; 2], confirmed: Vec<ArtistRelease>) {
+        if confirmed.is_empty() { return; }
+        let mut titles = shelves.each_ref().map(|shelf| shelf.iter()
+            .map(|r| crate::chart_match::normalize(&r.title)).collect::<HashSet<_>>());
+        for release in confirmed {
+            let i = usize::from(release.release_type.as_deref() != Some("album"));
+            if titles[i].insert(crate::chart_match::normalize(&release.title)) {
+                shelves[i].push(release);
+            }
+        }
+    }
+
     pub fn apple_link(input: &str) -> Option<String> {
         let input = input.trim();
         let url = reqwest::Url::parse(input)
@@ -396,10 +409,13 @@ impl Catalog {
         apple_photo_url(&String::from_utf8_lossy(&bytes))
     }
 
-    pub(super) fn supplemental_albums(&self, name: &str) -> Vec<oryva_core::catalog::ArtistRelease> {
-        use oryva_core::catalog::{ArtistRelease, Cover};
+    pub(super) fn supplemental_albums(&self, name: &str) -> Vec<ArtistRelease> {
+        let aliases = crate::chart_match::artist_aliases(&crate::chart_match::normalize(name));
+        let term = if name.is_ascii() { name } else {
+            aliases.iter().copied().find(|alias| alias.is_ascii()).unwrap_or(name)
+        };
         let Some(data) = self.artist_json("https://itunes.apple.com/search", &[
-            ("term", name), ("entity", "album"), ("attribute", "artistTerm"),
+            ("term", term), ("entity", "album"), ("attribute", "artistTerm"),
             ("country", "US"), ("limit", "35"),
         ]) else { return Vec::new() };
         let matches = |row: &Value| row["artistName"].as_str().is_some_and(|s| super::artist_name_matches(name, s));
@@ -409,16 +425,32 @@ impl Catalog {
         // just one release. Expand only an unambiguous provider identity.
         if ids.len() != 1 { return Vec::new(); }
         let id = ids.into_iter().next().unwrap();
-        let lookup = self.artist_json("https://itunes.apple.com/lookup", &[
+        let lookup = self.apple_collections(id);
+        Self::apple_releases(id, &[lookup, data], Some(name)).filter(|r| r.release_type.as_deref() == Some("album")).collect()
+    }
+
+    fn apple_collections(&self, id: u64) -> Value {
+        self.artist_json("https://itunes.apple.com/lookup", &[
             ("id", &id.to_string()), ("entity", "album"), ("country", "US"), ("limit", "100"),
-        ]).unwrap_or_default();
-        [&lookup, &data].into_iter().flat_map(|body| body["results"].as_array().into_iter().flatten())
-            .filter(|row| row["artistId"] == id && matches(row)).filter_map(|row| {
+        ]).unwrap_or_default()
+    }
+
+    pub fn confirmed_releases(&self, reference: &ArtistCatalog) -> Vec<ArtistRelease> {
+        let Some(id) = reference.apple_page.as_deref().and_then(|page| page.rsplit('/').next()?.parse().ok())
+            else { return Vec::new() };
+        Self::apple_releases(id, &[self.apple_collections(id)], None).collect()
+    }
+
+    fn apple_releases<'a>(id: u64, bodies: &'a [Value], name: Option<&'a str>) -> impl Iterator<Item = ArtistRelease> + 'a {
+        bodies.iter().flat_map(|body| body["results"].as_array().into_iter().flatten())
+            .filter(move |row| row["artistId"] == id && name.is_none_or(|name|
+                row["artistName"].as_str().is_some_and(|s| super::artist_name_matches(name, s)))).filter_map(|row| {
             let title = row["collectionName"].as_str()?.trim();
-            let lower = title.to_lowercase();
             let count = row["trackCount"].as_u64()?;
-            if row["wrapperType"] != "collection" || count < 2 || title.is_empty()
-                || lower.ends_with(" - ep") || lower.ends_with(" - single") { return None; }
+            if row["wrapperType"] != "collection" || count == 0 || title.is_empty() { return None; }
+            let (title, kind) = if let Some(title) = title.strip_suffix(" - EP") { (title, "ep") }
+                else if let Some(title) = title.strip_suffix(" - Single") { (title, "single") }
+                else if count == 1 { (title, "single") } else { (title, "album") };
             let cover = row["artworkUrl100"].as_str().and_then(|url| {
                 let parsed = reqwest::Url::parse(url).ok()?;
                 (parsed.scheme() == "https" && parsed.host_str()?.ends_with(".mzstatic.com")).then(|| Cover {
@@ -430,19 +462,23 @@ impl Catalog {
                 title: title.into(), cover, track_count: Some(count as f64), total_tracks: None,
                 release_date: row["releaseDate"].as_str().and_then(|s| s.get(..10)).map(str::to_owned),
                 year: None, explicit: Some(row["collectionExplicitness"] == "explicit"),
-                release_type: Some("album".into()),
+                release_type: Some(kind.into()),
             })
-        }).collect()
+        })
     }
 
     pub fn apple_release_tracks(&self, id: &str, resolve_missing: bool) -> Option<Vec<Track>> {
         use crate::integrations::{playlist, yandex_import};
-        let id = id.strip_prefix("apple-release:")?.parse::<u64>().ok()?;
-        let link = playlist::parse(&format!("https://music.apple.com/us/album/{id}"))?;
-        let album = link.apple_album(self, || false, &mut playlist::Artwork::default())?;
+        let number = id.strip_prefix("apple-release:")?.parse::<u64>().ok()?;
+        let link = playlist::parse(&format!("https://music.apple.com/us/album/{number}"))?;
+        let mut art = playlist::Artwork::default();
+        let mut album = link.apple_album(self, || false, &mut art)?;
         if !resolve_missing { return Some(album.recordings.into_iter().flatten().collect()); }
-        let tracks = yandex_import::match_saved_album(self, &album, &Default::default(), |_, _| true, |_, _| {}).ok()?;
-        Some(tracks.into_iter().filter(|m| m.proposal.is_none()).map(|m| m.track).collect())
+        if album.recordings.iter().any(Option::is_none)
+            && let Ok(tracks) = yandex_import::match_saved_album(self, &album, &Default::default(), |_, _| true, |_, _| {}) {
+            album.match_release(tracks.into_iter().filter(|m| m.proposal.is_none()).map(|m| m.track).collect());
+        }
+        Some(album.catalog_tracks(id, &art.cover))
     }
 
     fn artist_json(&self, url: &str, query: &[(&str, &str)]) -> Option<Value> {
@@ -663,6 +699,52 @@ fn apple_photo_requires_artist_artwork_on_apple_cdn() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_artist_releases_keep_native_cards_and_exclude_namesakes() {
+        let data = serde_json::json!({"results": [
+            {"wrapperType":"collection","artistId":1,"collectionId":10,"collectionName":"First","trackCount":10},
+            {"wrapperType":"collection","artistId":1,"collectionId":11,"collectionName":"Second","trackCount":11},
+            {"wrapperType":"collection","artistId":1,"collectionId":12,"collectionName":"Second","trackCount":11},
+            {"wrapperType":"collection","artistId":1,"collectionId":13,"collectionName":"First - Single","trackCount":1},
+            {"wrapperType":"collection","artistId":1,"collectionId":14,"collectionName":"Live - EP","trackCount":4},
+            {"wrapperType":"collection","artistId":2,"collectionId":15,"collectionName":"Other","trackCount":10}
+        ]});
+        let rows: Vec<_> = Catalog::apple_releases(1, &[data], None).collect();
+        let mut native = rows[0].clone();
+        native.id = "MPRE1".into();
+        let mut shelves = [vec![native], vec![]];
+        ArtistCatalog::merge_releases(&mut shelves, rows);
+        assert_eq!(shelves[0].iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["MPRE1", "apple-release:11"]);
+        assert_eq!(shelves[1].len(), 2);
+        assert_eq!(shelves[1][0].title, "First");
+        assert_eq!(shelves[1][1].release_type.as_deref(), Some("ep"));
+    }
+
+    #[test]
+    #[ignore = "read-only public album metadata and recording matches"]
+    fn live_apple_album_with_bonus_video() {
+        let client = Catalog::new().unwrap();
+        let tracks = client.apple_release_tracks("apple-release:1739659134", true).unwrap();
+        eprintln!("Matched audio: {}/{}", tracks.iter().filter(|t| t.catalog_unavailable != Some(true)).count(), tracks.len());
+        assert_eq!(tracks.len(), 10);
+        assert_eq!(release_key(&tracks[0].title), "skinny");
+        assert_eq!(release_key(&tracks[9].title), "blue");
+    }
+
+    #[test]
+    #[ignore = "read-only public Apple Music release lookup"]
+    fn live_apple_release_shelves() {
+        let client = Catalog::new().unwrap();
+        for (id, expected) in [("922917396", "Моя звезда"), ("1065981054", "HIT ME HARD AND SOFT")] {
+            let reference = client.apple_artist_reference(&format!("https://music.apple.com/us/artist/{id}")).unwrap();
+            let mut shelves = [vec![], vec![]];
+            ArtistCatalog::merge_releases(&mut shelves, client.confirmed_releases(&reference));
+            eprintln!("{id}: {} albums, {} singles/EPs", shelves[0].len(), shelves[1].len());
+            assert!(shelves[0].iter().any(|r| r.title == expected));
+        }
+        assert!(client.supplemental_albums("Билли Эйлиш").iter().any(|r| r.title == "HIT ME HARD AND SOFT"));
+    }
 
     #[test]
     fn apple_artist_link_keeps_store_and_id_only() {

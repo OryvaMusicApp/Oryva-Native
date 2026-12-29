@@ -29,7 +29,10 @@ impl ImportAlbum {
         let album = rows(&data["results"]).find(|r| r["collectionId"] == id && r["wrapperType"] == "collection")?;
         let mut tracks: Vec<_> = rows(&data["results"])
             .filter(|r| r["collectionId"] == id && r["kind"] == "song").collect();
-        if tracks.is_empty() || tracks.len() as u64 != album["trackCount"].as_u64()? { return None; }
+        // Apple includes bonus videos in the collection count but not in the audio track list.
+        let videos = rows(&data["results"])
+            .filter(|r| r["collectionId"] == id && r["kind"] == "music-video").count();
+        if tracks.is_empty() || (tracks.len() + videos) as u64 != album["trackCount"].as_u64()? { return None; }
         tracks.sort_by_key(|r| (r["discNumber"].as_u64(), r["trackNumber"].as_u64()));
         let mut songs = Vec::new();
         let mut durations = Vec::new();
@@ -44,7 +47,7 @@ impl ImportAlbum {
         Some(Self { title, artist, recordings: vec![None; songs.len()], songs, durations })
     }
 
-    fn match_release(&mut self, candidates: Vec<Track>) {
+    pub(crate) fn match_release(&mut self, candidates: Vec<Track>) {
         let mut used: HashSet<_> = self.recordings.iter().flatten().map(|t| t.id.clone()).collect();
         for (i, (title, credits)) in self.songs.iter().enumerate() {
             if self.recordings[i].is_some() || self.durations[i] <= 0. { continue; }
@@ -57,6 +60,15 @@ impl ImportAlbum {
                 self.recordings[i] = Some(track.clone());
             }
         }
+    }
+
+    pub(crate) fn catalog_tracks(self, id: &str, cover: &str) -> Vec<Track> {
+        self.songs.into_iter().zip(self.recordings).enumerate().map(|(i, ((title, artists), track))| {
+            track.unwrap_or_else(|| Track {
+                id: format!("unavailable:{id}:{i}"), title, artists, duration_ms: self.durations[i],
+                cover_url: cover.into(), catalog_unavailable: Some(true), ..Default::default()
+            })
+        }).collect()
     }
 
     pub(super) fn resolve(&mut self, catalog: &crate::catalog::Catalog, cancelled: impl Fn() -> bool) {
@@ -1305,6 +1317,19 @@ mod tests {
     }
 
     #[test]
+    fn apple_album_counts_bonus_video_but_rejects_missing_audio() {
+        let mut data = json!({"results":[
+            {"collectionId":1,"wrapperType":"collection","collectionName":"Album","artistName":"A","trackCount":2},
+            {"collectionId":1,"kind":"song","trackNumber":1,"trackName":"Song","artistName":"A","trackTimeMillis":120000},
+            {"collectionId":1,"kind":"music-video","trackNumber":2}
+        ]});
+        let album = ImportAlbum::from_lookup(&data, 1, &mut Artwork::default()).unwrap();
+        assert_eq!(album.songs.len(), 1);
+        data["results"][2]["collectionId"] = json!(2);
+        assert!(ImportAlbum::from_lookup(&data, 1, &mut Artwork::default()).is_none());
+    }
+
+    #[test]
     fn apple_album_preserves_parts_and_rejects_wrong_recordings() {
         let data = json!({"results":[
             {"collectionId":1,"wrapperType":"collection","collectionName":"Score","artistName":"A","trackCount":2},
@@ -1319,6 +1344,10 @@ mod tests {
             track("long", "Finale (I)", "A", 140000.), track("second", "Finale (II)", "A", 121000.)]);
         assert!(album.recordings[0].is_none());
         assert_eq!(album.recordings[1].as_ref().unwrap().id, "second");
+        let tracks = album.catalog_tracks("apple-release:1", "");
+        assert_eq!(tracks[0].catalog_unavailable, Some(true));
+        assert_eq!(tracks[0].title, "Finale (I)");
+        assert_eq!(tracks[1].id, "second");
     }
 
     #[test]

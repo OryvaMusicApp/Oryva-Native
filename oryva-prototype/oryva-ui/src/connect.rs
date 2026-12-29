@@ -14,6 +14,50 @@ mod theme;
 use theme::Theme;
 pub(crate) use mirror::Mirror;
 
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(crate) enum AudioChange {
+    Mix { normalize: bool, level: u8, mono: bool, balance: i8 },
+    Crossfade { seconds: u8 },
+    Quality { index: u8 },
+    Effects { enabled: bool, gains: [f32; 10], reverb: bool, wet: f64 },
+}
+
+impl AudioChange {
+    pub(crate) fn effects(p: &oryva_core::player_state::Preferences) -> Self {
+        Self::Effects { enabled: p.is_eq_enabled, gains: oryva_audio::normalize_eq_gains(&p.eq_gains),
+            reverb: p.is_reverb_enabled, wet: p.reverb_level }
+    }
+
+    fn apply(self, state: &mut State) -> bool {
+        let p = &mut state.desktop.player.preferences;
+        match self {
+            Self::Mix { normalize, level, mono, balance } if level <= 2 && (-100..=100).contains(&balance) => {
+                p.normalize_volume = normalize;
+                p.normalization_level = level;
+                p.mono_audio = mono;
+                p.channel_balance = balance;
+                state.desktop.sync_mix();
+            }
+            Self::Crossfade { seconds } if seconds <= 20 && seconds % 5 == 0 => p.crossfade_seconds = seconds,
+            Self::Quality { index } => {
+                let Some(&quality) = crate::settings::QUALITY_MODES.get(index as usize) else { return false };
+                state.desktop.apply_stream_quality(quality);
+            }
+            Self::Effects { enabled, gains, reverb, wet } if (0.0..=1.0).contains(&wet)
+                && gains.iter().all(|v| (-12.0..=12.0).contains(v)) => {
+                p.is_eq_enabled = enabled;
+                p.eq_gains = oryva_audio::normalize_eq_gains(&gains).to_vec();
+                p.is_reverb_enabled = reverb;
+                p.reverb_level = wet;
+                state.desktop.sync_effects();
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 struct Peer {
     id: String,
     name: String,
@@ -551,6 +595,13 @@ impl Session {
                             state.desktop.set_volume(v.clamp(0., 1.) as f32);
                         }
                     }
+                    "mix" | "crossfade" | "quality" | "effects" => {
+                        let Ok(change) = serde_json::from_value::<AudioChange>(action.clone()) else { return };
+                        if !change.apply(state) { return; }
+                        crate::settings::publish(ui, &state.desktop.player.preferences);
+                        crate::effects::publish(ui, &state.desktop.player.preferences, &mut state.effects_view);
+                        state.save_playback_preferences(ui);
+                    }
                     "rate" | "pitch" => {
                         let p = &mut state.desktop.player.preferences;
                         if let Some(v) = action["rate"].as_f64() {
@@ -723,6 +774,10 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
         json!({"type":"pause"}),
         json!({"type":"pause"}),
         json!({"type":"volume","volume":0.25}),
+        json!({"type":"mix","normalize":true,"level":2,"mono":false,"balance":-35}),
+        json!({"type":"crossfade","seconds":10}),
+        json!({"type":"quality","index":2}),
+        json!({"type":"effects","enabled":true,"gains":[1,0,0,0,0,0,0,0,0,0],"reverb":false,"wet":0.5}),
         json!({"type":"seek","positionMs":3000}),
     ] {
         session.receive(ui, state, command(action));
@@ -732,6 +787,13 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<crate::App>();
     assert!(!app.get_playing());
     assert!((app.get_volume() - 0.25).abs() < 0.001);
+    assert!(!AudioChange::Crossfade { seconds: 21 }.apply(state));
+    assert!(!AudioChange::Mix { normalize: false, level: 0, mono: true, balance: 101 }.apply(state));
+    let prefs = &state.desktop.player.preferences;
+    assert_eq!((prefs.normalize_volume, prefs.normalization_level, prefs.channel_balance), (true, 2, -35));
+    assert_eq!(prefs.crossfade_seconds, 10);
+    assert_eq!(prefs.audio_quality, oryva_core::player_state::AudioQuality::Low);
+    assert!(prefs.is_eq_enabled && prefs.eq_gains[0] == 1.);
     assert!((state.desktop.player.position_ms - 3000.).abs() < 2.);
     let settings = ui.global::<Settings>();
     let track =
@@ -778,11 +840,14 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     remote.seek(0.25);
     remote.seek(0.5);
     remote.volume(0.8);
+    remote.audio(AudioChange::Crossfade { seconds: 5 });
+    remote.audio(AudioChange::Crossfade { seconds: 10 });
     session.flush(&settings, remote);
-    for kind in ["pause", "seek", "volume"] {
+    for kind in ["pause", "seek", "volume", "crossfade"] {
         let cmd = replies.try_recv().unwrap();
         assert_eq!(cmd["to"], "fixture");
         assert_eq!(cmd["action"]["type"], kind);
+        if kind == "crossfade" { assert_eq!(cmd["action"]["seconds"], 10); }
         if kind == "seek" {
             assert_eq!(cmd["action"]["positionMs"], 6000.);
         }

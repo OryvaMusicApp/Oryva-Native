@@ -1,5 +1,6 @@
 import { ChromeButton, Theme } from "chrome.slint";
 import { Language } from "language.slint";
+import { PlayerMenuSurface } from "menu.slint";
 
 export component OrbitDots inherits Rectangle {
     in property <color> dot-color: Theme.light ? #111 : #fff;
@@ -136,12 +137,10 @@ export component PlayerFrame inherits Rectangle {
     }
 }
 
-export component QualityMenu inherits Rectangle {
+export component QualityMenu inherits PlayerMenuSurface {
     in property <int> selected;
     callback choose(int);
     width: 268px; height: options.preferred-height + 22px;
-    background: #12171e4d; backdrop-blur: 32px;
-    border-radius: 16px; drop-shadow-blur: 38px; drop-shadow-offset-y: 14px; drop-shadow-color: #00000038;
     TouchArea {}
     options := VerticalLayout {
         x: 11px; y: 11px; width: parent.width - 22px; height: self.preferred-height; spacing: 4px;

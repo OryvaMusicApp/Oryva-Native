@@ -5687,12 +5687,9 @@ mod menu_tests {
             crate::StreamRow { title: "128 kbps".into(), detail: "AAC".into(), index: -1 },
         ])));
         click(ui.window(), center - 104., player_y);
-        assert_eq!(inspections.get(), 1, "mini audio formats");
-        std::thread::sleep(Duration::from_millis(32));
-        slint::platform::update_timers_and_animations();
-        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
-        std::thread::sleep(Duration::from_millis(170));
-        slint::platform::update_timers_and_animations();
+        assert_eq!(inspections.get(), 0, "mini player must not open audio formats");
+        assert!((seek.get() - (0.5 - 104.0 / ui.get_content_width())).abs() < 0.001);
+        seek.set(-1.0);
         app.set_audio_codec("".into());
         if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
             let frame = ui.window().take_snapshot().unwrap();
@@ -5826,7 +5823,7 @@ mod menu_tests {
         app.set_audio_codec("AAC".into());
         app.set_audio_kbps(128);
         click(ui.window(), 620.0, 17.0);
-        assert_eq!(inspections.get(), 2, "fullscreen audio formats");
+        assert_eq!(inspections.get(), 1, "fullscreen audio formats");
         std::thread::sleep(Duration::from_millis(32));
         slint::platform::update_timers_and_animations();
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });

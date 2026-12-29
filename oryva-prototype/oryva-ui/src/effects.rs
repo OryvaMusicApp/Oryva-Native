@@ -208,7 +208,12 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     return;
                 })?
                 let prefs = &mut state.desktop.player.preferences;
+                let before = state.mirror.as_ref().map(|_| crate::connect::AudioChange::effects(prefs));
                 ($body)(prefs);
+                if let (Some(remote), Some(before)) = (&mut state.mirror, before) {
+                    let after = crate::connect::AudioChange::effects(prefs);
+                    if before != after { remote.audio(after); }
+                }
                 state.desktop.sync_effects();
                 publish(&ui, &state.desktop.player.preferences, &mut state.effects_view);
                 $(state.$save(&ui);)?
@@ -227,6 +232,9 @@ pub(crate) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let mut borrowed = state.borrow_mut();
             let current = &mut *borrowed;
             if !edit_band(&mut current.desktop.player.preferences, index, value) { return; }
+            if let Some(remote) = &mut current.mirror {
+                remote.audio(crate::connect::AudioChange::effects(&current.desktop.player.preferences));
+            }
             current.desktop.sync_effects();
             publish(&ui, &current.desktop.player.preferences, &mut current.effects_view);
 

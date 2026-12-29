@@ -1499,7 +1499,7 @@ fn selectable_keys(ui: &MainWindow, state: &State, whole: bool) -> Vec<usize> {
             None => i,
         };
         let row = rows.row_data(pos)?;
-        row.only_on_device.is_empty().then_some(if matches!(scope, 1 | 10) { row.index as usize } else { pos })
+        (row.index >= 0 && row.only_on_device.is_empty()).then_some(if matches!(scope, 1 | 10) { row.index as usize } else { pos })
     }).collect()
 }
 
@@ -1589,7 +1589,7 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 results.row_data(pos as usize).filter(|r| r.kind == crate::SearchDisplayKind::Track).map(|r| r.track)
             } else { rows.row_data(pos as usize) };
             let Some(row) = row else { continue };
-            if !row.only_on_device.is_empty() { continue; }
+            if row.index < 0 || !row.only_on_device.is_empty() { continue; }
             let key = if matches!(scope, 1 | 10) { row.index } else { pos } as usize;
             if selected.row_data(key) == Some(!checked) {
                 selected.set_row_data(key, checked);
@@ -1629,7 +1629,7 @@ fn install_selection(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 .filter(|(pos, row)| chosen(*pos) && row.kind == crate::SearchDisplayKind::Track)
                 .filter_map(|(_, row)| state.track(row.track.index as usize)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
             9 => state.collections.ordered_indices(|pos| chosen(pos))
-                .filter_map(|i| state.track(i)).filter(|t| t.only_on_device.is_none()).cloned().collect(),
+                .filter_map(|i| state.track(i)).filter(|t| t.only_on_device.is_none() && t.catalog_unavailable != Some(true)).cloned().collect(),
             12 => app.get_artist_saved().iter().enumerate().filter(|(pos, _)| chosen(*pos))
                 .filter_map(|(_, row)| state.track(row.index as usize))
                 .filter(|t| t.only_on_device.is_none()).cloned().collect(),

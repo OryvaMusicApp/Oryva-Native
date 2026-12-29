@@ -1771,6 +1771,13 @@ impl Desktop {
         self.remote_file.iter().flat_map(|file| file.alternatives())
     }
 
+    pub fn apply_stream_quality(&mut self, quality: oryva_core::player_state::AudioQuality) {
+        self.player.preferences.audio_quality = quality;
+        if let Some(index) = self.remote_file.as_ref().and_then(|f| f.preferred_alternative(quality)) {
+            self.switch_stream(self.player.queue().session(), index);
+        }
+    }
+
     pub fn switch_stream(&mut self, session: u64, index: usize) {
         let Some(id) = self.stream_choices().nth(index).map(|f| f.id) else { return };
         if session != self.player.queue().session()
