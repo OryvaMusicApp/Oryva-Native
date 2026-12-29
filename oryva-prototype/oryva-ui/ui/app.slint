@@ -312,6 +312,8 @@ export global App {
     callback toggle-like(int);
     in-out property <bool> shuffle: false;
     in-out property <bool> mirroring;
+    in property <bool> remote-queue;
+    out property <bool> queue-editable: !mirroring || remote-queue;
     in-out property <int> repeat: 0;
     in-out property <color> progress-tint: #ffffff1f;
     in property <color> light-progress-tint;
@@ -1045,11 +1047,11 @@ component TrackActions inherits VerticalLayout {
     }
     TrackActionItem {
         text: Language.t("Play next"); row-height: 30px; icon: @image-url("icons/next.svg");
-        enabled: root.available && !App.mirroring; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, true); }
+        enabled: root.available && App.queue-editable; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, true); }
     }
     TrackActionItem {
         text: Language.t("Add to queue"); row-height: 30px; icon: @image-url("icons/list-plus.svg");
-        enabled: root.available && !App.mirroring; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, false); }
+        enabled: root.available && App.queue-editable; clicked => { let index = root.index; root.dismiss(); App.enqueue-track(index, false); }
     }
     TrackActionItem {
         text: Language.t(root.liked ? "Unlike" : "Like");
@@ -1119,7 +1121,7 @@ component TrackActions inherits VerticalLayout {
     }
     if root.removable: TrackActionItem {
         text: Language.t(root.queue ? "Remove from queue" : "Remove from playlist"); row-height: 30px; separator: true; destructive: true; icon: @image-url("icons/trash.svg");
-        enabled: root.queue ? !App.mirroring : !Auth.busy; clicked => { root.remove(); root.dismiss(); }
+        enabled: root.queue ? App.queue-editable : !Auth.busy; clicked => { root.remove(); root.dismiss(); }
     }
 }
 
@@ -1693,12 +1695,12 @@ component MobileQueueButton inherits PlaylistToolbarButton {
     icon: @image-url("icons/list-plus.svg"); alternate-icon: @image-url("icons/check.svg");
     show-alternate: feedback.running; idle-icon-opacity: 1;
     tint: feedback.running ? (Theme.light ? #087748 : #66e2ac) : Theme.foreground;
-    enabled: !App.mirroring;
+    enabled: App.queue-editable;
     feedback := Timer { running: false; interval: 1200ms; triggered => { self.stop(); } }
     clicked => {
         if !feedback.running {
             root.enqueue();
-            if !App.mirroring { feedback.start(); }
+            if App.queue-editable { feedback.start(); }
         }
     }
 }
@@ -1792,7 +1794,7 @@ component QueueSwipe inherits Rectangle {
 component TrackListRow inherits QueueSwipe {
     private property <bool> unavailable: self.album-row && self.track.index < 0;
     opacity: self.unavailable ? 0.48 : 1;
-    queue-index: Shell.mobile && !App.selecting && !App.mirroring && self.track.only-on-device == ""
+    queue-index: Shell.mobile && !App.selecting && App.queue-editable && self.track.only-on-device == ""
         && (self.liked-actions || self.track-actions || self.collection-row) ? self.track.index : -1;
     in property <bool> album-row;
     private property <bool> show-artist: !root.album-row || root.track.only-on-device != ""
@@ -2605,7 +2607,7 @@ component LibraryPage inherits Rectangle {
                 spacing: 6px;
                 MobilePlayButton { width: parent.width - 100px; enabled: App.playable-liked-count > 0; clicked => { App.liked-action(0); } }
                 MobileQueueButton {
-                    enabled: App.playable-liked-count > 0 && !App.mirroring;
+                    enabled: App.playable-liked-count > 0 && App.queue-editable;
                     enqueue => { App.liked-action(2); }
                 }
                 PlaylistToolbarButton {
@@ -4410,7 +4412,7 @@ component PlayerDetails inherits Rectangle {
 component StreamChoices inherits VerticalLayout {
     callback dismiss();
     for row[i] in App.stream-choices: MenuItem {
-        text: row.title; description: row.detail; checked: i > 0 && row.index < 0;
+        text: row.title; description: row.detail; checked: (i > 0 || App.mirroring) && row.index < 0;
         row-height: 52px;
         clicked => { if row.index >= 0 { App.switch-stream(row.index); } root.dismiss(); }
     }
@@ -4892,7 +4894,7 @@ component FullscreenPlayer inherits Rectangle {
             y: root.art-height - 48px; height: 32px; width: min(parent.width, mode-text.preferred-width + 28px);
             background: #000d; border-radius: 16px;
             mode-text := Text {
-                text: App.mirroring ? Language.t("Unavailable on remote devices")
+                text: !App.queue-editable ? Language.t("Unavailable on remote devices")
                     : root.show-shuffle ? Language.t(App.shuffle ? "Shuffle: on" : "Shuffle: off")
                     : Language.t(App.repeat == 0 ? "Repeat: off" : App.repeat == 1 ? "Repeat: all" : "Repeat: track");
                 color: white; font-size: 13px; font-weight: 500; overflow: elide;
@@ -10511,7 +10513,7 @@ export component MainWindow inherits Window {
                         }
                         if root.mobile: Rectangle { width: 6px; }
                         if root.mobile: MobileQueueButton {
-                            enabled: root.playlist-first-playable >= 0 && !App.mirroring;
+                            enabled: root.playlist-first-playable >= 0 && App.queue-editable;
                             enqueue => { root.enqueue-playlist(); }
                         }
                         if root.mobile: Rectangle { width: 6px; }

@@ -216,6 +216,14 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_discord_format(i32::from(d.format.min(4)));
     settings.set_also_like(prefs.yandex_also_like);
     settings.set_sync_theme(prefs.sync_theme);
+    settings.set_connect_audio(sync_rows(settings.get_connect_audio(), [
+        (OptionId::SyncQuality, "Sync playback quality", prefs.sync_quality),
+        (OptionId::SyncMix, "Sync normalization, mono and balance", prefs.sync_mix),
+        (OptionId::SyncCrossfade, "Sync crossfade", prefs.sync_crossfade),
+        (OptionId::SyncEffects, "Sync equalizer and reverb", prefs.sync_effects),
+    ].into_iter().map(|(option, title, checked)| IntegrationRow {
+        option, title: title.into(), checked, ..Default::default()
+    }).collect()));
     settings.set_device_name(if prefs.device_name.is_empty() {
         connect_device().name
     } else { &prefs.device_name }.into());
@@ -1192,7 +1200,7 @@ fn tab(page: SettingsPage) -> (&'static str, &'static str, &'static str) {
         SettingsPage::Connect => (
             "Oryva Connect",
             "Play on one device and control it from another signed in to the same account.",
-            "devices sync remote устройства",
+            "devices sync remote устройства синхронизация синхронизировать",
         ),
         SettingsPage::Discord => (
             "Discord RPC",
@@ -2010,6 +2018,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     OptionId::Prompt => &mut prefs.youtube_prompt,
                     OptionId::SyncLibrary => &mut prefs.youtube_library,
                     OptionId::AlsoLike => &mut prefs.yandex_also_like,
+                    OptionId::SyncQuality => &mut prefs.sync_quality,
+                    OptionId::SyncMix => &mut prefs.sync_mix,
+                    OptionId::SyncCrossfade => &mut prefs.sync_crossfade,
+                    OptionId::SyncEffects => &mut prefs.sync_effects,
                     OptionId::SyncTheme => {
                         if prefs.sync_theme != value {
                             let now = oryva_platform::connect::now();

@@ -883,8 +883,10 @@ impl State {
     }
 
     fn enqueue_selection(&mut self, tracks: Vec<Track>, play_next: bool) {
-        // RemoteAction has no append/insert. A load would replace the peer's queue.
-        if self.mirror.is_some() { return self.remote_unavailable(); }
+        if let Some(remote) = &mut self.mirror {
+            if !remote.enqueue(&tracks, play_next) { self.remote_unavailable(); }
+            return;
+        }
         self.desktop.enqueue_tracks(tracks, play_next);
         self.shown_queue_session = None;
     }
@@ -2343,8 +2345,6 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         }
     }
     if let Some(remote) = remote {
-        app.set_shuffle(false);
-        app.set_repeat(0);
         let queue_changed = state.shown_queue_session.take().is_some() || remote.dirty.replace(false);
         if queue_changed {
             app.set_queue_context_position(-1);
@@ -2362,7 +2362,6 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
             "Unavailable on remote devices"
         } else { "" }.into());
         app.set_player_loading_audio(false);
-        publish_audio_format(&app, None);
         app.set_player_load_progress(0);
         app.set_youtube_retry_session("".into());
         remote.publish(&app);
@@ -2982,6 +2981,13 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         move || if let Some(ui) = weak.upgrade() {
             let state = state.borrow();
             let desktop = &state.desktop;
+            if let Some(remote) = &state.mirror {
+                let mut rows = locale::stream_rows(ui.global::<Language>().get_selected() as usize,
+                    &remote.format, std::iter::empty());
+                rows.remove(0);
+                ui.global::<App>().set_stream_choices(ModelRc::new(VecModel::from(rows)));
+                return;
+            }
             let Some(audio) = &desktop.audio else { return };
             session.set(desktop.player.queue().session());
             let app = ui.global::<App>();
@@ -3951,7 +3957,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let state = state.clone();
         move || if let Some(ui) = weak.upgrade() {
             let mut state = state.borrow_mut();
-            if state.mirror.is_some() { state.remote_unavailable(); } else { state.desktop.toggle_shuffle(); }
+            if let Some(remote) = &mut state.mirror {
+                if !remote.mode(true) { state.remote_unavailable(); }
+            } else { state.desktop.toggle_shuffle(); }
             publish_player(&ui, &mut state);
         }
     });
@@ -3960,7 +3968,9 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let state = state.clone();
         move || if let Some(ui) = weak.upgrade() {
             let mut state = state.borrow_mut();
-            if state.mirror.is_some() { state.remote_unavailable(); } else { state.desktop.cycle_repeat(); }
+            if let Some(remote) = &mut state.mirror {
+                if !remote.mode(false) { state.remote_unavailable(); }
+            } else { state.desktop.cycle_repeat(); }
             publish_player(&ui, &mut state);
         }
     });
@@ -3978,8 +3988,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
         let weak = weak.clone();
         move |position| if let Some(ui) = weak.upgrade() {
             let mut state = state.borrow_mut();
-            if state.mirror.is_some() {
-                state.remote_unavailable();
+            if let Some(remote) = &mut state.mirror {
+                remote.remove(position);
             } else {
                 state.desktop.remove_queue_position(position);
                 state.shown_queue_session = None;

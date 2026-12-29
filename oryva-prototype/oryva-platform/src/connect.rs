@@ -21,6 +21,70 @@ use std::{
 const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 // Electron MAX_SEALED = 3600 base64 characters, including IV and GCM tag.
 const MAX_PLAINTEXT: usize = 3600 / 4 * 3 - 12 - 16;
+pub const MAX_QUEUE: usize = 4096;
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const PART: usize = 1800;
+const MAX_PARTS: usize = MAX_BODY / PART + 8;
+
+// Keep the relay envelope unchanged. Compress before splitting so common
+// artwork URLs and repeated metadata don't consume a post per few songs.
+fn frames(value: Value) -> Option<Vec<Value>> {
+    let body = serde_json::to_vec(&value).ok()?;
+    if body.len() <= MAX_PLAINTEXT { return Some(vec![value]); }
+    if body.len() > MAX_BODY { return None; }
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    gzip.write_all(&body).ok()?;
+    let data = gzip.finish().ok()?;
+    let group = rand::random::<u64>();
+    let count = data.len().div_ceil(PART);
+    if count > MAX_PARTS { return None; }
+    Some(data.chunks(PART).enumerate().map(|(i, bytes)| serde_json::json!({
+        "t":"queue-part", "group":group, "i":i, "n":count, "data":STANDARD.encode(bytes)
+    })).collect())
+}
+
+struct Parts {
+    group: u64,
+    started: Instant,
+    chunks: Vec<Option<Vec<u8>>>,
+    remaining: usize,
+}
+
+#[derive(Default)]
+struct Inbox {
+    recent: VecDeque<String>,
+    pending: VecDeque<Parts>,
+}
+
+impl Inbox {
+    fn assemble(&mut self, frame: Value) -> Option<Value> {
+        self.pending.retain(|p| p.started.elapsed() < Duration::from_secs(60));
+        if frame["t"] != "queue-part" { return Some(frame); }
+        let group = frame["group"].as_u64()?;
+        let n = usize::try_from(frame["n"].as_u64()?).ok()?;
+        let i = usize::try_from(frame["i"].as_u64()?).ok()?;
+        if n > MAX_PARTS || i >= n { return None; }
+        let bytes = STANDARD.decode(frame["data"].as_str()?).ok()?;
+        if bytes.is_empty() || bytes.len() > PART { return None; }
+        let pos = self.pending.iter().position(|p| p.group == group).unwrap_or_else(|| {
+            if self.pending.len() >= 4 { self.pending.pop_front(); }
+            self.pending.push_back(Parts { group, started: Instant::now(), chunks: vec![None; n], remaining: n });
+            self.pending.len() - 1
+        });
+        let parts = &mut self.pending[pos];
+        if parts.chunks.len() != n || parts.chunks[i].is_some() { return None; }
+        parts.chunks[i] = Some(bytes);
+        parts.remaining -= 1;
+        if parts.remaining != 0 { return None; }
+        let compressed: Vec<u8> = self.pending.remove(pos)?.chunks.into_iter().flatten().flatten().collect();
+        let mut body = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice()).take(MAX_BODY as u64 + 1)
+            .read_to_end(&mut body).ok()?;
+        if body.len() > MAX_BODY { return None; }
+        let message: Value = serde_json::from_slice(&body).ok()?;
+        matches!(message["t"].as_str(), Some("state" | "cmd" | "takeover")).then_some(message)
+    }
+}
 
 /// Fit the complete envelope, including UTF-8 device names and sender metadata.
 /// A state already carries the current track; a takeover must retain it.
@@ -345,7 +409,7 @@ fn relay_worker(
     mut input: tokio::sync::mpsc::Receiver<Arc<Publication>>,
     output: mpsc::SyncSender<Event>,
     online: Arc<Mutex<Statuses>>,
-    seen: Arc<Mutex<VecDeque<String>>>,
+    seen: Arc<Mutex<Inbox>>,
 ) {
     let report = |direction: usize, code: ResultCode| {
         if let Ok(mut statuses) = online.lock() {
@@ -524,19 +588,18 @@ fn relay_worker(
                         let Ok(mut recent) = seen.lock() else {
                             continue;
                         };
-                        if recent.iter().any(|previous| previous == text) {
+                        if recent.recent.iter().any(|previous| previous == text) {
                             continue;
                         }
+                        recent.recent.push_back(text.to_owned());
+                        if recent.recent.len() > 300 { recent.recent.pop_front(); }
+                        let Some(message) = recent.assemble(message) else { continue };
                         // Both relays carry the exact same ciphertext, as in Electron.
                         // Only remember a message after the bounded UI queue accepts it.
                         // Apply backpressure on this worker, never on the UI. Advancing
                         // `since` and dropping a full-queue command loses it permanently.
                         if output.send(Event::Incoming(message)).is_err() {
                             return Ok(());
-                        }
-                        recent.push_back(text.to_owned());
-                        if recent.len() > 300 {
-                            recent.pop_front();
                         }
                     }
                 }
@@ -575,7 +638,7 @@ fn start_link(keys: Keys) -> std::io::Result<Link> {
     let (send, input) = mpsc::sync_channel::<Value>(6);
     let (output, events) = mpsc::sync_channel(32);
     let online = Arc::new(Mutex::new(Statuses::default()));
-    let seen = Arc::new(Mutex::new(VecDeque::new()));
+    let seen = Arc::new(Mutex::new(Inbox::default()));
     let mut relays = Vec::new();
     for (index, relay) in RELAYS.into_iter().enumerate() {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
@@ -596,7 +659,9 @@ fn start_link(keys: Keys) -> std::io::Result<Link> {
                 if stopping.load(Ordering::Acquire) && !bye {
                     continue;
                 }
-                if let Some(text) = keys.seal(&value) {
+                for value in frames(value).into_iter().flatten() {
+                    if stopping.load(Ordering::Acquire) && !bye { break; }
+                    let Some(text) = keys.seal(&value) else { break };
                     let text = Arc::new(Publication {
                         text,
                         bye,
@@ -880,6 +945,27 @@ fn loopback_relay_reports_first_failure_and_rejects_html_streams() {
         drop(send);
         worker.join().unwrap();
         server.join().unwrap();
+    }
+}
+
+#[test]
+fn queue_frames_are_atomic_across_relays_and_fit_the_wire_limit() {
+    let keys = Keys::new("fixture");
+    let queue: Vec<_> = (0..500).map(|i| serde_json::json!({"id":i,"title":format!("Трек {i} 🎵")})).collect();
+    for msg in [serde_json::json!({"t":"cmd","action":{"type":"load","queue":queue}}),
+                serde_json::json!({"t":"takeover","queue":queue}),
+                serde_json::json!({"t":"state","state":{"queue":queue}})] {
+        let mut inbox = Inbox::default();
+        let mut parts = frames(msg.clone()).unwrap();
+        assert!(parts.len() > 1);
+        let first = parts.remove(0);
+        for part in parts.into_iter().rev() {
+            let text = keys.seal(&part).unwrap();
+            assert!(text.len() <= 3600);
+            assert!(inbox.assemble(keys.open(&text).unwrap()).is_none());
+            assert!(inbox.assemble(part).is_none());
+        }
+        assert_eq!(inbox.assemble(first), Some(msg));
     }
 }
 

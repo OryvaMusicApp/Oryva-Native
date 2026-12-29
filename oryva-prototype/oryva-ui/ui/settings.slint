@@ -15,7 +15,7 @@ export struct HiddenItem {
 }
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports, ClassicCover, OverlayRemember }
-export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube }
+export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube, SyncQuality, SyncMix, SyncCrossfade, SyncEffects }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
 export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray, Crossfade, OverlayRemember, Normalize, Mono, Balance }
 export struct SettingEntry { id: SettingId, title: string, description: string }
@@ -180,6 +180,7 @@ export global Settings {
     in property <int> discord-format;
     in property <bool> also-like;
     in property <bool> sync-theme;
+    in property <[IntegrationRow]> connect-audio;
     in property <string> device-name;
     in property <bool> device-phone;
     in property <string> pairing-code;
@@ -551,7 +552,7 @@ component MobileSettingRow inherits VerticalLayout {
     padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 10px;
     spacing: 6px;
     Text { text: root.title; color: Theme.foreground; font-size: 13.5px; font-weight: 500; wrap: word-wrap; }
-    Text { text: root.description; color: Theme.tertiary; font-size: 12px; wrap: word-wrap; }
+    if root.description != "": Text { text: root.description; color: Theme.tertiary; font-size: 12px; wrap: word-wrap; }
     @children
 }
 
@@ -684,7 +685,7 @@ component IntegrationRows inherits SettingCard {
     in property <[IntegrationRow]> entries;
     in property <bool> youtube;
     for row in root.entries: SettingRow {
-        title: Language.t(row.title); description: Language.t(row.description);
+        title: Language.t(row.title);
         font-family: Settings.shortcut-font;
         glyph: !root.youtube ? @image-url("") :
             row.option == IntegrationOption.LogoutYoutube ? @image-url("icons/logout.svg") :
@@ -1005,7 +1006,6 @@ component ProviderSettings inherits VerticalLayout {
             if root.yandex: SettingRow {
                 glyph: @image-url("icons/heart.svg"); font-family: Settings.shortcut-font;
                 title: Language.t("Also add to Liked Songs");
-                description: Language.t("Save matched tracks to the playlist and to your Liked Songs in Oryva.");
                 SettingSwitch {
                     label: Language.t("Also add to Liked Songs"); checked: Settings.also-like;
                     enabled: !Settings.yandex-account.busy && !Settings.import-busy && !Settings.import-ready;
@@ -1110,14 +1110,22 @@ component ConnectSettings inherits VerticalLayout {
     SettingCard {
         SettingRow {
             title: Language.t("Sync theme across all devices"); font-family: Settings.shortcut-font;
-            description: Language.t("Theme changes smoothly appear on linked Oryva Connect devices. Turning sync on or off applies to all devices. Liquid Glass uses the dark theme on desktop.");
             SettingSwitch {
                 checked: Settings.sync-theme; label: Language.t("Sync theme across all devices");
                 toggled(value) => { Settings.change-option(IntegrationOption.SyncTheme, value); }
             }
         }
+        for row in Settings.connect-audio: SettingRow {
+            title: Language.t(row.title); font-family: Settings.shortcut-font;
+            SettingSwitch {
+                checked: row.checked; label: Language.t(row.title);
+                toggled(value) => { Settings.change-option(row.option, value); }
+            }
+        }
+    }
+    SettingCard {
         SettingRow {
-            title: Language.t("Device name"); description: Language.t("How this device shows up on your other devices.");
+            title: Language.t("Device name");
             font-family: Settings.shortcut-font;
             Rectangle {
                 width: Shell.mobile ? min(190px, Shell.window-width * 0.44) : 220px; height: 36px; border-radius: 10px; background: Theme.hover;
@@ -1164,7 +1172,7 @@ component ConnectSettings inherits VerticalLayout {
                 if Settings.peers.length == 0 || (Settings.pairing-status != "" && Settings.pairing-status != "Connected"): VerticalLayout {
                     padding: 6px;
                     Text {
-                        text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status : "Sign in to the same account on your devices to switch playback between them.");
+                        text: Language.t(Settings.pairing-status != "" ? Settings.pairing-status : "Sign in to the same account on your other devices");
                         wrap: word-wrap; color: Theme.tertiary; font-size: 12.5px; line-height-factor: 1.5;
                     }
                 }
@@ -1527,14 +1535,14 @@ component DownloadSettings inherits VerticalLayout {
         }
         if Settings.query == "" && Shell.mobile: MobileSettingRow {
             title: Language.t("Space for downloads");
-            description: Settings.download-limit == 255 ? Language.t("Downloads use the available space on your device.") :
-                Language.format("About {count} songs. Downloads pause when full.", "" + Settings.download-limit * 256);
+            description: Settings.download-limit == 255 ? Language.t("No limit") :
+                "≈ " + Language.song-count(Language.selected, Settings.download-limit * 256);
             MobileQuota { downloads: true; }
         }
         if Settings.query == "" && !Shell.mobile: SettingRow {
             title: Language.t("Space for downloads"); font-family: Settings.shortcut-font;
-            description: Settings.download-limit == 255 ? Language.t("Downloads use the available space on your device.") :
-                Language.format("About {count} songs. Downloads pause when full.", "" + Settings.download-limit * 256);
+            description: Settings.download-limit == 255 ? Language.t("No limit") :
+                "≈ " + Language.song-count(Language.selected, Settings.download-limit * 256);
             Quota { downloads: true; }
         }
         if Settings.query == "": SettingRow {
@@ -1710,7 +1718,7 @@ component ColorScale inherits VerticalLayout {
 component AudioControls inherits SettingCard {
     for entry in Settings.audio-entries: VerticalLayout {
         if entry.id == SettingId.Normalize: SettingRow {
-            title: Language.t(entry.title); description: Language.t(entry.description);
+            title: Language.t(entry.title);
             SettingSwitch {
                 label: Language.t(entry.title); checked: Settings.normalize-volume;
                 toggled(value) => { Settings.change-mix(value, Settings.normalization-level, Settings.mono-audio, Settings.channel-balance); }
@@ -1725,7 +1733,7 @@ component AudioControls inherits SettingCard {
             }
         }
         if entry.id == SettingId.Mono: SettingRow {
-            title: Language.t(entry.title); description: Language.t(entry.description);
+            title: Language.t(entry.title);
             SettingSwitch {
                 label: Language.t(entry.title); checked: Settings.mono-audio;
                 toggled(value) => { Settings.change-mix(Settings.normalize-volume, Settings.normalization-level, value, Settings.channel-balance); }
@@ -1751,14 +1759,14 @@ component AudioControls inherits SettingCard {
         if entry.id == SettingId.Output || entry.id == SettingId.Crossfade: VerticalLayout {
             init => { if entry.id == SettingId.Output { Settings.refresh-outputs(); } }
             if Shell.mobile: MobileSettingRow {
-                title: Language.t(entry.title); description: Language.t(entry.description);
+                title: Language.t(entry.title);
                 Rectangle {
                     height: 36px;
                     AudioRouteSelect { route: entry; width: 100%; }
                 }
             }
             if !Shell.mobile: SettingRow {
-                title: Language.t(entry.title); description: Language.t(entry.description);
+                title: Language.t(entry.title);
                 AudioRouteSelect { route: entry; width: 206px; }
             }
         }
@@ -1794,14 +1802,7 @@ component ThemeColorPicker inherits Rectangle {
         }
         VerticalLayout {
             padding: 21px; spacing: 20px;
-            VerticalLayout {
-                spacing: 5px;
-                Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
-                Text {
-                    text: Language.t("Pick a color. Oryva softens it and adapts the rest of the palette.");
-                    color: Theme.secondary; font-size: 14px; wrap: word-wrap;
-                }
-            }
+            Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
             Rectangle {
                 height: 78px; border-radius: 14px; background: root.preview.mix(#111216, 0.08);
                 border-width: 1px; border-color: root.outline;
@@ -2926,7 +2927,7 @@ export component SettingsDialog inherits Rectangle {
                     VerticalLayout {
                         spacing: 3px;
                         Text { text: Language.t(Settings.title); color: Theme.foreground; font-size: Settings.page == SettingsPage.Account ? 17px : 20px; font-weight: 650; letter-spacing: -0.4px; height: Settings.page == SettingsPage.Account ? 24px : 30px; vertical-alignment: center; font-family: Settings.shortcut-font; }
-                        Text { text: Language.t(Settings.description); color: Theme.tertiary; font-size: 13px; wrap: word-wrap; min-height: 18px; font-family: Settings.shortcut-font; }
+                        if Settings.page == SettingsPage.About: Text { text: Language.t(Settings.description); color: Theme.tertiary; font-size: 13px; wrap: word-wrap; min-height: 18px; font-family: Settings.shortcut-font; }
                     }
                     VerticalLayout {
                         alignment: start;
@@ -2984,10 +2985,10 @@ export component SettingsDialog inherits Rectangle {
                     rows := VerticalLayout {
                         padding-top: Shell.mobile ? root.toolbar-bottom + 8px : 0px;
                         spacing: 16px; alignment: start; padding-bottom: 16px + root.scroll-end-inset;
-                        if Shell.mobile && Settings.page != SettingsPage.Account && Settings.page != SettingsPage.Profile && Settings.description != "": HorizontalLayout {
-                            padding-left: Settings.page == SettingsPage.About ? 42px : 0px;
+                        if Shell.mobile && Settings.page == SettingsPage.About && Settings.description != "": HorizontalLayout {
+                            padding-left: 42px;
                             Text {
-                                text: Language.t(Settings.description); color: Theme.tertiary; font-size: Settings.page == SettingsPage.About ? 12px : 13px;
+                                text: Language.t(Settings.description); color: Theme.tertiary; font-size: 12px;
                                 wrap: word-wrap; font-family: Settings.shortcut-font;
                             }
                         }
@@ -3023,7 +3024,7 @@ export component SettingsDialog inherits Rectangle {
                             for entry in Settings.playback-entries: playback-row := VerticalLayout {
                                 property <bool> stacked: Shell.mobile && (entry.id == SettingId.TrackClick || entry.id == SettingId.Resume);
                                 if playback-row.stacked: MobileSettingRow {
-                                    title: Language.t(entry.title); description: Language.t(entry.description);
+                                    title: Language.t(entry.title);
                                     Rectangle {
                                       height: 34px;
                                       SettingSegments {
@@ -3045,7 +3046,7 @@ export component SettingsDialog inherits Rectangle {
                                 title: Language.t(entry.title);
                                 description: entry.id == SettingId.CloseToTray && !Settings.tray-available
                                     ? Language.t("System tray unavailable. Closing the window will quit Oryva.")
-                                    : Language.t(entry.description);
+                                    : "";
                                 font-family: Settings.shortcut-font;
                                 if entry.id == SettingId.Exclusions: AccountButton {
                                     height: 34px; width: 118px; label: Language.t("Manage");
@@ -3101,7 +3102,7 @@ export component SettingsDialog inherits Rectangle {
                             spacing: 28px;
                             if Settings.theme-entries.length > 0 || (Settings.show-custom-color && Settings.theme == 10): SettingCard {
                                 for entry in Settings.theme-entries: SettingRow {
-                                    title: Language.t(entry.title); description: Language.t(entry.description);
+                                    title: Language.t(entry.title);
                                     if entry.id == SettingId.Language: AppearancePicker {}
                                     if entry.id == SettingId.Theme: AppearancePicker {
                                         names: Settings.themes; selected: Settings.theme-row;
@@ -3110,7 +3111,7 @@ export component SettingsDialog inherits Rectangle {
                                     }
                                 }
                                 if Settings.show-custom-color && Settings.theme == 10: SettingRow {
-                                    title: Language.t("Theme color"); description: Language.t("Pick a color. Oryva softens it and adapts the rest of the palette.");
+                                    title: Language.t("Theme color");
                                     SettingButton {
                                         width: 112px; label: Settings.custom-color; left-aligned: true;
                                         description: "Custom color: " + self.label; background: Theme.hover;
@@ -3124,7 +3125,7 @@ export component SettingsDialog inherits Rectangle {
                                 Text { text: Language.t("Library display"); font-size: 14px; font-weight: 600; height: 20px; vertical-alignment: center; color: Theme.foreground; }
                                 SettingCard {
                                     for entry in Settings.library-entries: SettingRow {
-                                        title: Language.t(entry.title); description: Language.t(entry.description);
+                                        title: Language.t(entry.title);
                                         SettingSwitch {
                                             property <SettingsToggle> setting: entry.id == SettingId.Liked ? SettingsToggle.Liked :
                                                 entry.id == SettingId.Cached ? SettingsToggle.Cached :
@@ -3173,8 +3174,8 @@ export component SettingsDialog inherits Rectangle {
                             if Shell.mobile && entry.id == SettingId.CacheLimit: MobileSettingRow {
                                 title: Language.t(entry.title);
                                 description: Settings.cache-available && Settings.cache-limit == 255 ?
-                                    Language.t("No size limit has been set for cached songs.") : Settings.cache-limit == 0 ? Language.t("Off") :
-                                    Language.format("About {count} songs. Least recently played songs are removed first.", "" + Settings.cache-limit * 256);
+                                    Language.t("No limit") : Settings.cache-limit == 0 ? Language.t("Off") :
+                                    "≈ " + Language.song-count(Language.selected, Settings.cache-limit * 256);
                                 MobileQuota {}
                             }
                             if entry.id != SettingId.LocalFiles && (!Shell.mobile || entry.id != SettingId.CacheLimit): SettingRow {
@@ -3185,8 +3186,8 @@ export component SettingsDialog inherits Rectangle {
                                         (Settings.freed-size == "" ? "" : Language.format("Freed {size}", Settings.freed-size) + " · ") +
                                         Language.song-count(Language.selected, Settings.cached-count) + " · " + Settings.cache-size) :
                                     entry.id == SettingId.CacheLimit && Settings.cache-available && Settings.cache-limit == 255 ?
-                                        Language.t("No size limit has been set for cached songs.") : Settings.cache-limit == 0 ? Language.t("Off") :
-                                        Language.format("About {count} songs. Least recently played songs are removed first.", "" + Settings.cache-limit * 256);
+                                        Language.t("No limit") : Settings.cache-limit == 0 ? Language.t("Off") :
+                                        "≈ " + Language.song-count(Language.selected, Settings.cache-limit * 256);
                                 if entry.id == SettingId.AudioCache: StorageAction { pending <=> body.pending-storage; }
                                 if entry.id == SettingId.CacheLimit: Quota {}
                             }
@@ -3425,7 +3426,7 @@ export component SettingsDialog inherits Rectangle {
                         }
                         if Settings.page == SettingsPage.Overlay && Settings.overlay-available: SettingCard {
                             for entry in Settings.overlay-entries: SettingRow {
-                                title: Language.t(entry.title); description: Language.t(entry.description);
+                                title: Language.t(entry.title);
                                 opacity: Settings.overlay-enabled || entry.id == SettingId.OverlayEnabled ? 1 : 0.4;
                                 animate opacity { duration: 200ms; }
                                 if entry.id == SettingId.OverlayEnabled: SettingSwitch {

@@ -123,6 +123,10 @@ pub struct Preferences {
     pub device_name: String,
     pub connect_account: bool,
     pub sync_theme: bool,
+    pub sync_quality: bool,
+    pub sync_mix: bool,
+    pub sync_crossfade: bool,
+    pub sync_effects: bool,
     pub theme_preference_version: u64,
     pub theme_version: u64,
     pub download_likes: bool,
@@ -260,6 +264,10 @@ impl Default for Preferences {
             device_name: String::new(),
             connect_account: false,
             sync_theme: false,
+            sync_quality: true,
+            sync_mix: true,
+            sync_crossfade: true,
+            sync_effects: true,
             theme_preference_version: 0,
             theme_version: 0,
             download_likes: false,
@@ -304,6 +312,17 @@ pub enum AudioQuality {
 
 impl AudioQuality {
     pub const CACHED: [Self; 4] = [Self::Kbps320, Self::High, Self::Standard, Self::Low];
+}
+
+#[test]
+fn connect_audio_switches_default_on_and_persist_independently() {
+    let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+    assert!(prefs.sync_quality && prefs.sync_mix && prefs.sync_crossfade && prefs.sync_effects);
+    prefs.sync_mix = false;
+    prefs.sync_effects = false;
+    let saved: Preferences = serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+    assert!(saved.sync_quality && saved.sync_crossfade && !saved.sync_mix && !saved.sync_effects);
+    assert!(!saved.sync_theme);
 }
 
 #[test]

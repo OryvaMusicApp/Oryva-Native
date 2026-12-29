@@ -134,6 +134,22 @@ fn manual_add_and_move_preserve_unselected_cursor_and_playing_occurrence() {
 }
 
 #[test]
+fn connect_keeps_transferred_order_even_with_shuffle_and_same_first_track() {
+    use oryva_core::playback_queue::{ContextUpdate, PlayOptions};
+    let mut queue = PlaybackQueue::default();
+    queue.set_shuffle(true, |_| 0);
+    for next in ["second", "replacement"] {
+        let tracks = vec![entry("a", "first"), entry("b", next), entry("a", "duplicate")];
+        queue.play_track(tracks[0].clone(), tracks, PlayOptions {
+            index: Some(0), context: ContextUpdate { context: Some(Some("connect".into())), cover: None },
+            ..Default::default()
+        }, |_| panic!("already shuffled"));
+        assert_eq!(order(&queue), ["first", next, "duplicate"]);
+        assert!(queue.is_shuffled());
+    }
+}
+
+#[test]
 fn shuffle_restores_master_order_with_manual_insertions() {
     let mut queue = PlaybackQueue::from_selection(
         vec![

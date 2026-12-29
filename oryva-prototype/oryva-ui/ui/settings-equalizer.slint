@@ -112,13 +112,13 @@ export component SettingsEqualizer inherits Rectangle {
         y: root.popup ? 0px : 20px; height: self.preferred-height;
         spacing: 16px;
         Rectangle {
-            height: 40px;
+            height: root.popup ? 40px : 22px;
             Text {
                 x: 0px; y: 0px; height: 19.5px; text: Language.t("Equalizer");
                 font-family: Settings.shortcut-font; font-size: 13px; font-weight: 600;
                 color: Theme.foreground; vertical-alignment: center;
             }
-            Text {
+            if root.popup: Text {
                 x: 0px; y: 23.5px; height: 16.5px; text: Language.t("Make the music sound your way");
                 font-family: Settings.shortcut-font; font-size: 11px;
                 color: Theme.tertiary; vertical-alignment: center;

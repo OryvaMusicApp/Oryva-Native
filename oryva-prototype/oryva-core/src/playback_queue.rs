@@ -283,8 +283,10 @@ impl PlaybackQueue {
             self.select_manually(index, draw_index);
             return;
         }
+        // A Connect handoff already carries the sender's exact playback order.
+        let transferred = context == Some("connect");
         let preserve = options.preserve_queue
-            || (options.index.is_some()
+            || (!transferred && options.index.is_some()
                 && self.entries.len() == next.len()
                 && self
                     .entries
@@ -293,7 +295,7 @@ impl PlaybackQueue {
         if !preserve {
             self.master.clone_from(&next);
             self.original_upcoming.clear();
-            if self.shuffled && next.len() > 1 {
+            if self.shuffled && !transferred && next.len() > 1 {
                 let at = slice_index(index, next.len());
                 let after = slice_index(index.saturating_add(1), next.len());
                 self.original_upcoming = next[after..].to_vec();

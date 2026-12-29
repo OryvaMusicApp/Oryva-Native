@@ -23,6 +23,16 @@ pub(crate) enum AudioChange {
     Effects { enabled: bool, gains: [f32; 10], reverb: bool, wet: f64 },
 }
 
+fn sync_allowed(action: &Value, prefs: &oryva_core::player_state::Preferences) -> bool {
+    match action["type"].as_str() {
+        Some("quality") => prefs.sync_quality,
+        Some("mix") => prefs.sync_mix,
+        Some("crossfade") => prefs.sync_crossfade,
+        Some("effects") => prefs.sync_effects,
+        _ => true,
+    }
+}
+
 impl AudioChange {
     pub(crate) fn effects(p: &oryva_core::player_state::Preferences) -> Self {
         Self::Effects { enabled: p.is_eq_enabled, gains: oryva_audio::normalize_eq_gains(&p.eq_gains),
@@ -59,6 +69,7 @@ impl AudioChange {
 }
 
 struct Peer {
+    queue_v2: bool,
     id: String,
     name: String,
     seen: u64,
@@ -94,7 +105,7 @@ struct Session {
 }
 
 fn wire(track: &Track) -> Option<Value> {
-    if track.id.starts_with("local:") || track.only_on_device.is_some() {
+    if track.id.starts_with("local:") || track.only_on_device.is_some() || track.catalog_unavailable == Some(true) {
         return None;
     }
     let cover = if track.cover_url.starts_with("https://")
@@ -144,6 +155,21 @@ fn remote_track(value: &Value) -> Option<Track> {
         explicit: value["explicit"].as_bool(),
         ..Default::default()
     })
+}
+
+fn apply_modes(state: &mut State, value: &Value) {
+    use oryva_core::models::RepeatMode;
+    if let Some(shuffle) = value["shuffle"].as_bool()
+        && shuffle != state.desktop.player.queue().is_shuffled() {
+        state.desktop.toggle_shuffle();
+    }
+    if let Some(&mode) = value["repeat"].as_u64().and_then(|i|
+        [RepeatMode::Off, RepeatMode::All, RepeatMode::One].get(usize::try_from(i).ok()?)) {
+        let _ = state.desktop.player.edit_queue(0., |q| {
+            q.set_repeat(mode);
+            PlaybackAction::Unchanged
+        });
+    }
 }
 
 impl Session {
@@ -227,10 +253,28 @@ impl Session {
         // A single UI tick can flush two deliberate, identical skips. Give
         // each frame a distinct timestamp without changing the v1 envelope.
         let time = now().max(self.last_sent.get().saturating_add(1));
-        payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":crate::settings::connect_device().kind,"lastSeen":time});
+        payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":crate::settings::connect_device().kind,"lastSeen":time,"queueV":2});
         payload["clock"] = json!(time.max(self.clock));
-        if !connect::fit_message(&mut payload) {
-            return false;
+        if payload["t"] == "state" {
+            if payload["state"]["queue"].is_array() && self.peers.iter().any(|peer| !peer.queue_v2) {
+                let mut legacy = payload.clone();
+                legacy["legacy"] = json!(true);
+                if let Some(q) = legacy["state"]["queue"].as_array_mut() { q.truncate(8); }
+                if let Some(s) = legacy["state"].as_object_mut() { s.remove("audio"); }
+                if !connect::fit_message(&mut legacy) || self.outbox.borrow().len() >= 31 { return false; }
+                self.outbox.borrow_mut().push_back(legacy);
+                if !self.peers.iter().any(|p| p.queue_v2) {
+                    self.last_sent.set(time);
+                    self.drain_outbox();
+                    return true;
+                }
+            }
+        } else if payload["t"] == "takeover" || payload["action"]["type"] == "load" {
+            let queue = if payload["t"] == "takeover" { &payload["queue"] } else { &payload["action"]["queue"] };
+            if !self.peers.iter().any(|p| p.queue_v2 && payload["to"] == p.id)
+                && (queue.as_array().is_some_and(|q| q.len() > 8) || !connect::fit_message(&mut payload.clone())) {
+                return false;
+            }
         }
         if self.outbox.borrow().len() >= 32 {
             return false;
@@ -284,11 +328,20 @@ impl Session {
             .entries()
             .iter()
             .skip(p.queue().cursor().max(0) as usize)
-            .take(8)
             .enumerate()
             .filter_map(|(i,t)| if i == 0 { track.clone() } else { wire(t) })
+            .take(connect::MAX_QUEUE)
             .collect();
+        let audio = state.desktop.audio.as_ref().map(|a| {
+            let f = a.metadata();
+            let (average, current) = a.measured_bps();
+            let (hz, bits) = a.backend_format();
+            json!({"codec":f.codec,"container":f.container,"channels":f.channels,"hz":f.hz,"bits":f.bits,
+                "kbps":f.kbps,"declared":f.declared_kbps,"current":current.saturating_add(500)/1000,
+                "average":average.saturating_add(500)/1000,"outputHz":hz,"outputBits":bits})
+        });
         let mut snapshot = json!({"track":track,"queue":queue,"status":status,
+            "shuffle":p.queue().is_shuffled(),"repeat":state.desktop.repeat_index(),"audio":audio,
             "positionMs":p.position_ms,"at":time,"volume":p.preferences.volume,
             "epoch":self.epoch,"rate":p.preferences.playback_rate,"pitch":p.preferences.pitch_semitones});
         let changed = self.last_state.as_ref().is_none_or(|old| {
@@ -300,10 +353,11 @@ impl Session {
                     0.0
                 };
             [
-                "track", "queue", "status", "volume", "epoch", "rate", "pitch",
+                "track", "queue", "status", "volume", "epoch", "rate", "pitch", "shuffle", "repeat",
             ]
             .iter()
             .any(|key| old[*key] != snapshot[*key])
+                || (old["audio"] != snapshot["audio"] && elapsed >= 5000)
                 || (expected - p.position_ms).abs() > 2500.0
         });
         if !force && !changed && elapsed < 25000 {
@@ -311,8 +365,17 @@ impl Session {
         }
         self.seq = time.max(self.seq.saturating_add(1));
         snapshot["seq"] = json!(self.seq);
+        let previous = self.last_state.as_ref().filter(|s| !force && self.peers.iter().all(|p| p.queue_v2)
+            && s["queue"] == snapshot["queue"] && s["epoch"] == snapshot["epoch"])
+            .and_then(|s| s["queueSeq"].as_u64());
+        snapshot["queueSeq"] = json!(previous.unwrap_or(self.seq));
         let message = if snapshot["track"].is_null() {
             json!({"t":"hello","requestState":false})
+        } else if previous.is_some() {
+            let queue = snapshot["queue"].take();
+            let message = json!({"t":"state","state":snapshot});
+            snapshot["queue"] = queue;
+            message
         } else {
             json!({"t":"state","state":snapshot.clone()})
         };
@@ -333,14 +396,15 @@ impl Session {
             .entries()
             .iter()
             .skip(p.queue().cursor().max(0) as usize)
-            .take(8)
             .enumerate()
             .filter_map(|(i,t)| if i == 0 { playing_wire(t, p.duration_ms) } else { wire(t) })
+            .take(connect::MAX_QUEUE + 1)
             .collect();
-        if !queue.is_empty()
+        if !queue.is_empty() && queue.len() <= connect::MAX_QUEUE
             && self.send(
                 settings,
                 json!({"t":"takeover","to":target,"queue":queue,
+            "shuffle":p.queue().is_shuffled(),"repeat":state.desktop.repeat_index(),
             "index":0,"positionMs":p.position_ms,"at":now(),"playing":matches!(p.status, Status::Playing | Status::Loading),"context":null}),
             )
         {
@@ -375,6 +439,7 @@ impl Session {
             return;
         }
         let is_state = value["t"] == "state";
+        if is_state && value["legacy"] == true { return; }
         if is_state
             && (!matches!(
                 value["state"]["status"].as_str(),
@@ -384,6 +449,13 @@ impl Session {
             return;
         }
         let addressed = value["to"] == self.id;
+        if is_state && value["state"]["queue"].is_null()
+            && let Some(sequence) = value["state"]["queueSeq"].as_u64()
+            && !state.mirror.as_ref().is_some_and(|m| m.id == id && m.queue_seq == Some(sequence)
+                && value["state"]["track"]["id"] == m.queue[0].id) {
+            self.probe(&settings);
+            return;
+        }
         if !self.replay.accept(id, sent, addressed, &value) {
             return;
         }
@@ -396,12 +468,14 @@ impl Session {
                 }
             } else {
                 peer.phone = from["kind"] == "phone";
+                peer.queue_v2 = from["queueV"] == 2;
                 peer.seen = now();
                 peer.last_message = sent;
                 peer.name = name.chars().take(40).collect();
             }
         } else if self.peers.len() < 32 {
             self.peers.push(Peer {
+                queue_v2: from["queueV"] == 2,
                 id: id.into(),
                 name: name.chars().take(40).collect(),
                 seen: now(),
@@ -494,6 +568,7 @@ impl Session {
                 if (confirmed || follow)
                     && let Some(mut remote) = Mirror::snapshot(id, remote_epoch, &value["state"])
                 {
+                    remote.extended = from["queueV"] == 2;
                     if playing {
                         state.desktop.toggle();
                     }
@@ -508,19 +583,21 @@ impl Session {
                     if let Some(old) = &mut state.mirror
                         && old.id == id
                     {
+                        if remote.queue_seq.is_some() && value["state"]["queue"].is_null() {
+                            std::mem::swap(&mut remote.queue, &mut old.queue);
+                            remote.dirty.set(old.dirty.get());
+                        }
                         remote.commands = std::mem::take(&mut old.commands);
                         remote.overloaded = old.overloaded;
                         remote.unmuted = old.unmuted;
                     }
-                    let missing = remote
-                        .queue
-                        .iter()
-                        .filter(|t| state.index_of(&t.id).is_none())
-                        .cloned()
-                        .collect();
-                    state.register_tracks(missing);
-                    for track in &remote.queue {
-                        if let Some(index) = state.index_of(&track.id) { state.fill_queue_artwork(index); }
+                    if remote.dirty.get() {
+                        let missing = remote.queue.iter().filter(|t| state.index_of(&t.id).is_none())
+                            .cloned().collect();
+                        state.register_tracks(missing);
+                        for track in &remote.queue {
+                            if let Some(index) = state.index_of(&track.id) { state.fill_queue_artwork(index); }
+                        }
                     }
                     state.mirror = Some(remote);
                     if confirmed {
@@ -538,7 +615,7 @@ impl Session {
                 state.save_playback_preferences(ui);
             }
             "takeover" if addressed => {
-                let Some(tracks) = value["queue"].as_array().filter(|q| q.len() <= 8) else {
+                let Some(tracks) = value["queue"].as_array().filter(|q| q.len() <= connect::MAX_QUEUE) else {
                     return;
                 };
                 let Some(index) = value["index"]
@@ -564,6 +641,7 @@ impl Session {
                 };
                 self.was_active = false;
                 detach(ui, state);
+                apply_modes(state, &value);
                 state
                     .desktop
                     .play_tracks_at(queue, index, "connect", pos + transit);
@@ -596,6 +674,7 @@ impl Session {
                         }
                     }
                     "mix" | "crossfade" | "quality" | "effects" => {
+                        if !sync_allowed(action, &state.desktop.player.preferences) { return; }
                         let Ok(change) = serde_json::from_value::<AudioChange>(action.clone()) else { return };
                         if !change.apply(state) { return; }
                         crate::settings::publish(ui, &state.desktop.player.preferences);
@@ -618,8 +697,18 @@ impl Session {
                         );
                         state.save_playback_preferences(ui);
                     }
-                    "load" => {
-                        let Some(tracks) = action["queue"].as_array().filter(|q| q.len() <= 8)
+                    "modes" => apply_modes(state, action),
+                    "remove" => {
+                        let queue = state.desktop.player.queue();
+                        let Some(offset) = action["index"].as_u64().filter(|&n| n < connect::MAX_QUEUE as u64) else { return };
+                        let Some((index, _)) = queue.entries().iter().enumerate()
+                            .skip(queue.cursor().max(0) as usize).filter(|(_, t)| wire(t).is_some())
+                            .nth(offset as usize).filter(|(_, t)| action["id"] == t.id) else { return };
+                        state.desktop.remove_queue_position(index as i32);
+                        state.shown_queue_session = None;
+                    }
+                    "load" | "enqueue" => {
+                        let Some(tracks) = action["queue"].as_array().filter(|q| !q.is_empty() && q.len() <= connect::MAX_QUEUE)
                         else {
                             return;
                         };
@@ -628,14 +717,17 @@ impl Session {
                         else {
                             return;
                         };
-                        let Some(index) = action["index"]
-                            .as_u64()
-                            .and_then(|i| usize::try_from(i).ok())
-                            .filter(|&i| i < queue.len())
-                        else {
-                            return;
-                        };
-                        state.desktop.play_tracks(queue, index, "connect");
+                        if action["type"] == "enqueue" {
+                            let Some(next) = action["next"].as_bool() else { return };
+                            if next && queue.len() != 1 { return; }
+                            state.desktop.enqueue_tracks(queue, next);
+                            state.shown_queue_session = None;
+                        } else {
+                            let Some(index) = action["index"].as_u64()
+                                .and_then(|i| usize::try_from(i).ok()).filter(|&i| i < queue.len())
+                                else { return };
+                            state.desktop.play_tracks(queue, index, "connect");
+                        }
                     }
                     "reorder" => {
                         let Some(from) = action["fromIndex"]
@@ -701,7 +793,9 @@ impl Session {
         }
     }
 
-    fn flush(&self, settings: &Settings, remote: &mut Mirror) {
+    fn flush(&self, settings: &Settings, state: &mut State) {
+        let Some(remote) = &mut state.mirror else { return };
+        remote.commands.retain(|action| sync_allowed(action, &state.desktop.player.preferences));
         if std::mem::take(&mut remote.overloaded) {
             settings.set_pairing_status("Couldn’t complete this step. Try again.".into());
         }
@@ -754,7 +848,7 @@ pub(super) fn clear(settings: &Settings) {
 pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let (link, replies) = Link::fixture(8);
     let mut session = Session::new(state, link, false, None);
-    let peer = json!({"id":"fixture","name":"Fixture","lastSeen":now()});
+    let peer = json!({"id":"fixture","name":"Fixture","lastSeen":now(),"queueV":2});
     let local = session.id.clone();
     let command = |action: Value| json!({"t":"cmd","from":peer,"to":local,"action":action});
     let mut wrong = command(json!({"type":"pause"}));
@@ -786,8 +880,19 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     }
     let app = ui.global::<crate::App>();
     assert!(!app.get_playing());
+    let extra = json!({"id":"fixture:extra","title":"Extra","artists":"Fixture","durationMs":12000});
+    session.receive(ui, state, command(json!({"type":"enqueue","next":true,"queue":[extra]})));
+    let added = replies.try_recv().unwrap();
+    assert_eq!(added["state"]["queue"][1]["id"], "fixture:extra");
+    session.receive(ui, state, command(json!({"type":"remove","index":1,"id":"fixture:extra"})));
+    let removed = replies.try_recv().unwrap();
+    assert_ne!(removed["state"]["queue"][1]["id"], "fixture:extra");
     assert!((app.get_volume() - 0.25).abs() < 0.001);
     assert!(!AudioChange::Crossfade { seconds: 21 }.apply(state));
+    state.desktop.player.preferences.sync_crossfade = false;
+    session.receive(ui, state, command(json!({"type":"crossfade","seconds":15})));
+    assert_eq!(state.desktop.player.preferences.crossfade_seconds, 10);
+    state.desktop.player.preferences.sync_crossfade = true;
     assert!(!AudioChange::Mix { normalize: false, level: 0, mono: true, balance: 101 }.apply(state));
     let prefs = &state.desktop.player.preferences;
     assert_eq!((prefs.normalize_volume, prefs.normalization_level, prefs.channel_balance), (true, 2, -35));
@@ -799,6 +904,7 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let track =
         json!({"id":"fixture:phone","title":"Remote track","artists":"Fixture","durationMs":12000});
     let snapshot = json!({"t":"state","from":peer,"state":{
+        "shuffle":true,"repeat":2,"audio":{"codec":"AAC","current":96,"average":97,"outputHz":44100,"outputBits":32},
         "track":track,"queue":[track,wire(state.desktop.player.queue().current().unwrap())],
         "positionMs":6000,"volume":0.75,"status":"playing","seq":6,"epoch":now()+2000}});
     // A faster presence relay overtakes the snapshot after reconnection.
@@ -811,6 +917,9 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     assert_eq!(session.peers.len(), 1);
     assert_eq!(session.peers[0].name, "Renamed");
     assert_eq!(app.get_now_title(), "Remote track");
+    assert!(app.get_shuffle() && app.get_repeat() == 2);
+    assert_eq!(app.get_audio_codec(), "AAC");
+    assert_eq!((app.get_audio_kbps(), app.get_average_kbps()), (96,97));
     assert!(app.get_playing());
     assert_eq!(state.mirror.as_ref().unwrap().queue.len(), 2);
     // The phone is the active device: Discord must follow it, not the local
@@ -821,7 +930,7 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     assert_eq!(transport, crate::discord::PresenceState::Playing);
     let local_count = state.desktop.player.queue().entries().len();
     let local_session = state.desktop.player.queue().session();
-    state.enqueue(&[0], true);
+    state.enqueue_selection(vec![Track { id: "local:test".into(), ..Track::default() }], true);
     assert!(state.remote_notice_until.is_some());
     state.play_selection(vec![Track { id: "local:test".into(), ..Track::default() }], 0, "local");
     assert!(state.mirror.as_ref().unwrap().commands.is_empty());
@@ -829,10 +938,10 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
         id: format!("fixture:{i}"), title: "Test".into(), ..Track::default()
     }).collect();
     state.shuffle_selection(tracks, "mix");
-    session.flush(&settings, state.mirror.as_mut().unwrap());
+    session.flush(&settings, state);
     let load = replies.try_recv().unwrap();
     assert_eq!(load["action"]["type"], "load");
-    assert_eq!(load["action"]["queue"].as_array().unwrap().len(), 8);
+    assert_eq!(load["action"]["queue"].as_array().unwrap().len(), 30);
     assert_eq!(state.desktop.player.queue().entries().len(), local_count);
     assert_eq!(state.desktop.player.queue().session(), local_session);
     let remote = state.mirror.as_mut().unwrap();
@@ -842,7 +951,10 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     remote.volume(0.8);
     remote.audio(AudioChange::Crossfade { seconds: 5 });
     remote.audio(AudioChange::Crossfade { seconds: 10 });
-    session.flush(&settings, remote);
+    remote.audio(AudioChange::Quality { index: 1 });
+    state.desktop.player.preferences.sync_quality = false;
+    session.flush(&settings, state);
+    state.desktop.player.preferences.sync_quality = true;
     for kind in ["pause", "seek", "volume", "crossfade"] {
         let cmd = replies.try_recv().unwrap();
         assert_eq!(cmd["to"], "fixture");
@@ -852,6 +964,7 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
             assert_eq!(cmd["action"]["positionMs"], 6000.);
         }
     }
+    assert!(replies.try_recv().is_err());
     let mut paused = snapshot;
     paused["state"]["status"] = json!("paused");
     paused["state"]["seq"] = json!(7);
@@ -1086,9 +1199,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
         let online = session.health == Health::Connected;
         // Timestamp commands when issued, even during a transient outage.
         // The relay queues enforce Retry-After and expire undelivered frames.
-        if let Some(remote) = &mut state.borrow_mut().mirror {
-            session.flush(&settings, remote);
-        }
+        session.flush(&settings, &mut state.borrow_mut());
         if !online {
             session.probe(&settings);
         } else {

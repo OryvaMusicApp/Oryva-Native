@@ -124,13 +124,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert!(shell.get_settings_open(), "dragging the backdrop must not dismiss settings");
                 scroll_backdrop();
                 assert!(settings.get_autoplay());
-                click(window, right - 64.0, top + 182.0);
+                click(window, right - 64.0, top + 150.0);
                 assert!(!settings.get_autoplay(), "autoplay switch did not receive the click");
             }
             2 => {
                 assert_eq!(app.get_scroll_offset(), 0.0, "scrolling the backdrop moved Home");
                 assert!(!settings.get_playback_entries().iter().any(|e| e.id == crate::SettingId::TrackClick));
-                click(window, right - 85.0, top + 241.0);
+                click(window, right - 85.0, top + 202.0);
                 assert!(!settings.get_resume(), "startup mode did not change");
             }
             3 => {
@@ -144,12 +144,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             4 => {
                 // LibraryPopup reveals the rows after the opening click.
                 if popup_phase == 0 {
-                    click(window, right - 110.0, top + 124.0);
+                    click(window, right - 110.0, top + 98.0);
                     popup_phase = 1;
                     return;
                 }
                 popup_phase = 0;
-                click(window, right - 110.0, top + 392.0);
+                click(window, right - 110.0, top + 368.0);
                 assert_eq!(settings.get_theme(), 2, "theme menu did not select Violet");
             }
             5 => {
@@ -165,28 +165,28 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                         let seen = clicked.clone();
                         settings.on_open_tray_help(move || seen.set(true));
                         settings.set_gnome_tray(true);
-                        click(window, right - 110.0, top + 182.0);
+                        click(window, right - 110.0, top + 161.0);
                         assert!(clicked.get(), "GNOME extension link must receive pointer clicks");
                         settings.set_gnome_tray(false);
                         clicked.set(false);
-                        click(window, right - 110.0, top + 182.0);
+                        click(window, right - 110.0, top + 161.0);
                         assert!(!clicked.get(), "GNOME help must be hidden on other desktops");
                     }
                     assert!(settings.get_close_to_tray());
-                    click(window, right - 64.0, top + 124.0);
+                    click(window, right - 64.0, top + 101.0);
                     assert!(settings.get_close_to_tray(), "unavailable tray must preserve the preference");
                     settings.set_tray_available(true);
-                    click(window, right - 64.0, top + 124.0);
+                    click(window, right - 64.0, top + 98.0);
                     assert!(!settings.get_close_to_tray(), "available tray must allow disabling");
                     settings.set_tray_available(false);
-                    click(window, right - 64.0, top + 124.0);
+                    click(window, right - 64.0, top + 101.0);
                     assert!(!settings.get_close_to_tray(), "cannot enable an unavailable tray");
                 }
                 click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Liked Songs".into() });
                 assert_eq!(settings.get_theme_entries().row_count(), 0);
                 assert_eq!(settings.get_library_entries().row_count(), 1);
-                click(window, right - 64.0, top + 150.0);
+                click(window, right - 64.0, top + 126.0);
                 assert!(!settings.get_show_liked(), "Library visibility switch did not change");
                 assert!(!app.get_library_rows().iter().any(|row| row.kind == 0));
                 click(window, left + 222.0, top + 34.0);
@@ -195,7 +195,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             }
             6 => {
                 assert!(!settings.get_show_quality() && !settings.get_show_diagnostics());
-                click(window, right - 182.0, top + 123.0);
+                click(window, right - 182.0, top + 102.0);
                 assert!(app.get_eq_enabled(), "equalizer switch did not change");
                 click(window, left + 222.0, top + 34.0);
                 click(window, left + 102.0, top + 282.0);
@@ -207,13 +207,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::System, Key::F9.into(), 0), ShortcutAction::Mute);
                 settings.invoke_reset_shortcut(ShortcutScope::System, ShortcutAction::Mute);
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::System, Key::F9.into(), 0), ShortcutAction::None);
-                click(window, left + 585.0, top + 117.0);
+                click(window, left + 585.0, top + 96.0);
                 assert_eq!(settings.get_shortcut_scope(), ShortcutScope::Overlay);
                 assert_eq!(settings.get_shortcut_rows().iter().map(|row| row.entries.row_count()).sum::<usize>(), 9);
             }
             7 => {
-                click(window, right - 80.0, top + 532.0);
-                click(window, right - 65.0, top + 582.0);
+                click(window, right - 80.0, top + 511.0);
+                click(window, right - 65.0, top + 561.0);
                 assert!(!settings.get_volume_repeats(), "repeat mode did not change");
                 assert_eq!(settings.get_volume_step(), 10, "volume step did not change");
                 window.dispatch_event(WindowEvent::PointerScrolled {
@@ -249,7 +249,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             }
             10 => {
                 match popup_phase {
-                    0 => click(window, right - 110.0, top + 124.0),
+                    0 => click(window, right - 110.0, top + 101.0),
                     1 => {
                         window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                         assert!(shell.get_settings_open(), "Escape should close only the quality menu");
@@ -274,7 +274,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, left + 222.0, top + 34.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Pause on device change".into() });
                 assert!(settings.get_pause_on_device_change());
-                click(window, right - 64.0, top + 124.0);
+                click(window, right - 64.0, top + 98.0);
                 assert!(!settings.get_pause_on_device_change());
             }
             11 => {
@@ -296,17 +296,17 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, left + 222.0, top + 34.0);
                 click(window, left + 102.0, top + 282.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
-                click(window, left + 420.0, top + 161.0);
+                click(window, left + 420.0, top + 140.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Toggle audio mute".into() });
                 assert_eq!(settings.get_shortcut_rows().row_count(), 1);
-                click(window, left + 350.0, top + 215.0);
+                click(window, left + 350.0, top + 194.0);
                 assert_eq!(settings.get_recording(), crate::ShortcutAction::Mute);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "q".into() });
                 assert!(settings.get_shortcut_message().contains("Already used"));
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(shell.get_settings_open());
                 assert_eq!(settings.get_recording(), ShortcutAction::None);
-                click(window, left + 350.0, top + 215.0);
+                click(window, left + 350.0, top + 194.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "u".into() });
                 assert_eq!(settings.get_recording(), crate::ShortcutAction::None);
                 assert_eq!(settings.get_shortcut_rows().row_data(0).unwrap().entries.row_data(0).unwrap().keys.row_data(0).unwrap(), "U");
@@ -332,7 +332,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 window.dispatch_event(WindowEvent::KeyPressed { text: "Switch to main window".into() });
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
                 assert_eq!(settings.get_shortcut_rows().row_count(), 1);
-                click(window, left + 350.0, top + 215.0);
+                click(window, left + 350.0, top + 194.0);
                 assert_eq!(settings.get_recording_scope(), ShortcutScope::Overlay);
                 assert_eq!(settings.get_recording(), ShortcutAction::FocusMain);
                 window.dispatch_event(WindowEvent::KeyPressed { text: "l".into() });
@@ -401,11 +401,11 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 click(window, 35.0, height - 40.0);
             }
             15 => {
-                click(window, right - 44.0, top + 162.0);
+                click(window, right - 44.0, top + 141.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(shell.get_settings_open());
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Overlay, "q".into(), 0), ShortcutAction::FocusMain);
-                click(window, right - 44.0, top + 162.0);
+                click(window, right - 44.0, top + 141.0);
                 click(window, width / 2.0 + 65.0, height / 2.0 + 38.0);
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Overlay, "f".into(), 0), ShortcutAction::FocusMain);
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::Main, "m".into(), 0), ShortcutAction::Mute);
@@ -427,16 +427,16 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_overlay_entries().row_count(), 1);
             }
             16 => {
-                click(window, right - 94.0, top + 124.0);
+                click(window, right - 94.0, top + 98.0);
                 assert_eq!(settings.get_recording(), ShortcutAction::ToggleOverlay);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(shell.get_settings_open());
-                click(window, right - 94.0, top + 124.0);
+                click(window, right - 94.0, top + 98.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::F8.into() });
                 assert!(settings.get_overlay_shortcut_customized());
                 assert_eq!(settings.get_overlay_shortcut(), "F8");
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::System, Key::F8.into(), 0), ShortcutAction::ToggleOverlay);
-                click(window, right - 200.0, top + 124.0);
+                click(window, right - 200.0, top + 98.0);
                 assert!(!settings.get_overlay_shortcut_customized());
                 settings.invoke_search("".into());
                 let mut state = state.borrow_mut();
@@ -450,31 +450,31 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_select_page(crate::SettingsPage::Spotify);
             }
             17 => {
-                click(window, right - 64.0, top + 391.0);
+                click(window, right - 64.0, top + 370.0);
                 assert!(settings.get_hide_spotify_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "spotify"));
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 settings.invoke_select_page(crate::SettingsPage::Yandex);
             }
             18 => {
-                click(window, right - 64.0, top + 329.0);
+                click(window, right - 64.0, top + 308.0);
                 assert!(settings.get_hide_yandex_imports());
                 assert!(!app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 assert!(app.get_library_rows().iter().any(|r| r.id == "unmarked"));
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert!(restored.player.preferences.hide_yandex_imports && restored.player.preferences.hide_spotify_imports);
-                click(window, right - 64.0, top + 329.0);
+                click(window, right - 64.0, top + 308.0);
                 assert!(app.get_library_rows().iter().any(|r| r.id == "yandex"));
                 settings.invoke_set_theme(10);
                 settings.invoke_search("Custom color".into());
                 assert!(settings.get_show_custom_color());
             }
             19 => {
-                click(window, right - 94.0, top + 124.0);
+                click(window, right - 94.0, top + 98.0);
                 window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
                 assert!(shell.get_settings_open());
                 assert_eq!(settings.get_custom_color(), "#1234AB");
-                click(window, right - 94.0, top + 124.0);
+                click(window, right - 94.0, top + 98.0);
                 // Select the second suggested color, then save the draft.
                 click(window, width / 2.0 - 108.0, height / 2.0 - 55.0);
                 assert_eq!(settings.get_custom_color(), "#1234AB");
@@ -488,7 +488,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 // Open each language menu on a separate frame so the list
                 // receives focus and the previous popup can finish closing.
                 if popup_phase == 0 || popup_phase == 2 {
-                    click(window, right - 110.0, top + 124.0);
+                    click(window, right - 110.0, top + 98.0);
                     popup_phase += 1;
                     return;
                 }
@@ -505,7 +505,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(language.invoke_translate(2, "Clear {size}?".into(), "2 MB".into()), "Очистить 2 MB?");
                 let locale_path = crate::desktop::profile_dir().unwrap().join("locale");
                 assert_eq!(std::fs::read_to_string(&locale_path).unwrap(), "ru");
-                click(window, right - 110.0, top + 178.0);
+                click(window, right - 110.0, top + 154.0);
                 assert_eq!(language.get_selected(), 0);
                 assert_eq!(std::fs::read_to_string(locale_path).unwrap(), "en");
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
@@ -3122,6 +3122,8 @@ mod menu_tests {
         }])));
         settings.set_page(crate::SettingsPage::Connect);
         settings.set_title("Oryva Connect".into());
+        crate::settings::publish(&ui, &Default::default());
+        assert_eq!(settings.get_connect_audio().row_count(), 4);
         settings.set_device_name("Android".into());
         settings.set_connect_channel("fixture".into());
         settings.set_pairing_code("TEST-CODE-ABCD-EFGH".into());
@@ -3133,6 +3135,12 @@ mod menu_tests {
         clock.settled_frame(&ui);
         click(ui.window(), 112., 158.);
         for label in ["connect", "about"] {
+            if label == "connect" {
+                clock.settled_frame(&ui);
+                ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(175., 335.), delta_x: 0., delta_y: -1200.,
+                });
+            }
             if label == "about" {
                 settings.set_title("About".into());
                 settings.set_version("v2.0.0.219-local".into());
@@ -3145,7 +3153,7 @@ mod menu_tests {
                     frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
             }
             if label == "connect" {
-                click(ui.window(), 180., 667.);
+                click(ui.window(), 180., 795.);
                 assert_eq!(action.get(), 9);
             } else {
                 for (x, y, expected) in [(100., 305., 4), (100., 370., 0), (250., 370., 1), (100., 416., 2)] {
@@ -3479,8 +3487,8 @@ mod menu_tests {
         clock.settled_frame(&ui);
         assert_eq!(&*requested.borrow(), &[""]);
         assert_eq!(settings.get_page(), SettingsPage::Account);
-        for (x, y, dialog) in [(950., 275., AccountDialog::Email), (950., 327., AccountDialog::Password),
-            (710., 603., AccountDialog::Delete)] {
+        for (x, y, dialog) in [(950., 258., AccountDialog::Email), (950., 310., AccountDialog::Password),
+            (710., 586., AccountDialog::Delete)] {
             click(ui.window(), x, y);
             slint::platform::update_timers_and_animations();
             assert_eq!(settings.get_account_dialog(), dialog);
@@ -3514,7 +3522,7 @@ mod menu_tests {
         auth.set_can_change_email(false);
         auth.set_pending_email("".into());
         settings.on_open_about_link(|_| panic!("account actions must stay in the app"));
-        for (x, y, dialog) in [(710., 603., AccountDialog::Delete), (950., 275., AccountDialog::Email)] {
+        for (x, y, dialog) in [(710., 586., AccountDialog::Delete), (950., 258., AccountDialog::Email)] {
             requested.borrow_mut().clear();
             click(ui.window(), x, y);
             slint::platform::update_timers_and_animations();
@@ -3530,17 +3538,17 @@ mod menu_tests {
         requested.borrow_mut().clear();
         auth.invoke_manage_sessions("".into());
         // The current device has no action. The other row requires confirmation.
-        click(ui.window(), 950., 450.);
-        click(ui.window(), 950., 450.);
+        click(ui.window(), 950., 433.);
+        click(ui.window(), 950., 433.);
         assert_eq!(&*requested.borrow(), &[""]);
-        click(ui.window(), 990., 545.);
+        click(ui.window(), 990., 528.);
         assert_eq!(&*requested.borrow(), &[""]);
-        click(ui.window(), 990., 545.);
+        click(ui.window(), 990., 528.);
         assert_eq!(&*requested.borrow(), &["", "phone"]);
         // The header action also requires a second click.
-        click(ui.window(), 960., 490.);
+        click(ui.window(), 960., 473.);
         assert_eq!(&*requested.borrow(), &["", "phone"]);
-        click(ui.window(), 960., 490.);
+        click(ui.window(), 960., 473.);
         assert_eq!(&*requested.borrow(), &["", "phone", "revoke-others"]);
         let advance = |seconds| {
             clock.0.set(clock.0.get() + Duration::from_secs(seconds));
