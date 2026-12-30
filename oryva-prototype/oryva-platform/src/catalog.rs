@@ -383,8 +383,36 @@ pub struct Catalog {
     youtube_visitor: Arc<Mutex<YoutubeVisitor>>,
     last_audio_profile: Arc<AtomicU8>,
     playback_backoff: Arc<Mutex<PlaybackBackoff>>,
+    next_search: Arc<Mutex<Option<PlaybackSearch>>>,
+    account_reload: Arc<Mutex<Option<Instant>>>,
     oryva: Url,
     pub(crate) soundcloud: crate::soundcloud::SoundCloud,
+}
+
+// Only public search metadata. Audio selection still requires the primary verdict.
+struct PlaybackSearch {
+    id: String,
+    query: String,
+    stop: Arc<AtomicBool>,
+    rows: std::sync::mpsc::Receiver<Result<Vec<Track>, String>>,
+}
+
+impl Drop for PlaybackSearch {
+    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
+}
+
+impl PlaybackSearch {
+    fn finish(self, cancelled: &AtomicBool, deadline: Option<Instant>) -> Result<Vec<Track>, String> {
+        while !cancelled.load(Ordering::Relaxed) {
+            if deadline.is_some_and(|end| Instant::now() >= end) { return Err("Search timed out".into()); }
+            match self.rows.recv_timeout(Duration::from_millis(25)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(_) => continue,
+            }
+        }
+        Err("Search cancelled".into())
+    }
 }
 
 // Keep only the last affected track in memory. Never retain a media URL.
@@ -394,18 +422,50 @@ struct PlaybackBackoff {
     track: String,
     last_failure: Option<Instant>,
     shortened_until: Option<Instant>,
+    network_until: Option<Instant>,
 }
 
 impl PlaybackBackoff {
+    fn playback_limit(&self, id: &str, now: Instant) -> Option<Duration> {
+        self.primary_budget(id, now).or_else(|| {
+            let recent_failure = self.last_failure.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(90));
+            let recent_window = self.network_until.is_some_and(|end| now.saturating_duration_since(end) < Duration::from_secs(60));
+            (recent_failure || recent_window).then_some(Duration::from_secs(6))
+        })
+    }
+
     fn for_track(&mut self, id: &str) -> &mut Self {
         if self.track != id {
-            *self = Self { track: id.to_owned(), ..Default::default() };
+            *self = Self { track: id.to_owned(), network_until: self.network_until, ..Default::default() };
         }
         self
     }
 
     fn shortened(&self, now: Instant) -> bool {
         self.shortened_until.is_some_and(|end| now < end)
+    }
+
+    fn primary_budget(&self, id: &str, now: Instant) -> Option<Duration> {
+        if self.track == id && self.shortened(now) {
+            Some(Duration::from_secs(2))
+        } else if self.network_until.is_some_and(|end| now < end) {
+            Some(Duration::from_secs(3))
+        } else {
+            None
+        }
+    }
+
+    fn observe_track(&mut self, id: &str, now: Instant, error: Option<&str>) {
+        if error.is_some() && self.network_until.is_some_and(|end| now < end) { return; }
+        let previous = self.last_failure;
+        let changed = self.track != id;
+        self.for_track(id).observe(now, error);
+        // Two distinct recordings failed on both the media host and the relay.
+        if changed && self.last_failure.is_some()
+            && previous.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(90)) {
+            self.network_until = Some(now + Duration::from_secs(60));
+            self.last_failure = None;
+        }
     }
 
     fn observe(&mut self, now: Instant, error: Option<&str>) {
@@ -613,6 +673,8 @@ impl Catalog {
         Ok(Self { client, youtube_direct, youtube_visitor: Arc::new(Mutex::new(YoutubeVisitor::default())),
             last_audio_profile: Arc::new(AtomicU8::new(0)),
             playback_backoff: Default::default(),
+            next_search: Default::default(),
+            account_reload: Default::default(),
             oryva, element: Default::default(), soundcloud: crate::soundcloud::SoundCloud::new()? })
     }
 
@@ -1634,6 +1696,56 @@ impl Catalog {
         self.retrieve_audio(&track.id, quality, cancelled, AudioLoad::Prefetch, None, Some(progress))
     }
 
+    pub fn reset_playback_search(&mut self) {
+        if let Ok(mut next) = self.next_search.lock() { next.take(); }
+        self.next_search = Default::default();
+        self.account_reload = Default::default();
+        self.playback_backoff = Default::default();
+    }
+
+    fn adaptive_playback(&self, track: &Track) -> bool {
+        self.oryva.as_str().trim_end_matches('/') == ORYVA_API
+            && youtube_video_id(&track.id).is_some()
+            && !track.title.trim().is_empty() && !track.artists.trim().is_empty()
+            && track.duration_ms.is_finite() && track.duration_ms > 0.
+    }
+
+    pub fn prefetch_playback_search(&self, track: Option<&Track>) {
+        let Ok(mut next) = self.next_search.try_lock() else { return };
+        let Some(track) = track else { next.take(); return };
+        if next.as_ref().is_some_and(|job| job.id == track.id) { return; }
+        next.take();
+        if self.adaptive_playback(track)
+            && self.playback_backoff.try_lock().is_ok_and(|state| state.playback_limit(&track.id, Instant::now()).is_some()) {
+            *next = self.start_playback_search(track);
+        }
+    }
+
+    fn start_playback_search(&self, track: &Track) -> Option<PlaybackSearch> {
+        // Cancelled HTTP requests can still be draining during rapid skips.
+        use std::sync::atomic::AtomicUsize;
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::Relaxed); }
+        }
+        let previous = ACTIVE.fetch_add(1, Ordering::Relaxed);
+        let permit = Permit;
+        if previous >= 2 { return None; }
+        let (send, rows) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let query = chart_match::playback_search_query(track);
+        let key = query.clone();
+        let client = self.soundcloud.clone();
+        std::thread::Builder::new().name("oryva-match".into()).spawn(move || {
+            let _permit = permit;
+            let end = Instant::now() + Duration::from_secs(6);
+            let _ = send.send(client.search_until(&key, &flag, Some(end)));
+        }).ok()?;
+        Some(PlaybackSearch { id: track.id.clone(), query, stop, rows })
+    }
+
     fn retrieve_track_audio(
         &self, track: &Track, quality: oryva_core::player_state::AudioQuality,
         cancelled: &AtomicBool, mode: AudioLoad<'_>, progress: Option<&AtomicU8>,
@@ -1644,21 +1756,29 @@ impl Catalog {
         // These are selection deadlines; an active transfer can finish later.
         let now = Instant::now();
         let recovery_deadline = mode.recovering().then_some(now + Duration::from_secs(11));
-        let adaptive = matches!(mode, AudioLoad::Playback)
-            && self.oryva.as_str().trim_end_matches('/') == ORYVA_API
-            && youtube_video_id(&track.id).is_some()
-            && !track.title.trim().is_empty() && !track.artists.trim().is_empty()
-            && track.duration_ms.is_finite() && track.duration_ms > 0.;
-        let shortened = adaptive && self.playback_backoff.lock().is_ok_and(|state| state.track == track.id && state.shortened(now));
-        let primary_limit = if shortened {
-            Some(now + Duration::from_secs(2))
-        } else {
-            mode.recovering().then_some(now + Duration::from_secs(5))
-        };
+        let adaptive = matches!(mode, AudioLoad::Playback) && self.adaptive_playback(track);
+        let budget = if adaptive {
+            self.playback_backoff.lock().ok().and_then(|state| state.playback_limit(&track.id, now))
+        } else { None };
+        let shortened = budget.is_some_and(|limit| limit <= Duration::from_secs(3));
+        let search = if adaptive && !cancelled.load(Ordering::Relaxed) {
+            let queued = self.next_search.lock().ok().and_then(|mut slot| slot.take())
+                .filter(|job| job.id == track.id && job.query == chart_match::playback_search_query(track));
+            if queued.is_some() {
+                playback_debug(format_args!("stage=alternate_search_prefetched track={:?}", track.id));
+            }
+            queued.or_else(|| budget.and_then(|_| self.start_playback_search(track)))
+        } else { None };
+        if let Some(limit) = budget {
+            let stage = if shortened { "primary_backoff" } else { "primary_limit" };
+            playback_debug(format_args!("stage={stage} track={:?} budget_ms={}", track.id, limit.as_millis()));
+        }
+        let primary_limit = budget.map(|limit| now + limit)
+            .or_else(|| mode.recovering().then_some(now + Duration::from_secs(5)));
         let direct = self.retrieve_audio(&track.id, quality, cancelled, mode, primary_limit, progress);
         if adaptive && !cancelled.load(Ordering::Relaxed)
             && let Ok(mut state) = self.playback_backoff.lock() {
-            state.for_track(&track.id).observe(Instant::now(), direct.as_ref().err().map(String::as_str));
+            state.observe_track(&track.id, Instant::now(), direct.as_ref().err().map(String::as_str));
         }
         if track.id.starts_with("el:") {return direct}
         let Err(primary_error) = direct else { return direct; };
@@ -1668,6 +1788,8 @@ impl Catalog {
         }
         // A generic app-client miss isn't a verdict on the Music catalog.
         // Try the selected ID once, never recursively for a search candidate.
+        let generic_miss = adaptive && primary_error == GENERIC_VIDEO_MISS;
+        let search = if generic_miss { search.or_else(|| self.start_playback_search(track)) } else { search };
         let primary_error = if mode.interactive() && primary_error == GENERIC_VIDEO_MISS
             && let Some(id) = youtube_video_id(&track.id) {
             let deadline = recovery_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(6));
@@ -1751,7 +1873,7 @@ impl Catalog {
         // the same host. Try the independent index and relay first.
         let independent_first = reserve_relay && matches!(mode, AudioLoad::Playback)
             && (shortened || primary_error.contains("HTTP 403")) && self.oryva.as_str().trim_end_matches('/') == ORYVA_API;
-        let release_first = find_release && prefer_catalog && !independent_first && !soundcloud_first;
+        let release_first = find_release && prefer_catalog && !independent_first && !soundcloud_first && !generic_miss;
         if release_first && let Some(deadline) = split_deadline
             && let Some(audio) = self.matching_youtube_audio(track, &query, quality, cancelled, mode, deadline, progress, None)? {
             return Ok(audio);
@@ -1759,7 +1881,8 @@ impl Catalog {
         let first_deadline = if release_first { alternate_deadline } else { split_deadline };
         let candidates = match source {
             _ if soundcloud_first || matches!(source, Some(AudioSourceId::YouTube(_))) =>
-                match self.soundcloud.search_until(&query, cancelled, first_deadline) {
+                match search.map_or_else(|| self.soundcloud.search_until(&query, cancelled, first_deadline),
+                    |job| job.finish(cancelled, first_deadline)) {
                 Ok(tracks) => tracks,
                 Err(error) if is_rate_limited(&error) || cancelled.load(Ordering::Relaxed) => return Err(error),
                 Err(error) => {
@@ -1833,7 +1956,12 @@ impl Catalog {
         let mut retry_id = None;
         let retry_target = relay_failure.as_deref().filter(|error| retry_public_relay(error))
             .map(|_| &mut retry_id);
-        if find_release && !release_first && let Some(deadline) = alternate_deadline
+        let release_deadline = alternate_deadline.map(|end| {
+            if shortened && retry_target.is_some() {
+                end.min(Instant::now() + Duration::from_secs(4))
+            } else { end }
+        });
+        if find_release && !release_first && let Some(deadline) = release_deadline
             && let Some(audio) = self.matching_youtube_audio(track, &query, quality, cancelled, mode, deadline, progress, retry_target)? {
             return Ok(audio);
         }
@@ -2145,30 +2273,50 @@ impl Catalog {
             crate::provider_auth::Error::RateLimited => "YouTube authorization: rate limited".to_owned(),
             _ => format!("YouTube authorization: {error:?}"),
         })?.ok_or("YouTube account disconnected")?;
-        let visitor = self.youtube_visitor(cancelled, Instant::now() + Duration::from_secs(2))?;
+        // The anonymous web bootstrap belongs to direct playback, not this TV session.
         let mut context = serde_json::json!({"client":{
             "clientName":"TVHTML5", "clientVersion":TV_VERSION, "userAgent":TV_AGENT,
             "hl":"ru", "gl":"US"
         }});
         context["user"] = access.youtube_user();
-        if let Some(visitor) = &visitor { context["client"]["visitorData"] = serde_json::json!(visitor); }
         if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
-        let mut request = self.youtube_direct.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        let request = self.youtube_direct.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", TV_AGENT)
             .header("X-YouTube-Client-Name", "7")
             .header("X-YouTube-Client-Version", TV_VERSION)
             .header("Origin", "https://www.youtube.com")
             .header("X-Origin", "https://www.youtube.com")
             .header("Authorization", access.youtube_authorization()?)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(8))
-            .json(&serde_json::json!({"videoId":id, "context":context}));
-        if let Some(visitor) = visitor { request = request.header("X-Goog-Visitor-Id", visitor); }
+            .header("Accept", "application/json");
+        let reload = request.try_clone();
+        let mut prepare = |mut request: RequestBuilder, visitor: Option<&str>| {
+            if let Some(visitor) = visitor {
+                context["client"]["visitorData"] = serde_json::json!(visitor);
+                request = request.header("X-Goog-Visitor-Id", visitor);
+            }
+            request.json(&serde_json::json!({"videoId":id, "context":context}))
+        };
+        let request = prepare(request, None);
         let started = Instant::now();
-        let response = send(request, "YouTube account player")?;
+        let retry = request.try_clone();
+        let response = account_player_request(cancelled,
+            || send(request.timeout(Duration::from_secs(8)), "YouTube account player"),
+            retry.map(|request| move || send(request.timeout(Duration::from_secs(4)), "YouTube account player")))?;
         playback_debug(format_args!("stage=account_response track={id} profile=TVHTML5 token_state=available http_status={} elapsed_ms={} cancelled={}",
             response.status().as_u16(), started.elapsed().as_millis(), cancelled.load(Ordering::Relaxed)));
-        let body = read_json(response).map_err(|_| "YouTube account player: invalid catalog response")?;
+        let mut body = read_json(response).map_err(|_| "YouTube account player: invalid catalog response")?;
+        // Keep account visitor data local to this request, outside the guest cache.
+        if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+        if let Some(request) = reload && player_reason(&body) == "reload" {
+            match account_reload_visitor(&body, id, &self.account_reload) {
+                Ok(fresh) => {
+                    playback_debug(format_args!("stage=account_reload track={id} profile=TVHTML5"));
+                    let response = send(prepare(request, Some(fresh)).timeout(Duration::from_secs(4)), "YouTube account player")?;
+                    body = read_json(response).map_err(|_| "YouTube account player: invalid catalog response")?;
+                }
+                Err(reason) => playback_debug(format_args!("stage=account_reload_skipped track={id} reason={reason}")),
+            }
+        }
         self.probe_account_audio(&body, id, TV_AGENT, "TVHTML5", quality, cancelled, progress, previous).map(|(audio, _)| audio)
     }
 
@@ -2335,11 +2483,11 @@ impl Catalog {
                 }
                 continue;
             }
-            for DirectAudio { url, quality: actual_quality, suffix, length, .. } in formats {
+            for DirectAudio { url, quality: actual_quality, suffix, length, info, .. } in formats {
                 if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
                 let timeout = deadline.saturating_duration_since(Instant::now());
                 if timeout.is_zero() { break; }
-                playback_debug(format_args!("stage=direct_selected track={id} profile={} quality={actual_quality:?} format={suffix}", profile.name));
+                playback_debug(format_args!("stage=direct_selected track={id} profile={} quality={actual_quality:?} format={suffix} requested={quality:?} itag={} codec={} kbps={}", profile.name, info.id, info.codec, info.kbps));
                 let result = if mode.progressive() {
                     report_load_progress(progress, 18);
                     let probe_timeout = timeout.min(Duration::from_secs(if prefetch { 3 } else { 8 }));
@@ -3099,7 +3247,14 @@ pub fn youtube_unplayable(error: &str) -> bool {
 fn profile_budget(mode: AudioLoad<'_>, limit: Option<Instant>, offset: usize, remaining: Duration,
     metadata_ok: bool, denied: bool) -> Duration {
     let profiles = YOUTUBE_AUDIO_PROFILES.len();
-    if offset < profiles { return remaining / (profiles - offset) as u32; }
+    if offset < profiles {
+        let share = remaining / (profiles - offset) as u32;
+        // Keep the preferred profile's full probe; stalled backups delay every later source.
+        if offset > 0 && matches!(mode, AudioLoad::Playback) && limit.is_none() {
+            return share.min(Duration::from_secs(2));
+        }
+        return share;
+    }
     if offset == profiles && matches!(mode, AudioLoad::Playback) && limit.is_none() && metadata_ok && denied {
         return remaining.min(Duration::from_secs(3));
     }
@@ -3142,6 +3297,34 @@ fn video_attempt_deadline(now: Instant, deadline: Instant, remaining: usize, try
     let share = budget / remaining as u32;
     let reserve = if try_relay { (budget / 2).min(Duration::from_secs(6)) } else { Duration::ZERO };
     now + share.min(budget - reserve)
+}
+
+fn account_reload_visitor<'a>(body: &'a serde_json::Value, id: &str, last: &Mutex<Option<Instant>>) -> Result<&'a str, &'static str> {
+    let summary = youtube_player_summary(body);
+    if summary.status != "UNPLAYABLE" || summary.reason != "reload" || summary.audio_count != 0
+        || body.pointer("/videoDetails/videoId").and_then(|v| v.as_str()) != Some(id) {
+        return Err("ineligible");
+    }
+    let visitor = body.pointer("/responseContext/visitorData").and_then(|v| v.as_str()).ok_or("missing_context")?;
+    if visitor.len() > 2048 || parse_youtube_visitor(visitor).as_deref() != Some(visitor) {
+        return Err("invalid_context");
+    }
+    let mut last = last.lock().map_err(|_| "unavailable")?;
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) { return Err("cooldown"); }
+    *last = Some(Instant::now());
+    Ok(visitor)
+}
+
+fn account_player_request<T>(cancelled: &AtomicBool, first: impl FnOnce() -> Result<T, String>,
+    retry: Option<impl FnOnce() -> Result<T, String>>) -> Result<T, String> {
+    let result = first();
+    if matches!(result.as_ref().err().map(String::as_str), Some("YouTube account player: request timed out" | "YouTube account player: network request failed"))
+        && let Some(retry) = retry {
+        if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+        playback_debug(format_args!("stage=account_retry profile=TVHTML5"));
+        return retry();
+    }
+    result
 }
 
 fn retry_public_relay(error: &str) -> bool {
@@ -3459,6 +3642,37 @@ mod audio_transport_tests {
     use std::{io::{BufRead, BufReader}, net::TcpListener};
 
     #[test]
+    fn queued_search_is_reused_cancelled_and_isolated_on_owner_change() {
+        let mut catalog = Catalog::new().unwrap();
+        let track = recovery_track();
+        catalog.prefetch_playback_search(Some(&track));
+        assert!(catalog.next_search.lock().unwrap().is_none());
+        let insert = || {
+            let (send, rows) = std::sync::mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let job = PlaybackSearch { id: track.id.clone(), query: chart_match::playback_search_query(&track),
+                stop: stop.clone(), rows };
+            (job, send, stop)
+        };
+        let (job, send, stop) = insert();
+        *catalog.next_search.lock().unwrap() = Some(job);
+        catalog.prefetch_playback_search(Some(&track));
+        send.send(Ok(vec![track.clone()])).unwrap();
+        let job = catalog.next_search.lock().unwrap().take().unwrap();
+        assert_eq!(job.finish(&AtomicBool::new(false), None).unwrap()[0].id, track.id);
+        assert!(stop.load(Ordering::Relaxed));
+        let (job, _send, stop) = insert();
+        *catalog.next_search.lock().unwrap() = Some(job);
+        let old = catalog.clone();
+        catalog.reset_playback_search();
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(!Arc::ptr_eq(&old.next_search, &catalog.next_search));
+        let (job, _send, stop) = insert();
+        assert!(job.finish(&AtomicBool::new(true), None).is_err());
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn switch_respects_throttling_and_recovers_from_gateway_failure() {
         let (catalog, file, server) = switchable_tone();
         let cancel = AtomicBool::new(false);
@@ -3469,6 +3683,42 @@ mod audio_transport_tests {
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 4);
         assert!(requests[3].contains("best"));
+    }
+
+    #[test]
+    fn primary_selection_probes_recovery_after_repeated_network_failures() {
+        let mut state = PlaybackBackoff::default();
+        let now = Instant::now();
+        let denied = Some("Remote audio range: HTTP 403; Oryva YouTube audio: HTTP 502");
+        assert_eq!(state.playback_limit("a", now), None);
+        state.observe_track("a", now, denied);
+        assert_eq!(state.playback_limit("b", now), Some(Duration::from_secs(6)));
+        state.observe_track("b", now, denied);
+        assert_eq!(state.playback_limit("c", now), Some(Duration::from_secs(3)));
+        assert_eq!(state.playback_limit("d", now + Duration::from_secs(61)), Some(Duration::from_secs(6)));
+        assert_eq!(state.playback_limit("e", now + Duration::from_secs(120)), None);
+        state.observe_track("c", now + Duration::from_secs(62), None);
+        assert_eq!(state.playback_limit("d", now + Duration::from_secs(63)), None);
+    }
+
+    #[test]
+    fn different_tracks_need_two_combined_failures_before_shortening_the_primary_chain() {
+        let mut state = PlaybackBackoff::default();
+        let now = Instant::now();
+        let denied = Some("Remote audio range: HTTP 403; Oryva YouTube audio: HTTP 502");
+        state.observe_track("a", now, denied);
+        assert_eq!(state.primary_budget("b", now), None);
+        state.observe_track("b", now, Some("HTTP 429"));
+        state.observe_track("c", now, denied);
+        assert_eq!(state.primary_budget("d", now), None);
+        state.observe_track("d", now, denied);
+        assert_eq!(state.primary_budget("e", now), Some(Duration::from_secs(3)));
+        state.observe_track("e", now + Duration::from_secs(59), denied);
+        assert_eq!(state.primary_budget("f", now + Duration::from_secs(60)), None);
+        state.observe_track("e", now + Duration::from_secs(60), denied);
+        state.observe_track("f", now + Duration::from_secs(61), denied);
+        state.observe_track("g", now + Duration::from_secs(62), None);
+        assert_eq!(state.primary_budget("h", now + Duration::from_secs(63)), None);
     }
 
     #[test]
@@ -3717,6 +3967,9 @@ mod audio_transport_tests {
     fn refused_link_refresh_only_runs_once_for_primary_playback_with_ok_metadata() {
         let n = YOUTUBE_AUDIO_PROFILES.len();
         let budget = |mode, limit, offset, ok, denied| profile_budget(mode, limit, offset, Duration::from_secs(9), ok, denied);
+        assert_eq!(budget(AudioLoad::Playback, None, 0, true, true), Duration::from_secs(3));
+        assert_eq!(budget(AudioLoad::Playback, None, 1, true, true), Duration::from_secs(2));
+        assert_eq!(budget(AudioLoad::Download, None, n - 1, true, true), Duration::from_secs(9));
         assert_eq!(budget(AudioLoad::Playback, None, n, true, true), Duration::from_secs(3));
         assert_eq!(profile_budget(AudioLoad::Playback, None, n, Duration::from_millis(70), true, true), Duration::from_millis(70));
         assert!(budget(AudioLoad::Playback, None, n + 1, true, true).is_zero());
@@ -4118,6 +4371,39 @@ mod audio_transport_tests {
         let protected = serde_json::json!({"playabilityStatus":{"status":"OK"},
             "streamingData":{"adaptiveFormats":[{"mimeType":"audio/mp4","drmFamilies":["test"]}]}});
         assert!(youtube_player_summary(&protected).check_video(&protected, "id", "test").unwrap_err().contains("reason=drm"));
+    }
+
+    #[test]
+    fn account_reload_requires_fresh_context_and_the_same_unrestricted_video() {
+        let visitor = "CgsABCDEFGHIJKLMNOPQRSTUV1234567890%3D";
+        let mut body = serde_json::json!({
+            "responseContext":{"visitorData":visitor},
+            "videoDetails":{"videoId":"abcdefghijk"},
+            "playabilityStatus":{"status":"UNPLAYABLE","reason":"Please reload the page."}
+        });
+        let last = Mutex::new(None);
+        assert_eq!(account_reload_visitor(&body, "abcdefghijk", &last), Ok(visitor));
+        assert_eq!(account_reload_visitor(&body, "abcdefghijk", &last), Err("cooldown"));
+        assert_eq!(account_reload_visitor(&body, "abcdefghij2", &last), Err("ineligible"));
+        body["playabilityStatus"]["messages"] = serde_json::json!(["Private video"]);
+        assert_eq!(account_reload_visitor(&body, "abcdefghijk", &last), Err("ineligible"));
+        body["playabilityStatus"]["messages"] = serde_json::json!([]);
+        body["responseContext"]["visitorData"] = serde_json::json!(format!("{visitor}\r\nbad"));
+        assert_eq!(account_reload_visitor(&body, "abcdefghijk", &last), Err("invalid_context"));
+        body["responseContext"] = serde_json::json!({});
+        assert_eq!(account_reload_visitor(&body, "abcdefghijk", &last), Err("missing_context"));
+    }
+
+    #[test]
+    fn account_player_retries_transport_failure_once_only_while_active() {
+        let stop = AtomicBool::new(false);
+        let timeout = || Err("YouTube account player: request timed out".to_string());
+        assert_eq!(account_player_request(&stop, timeout, Some(|| Ok(1))), Ok(1));
+        for error in ["YouTube account player: HTTP 429", "YouTube account player: HTTP 403"] {
+            assert_eq!(account_player_request(&stop, || Err::<u8, _>(error.into()), Some(|| panic!())), Err(error.into()));
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(account_player_request(&stop, timeout, Some(|| panic!())), Err("Audio load cancelled".into()));
     }
 
     #[test]

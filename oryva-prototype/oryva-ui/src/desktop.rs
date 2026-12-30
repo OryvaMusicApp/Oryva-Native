@@ -19,8 +19,11 @@ fn report_progress(progress: &AtomicU8, percent: u8) {
     progress.fetch_max(percent.min(99), Ordering::Relaxed);
 }
 
+type AudioJob<T> = Box<dyn FnOnce(Arc<AtomicBool>) -> Result<Option<T>, String> + Send>;
+
 fn race_audio<T: Send + 'static>(
     cancelled: &AtomicBool,
+    pending: Option<AudioJob<T>>,
     direct: impl FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
     server: impl FnOnce(Arc<AtomicBool>) -> Result<Option<T>, String> + Send + 'static,
 ) -> Option<Result<T, String>> {
@@ -31,22 +34,48 @@ fn race_audio<T: Send + 'static>(
         fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::Relaxed); }
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (send, receive) = mpsc::sync_channel(2);
-    let jobs: [Box<dyn FnOnce(Arc<AtomicBool>) -> Result<Option<T>, String> + Send>; 2] =
-        [Box::new(move |stop| direct(stop).map(Some)), Box::new(server)];
-    for (name, job) in ["direct", "server"].into_iter().zip(jobs) {
+    let (send, receive) = mpsc::sync_channel(3);
+    let mut account_failure = None;
+    let jobs: [Option<AudioJob<T>>; 3] =
+        [pending, Some(Box::new(move |stop| direct(stop).map(Some))), Some(Box::new(server))];
+    for (name, job) in ["youtube_account", "direct", "server"].into_iter().zip(jobs) {
+        let Some(job) = job else { continue };
         if cancelled.load(Ordering::Relaxed) { break; }
         let previous = ACTIVE.fetch_add(1, Ordering::Relaxed);
         let permit = Permit;
         if previous >= 4 { break; }
-        let stop = stop.clone();
+        let worker_stop = stop.clone();
         let send = send.clone();
-        let _ = std::thread::Builder::new().name(format!("oryva-resolve-{name}")).spawn(move || {
+        let worker = std::thread::Builder::new().name(format!("oryva-resolve-{name}")).spawn(move || {
             let _permit = permit;
-            if !stop.load(Ordering::Relaxed) {
-                let _ = send.send((name, job(stop)));
+            if !worker_stop.load(Ordering::Relaxed) {
+                let _ = send.send((name, job(worker_stop)));
             }
         });
+        if name == "youtube_account" && worker.is_ok() {
+            // Give the account a head start, including vault sync and visitor lookup.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if cancelled.load(Ordering::Relaxed) {
+                    stop.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                match receive.recv_timeout(Duration::from_millis(25)) {
+                    Ok((_, Ok(Some(audio)))) => {
+                        playback_debug(format_args!("stage=resolver_winner source=youtube_account"));
+                        return Some(Ok(audio));
+                    }
+                    Ok((_, Err(error))) => {
+                        playback_debug(format_args!("stage=account_failed error={error}"));
+                        if rate_limited(&error) || playback_restricted(&error) { return Some(Err(error)); }
+                        account_failure = Some(format!("Account playback: {error}"));
+                        break;
+                    }
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
     }
     drop(send);
     let mut failure = None;
@@ -61,14 +90,17 @@ fn race_audio<T: Send + 'static>(
             Ok((name, Err(error))) => {
                 playback_debug(format_args!("stage=resolver_failed source={name} error={error}"));
                 if rate_limited(&error) || playback_restricted(&error) { break Some(Err(error)); }
-                if name == "direct" { failure = Some(error); } else { server_failure = Some(error); }
+                match name {
+                    "direct" => failure = Some(error),
+                    "server" => server_failure = Some(error),
+                    _ => account_failure = Some(format!("Account playback: {error}")),
+                }
             }
             Ok(_) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break match (failure, server_failure) {
-                (Some(a), Some(b)) => Some(Err(format!("{a}; {b}"))),
-                (Some(error), None) | (None, Some(error)) => Some(Err(error)),
-                _ => None,
-            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let errors: Vec<_> = [failure, server_failure, account_failure].into_iter().flatten().collect();
+                break (!errors.is_empty()).then(|| Err(errors.join("; ")));
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
@@ -76,14 +108,38 @@ fn race_audio<T: Send + 'static>(
     winner
 }
 
-// On recovery both sources must supply a verified complete file. Keep the
-// authenticated lookup on its owner-checked worker, with the same cancellation
-// and five-second deadline as first play.
+// Only public and server results carry a quality for the shared audio cache.
+type ResolvedAudio = (AudioFile, Option<oryva_core::player_state::AudioQuality>);
+
+fn wait_for_youtube_sync(sync: &std::sync::Weak<()>, stop: &AtomicBool, deadline: Instant) -> Result<bool, String> {
+    while sync.strong_count() > 0 {
+        if stop.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Ok(false); }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+    Ok(true)
+}
+
+#[test]
+fn youtube_sync_wait_is_bounded_and_cancellable() {
+    let active = Arc::new(());
+    let sync = Arc::downgrade(&active);
+    let stop = AtomicBool::new(false);
+    assert_eq!(wait_for_youtube_sync(&sync, &stop, Instant::now()), Ok(false));
+    stop.store(true, Ordering::Relaxed);
+    assert!(wait_for_youtube_sync(&sync, &stop, Instant::now()).is_err());
+    drop(active);
+    stop.store(false, Ordering::Relaxed);
+    assert_eq!(wait_for_youtube_sync(&sync, &stop, Instant::now()), Ok(true));
+}
+
 fn resolve_audio(
     catalog: Catalog, track: Track, quality: oryva_core::player_state::AudioQuality,
     account: Option<(mpsc::Sender<crate::account::Command>, String)>,
+    pending: Option<AudioJob<ResolvedAudio>>,
     recovery: Option<AudioRecovery>, cancelled: Arc<AtomicBool>, progress: Arc<AtomicU8>,
-) -> Result<(AudioFile, oryva_core::player_state::AudioQuality), String> {
+) -> Result<ResolvedAudio, String> {
     let public = {
         let catalog = catalog.clone();
         let track = track.clone();
@@ -92,12 +148,13 @@ fn resolve_audio(
         move |stop: Arc<AtomicBool>| match &recovery {
             Some(previous) => catalog.recover_track_audio_with_progress(&track, quality, &stop, &progress, previous),
             None => catalog.playable_track_audio_with_progress(&track, quality, &stop, &progress),
-        }
+        }.map(|(audio, quality)| (audio, Some(quality)))
     };
-    if let Some((commands, owner)) = account
+    if (account.is_some() || pending.is_some())
         && let Some(id) = oryva_platform::catalog::youtube_video_id(&track.id) {
         let video_id = id.to_owned();
         let server = move |stop: Arc<AtomicBool>| {
+            let Some((commands, owner)) = account else { return Ok(None); };
             let deadline = Instant::now() + Duration::from_secs(5);
             let (result, response) = mpsc::sync_channel(1);
             if commands.send(crate::account::Command::PlaybackUrl {
@@ -110,7 +167,7 @@ fn resolve_audio(
                             Some(previous) => catalog.recover_liner_audio(&stream, track.duration_ms, &stop, &progress, previous),
                             None => catalog.download_liner_audio_with_progress(&stream, track.duration_ms, &stop, Some(&progress)),
                         };
-                        return audio.map(Some);
+                        return audio.map(|(audio, quality)| Some((audio, Some(quality))));
                     }
                     Ok(Err(error)) => return Err(error),
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -120,7 +177,7 @@ fn resolve_audio(
             }
             Err("Oryva server playback: interrupted or timed out".into())
         };
-        if let Some(result) = race_audio(&cancelled, public.clone(), server) { return result; }
+        if let Some(result) = race_audio(&cancelled, pending, public.clone(), server) { return result; }
     }
     if cancelled.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
     public(cancelled)
@@ -130,7 +187,7 @@ fn resolve_audio(
 fn media_race_does_not_wait_for_a_stalled_source() {
     let (done, finished) = mpsc::channel();
     let (started, ready) = mpsc::channel();
-    let winner = race_audio(&AtomicBool::new(false), move |stop| {
+    let winner = race_audio(&AtomicBool::new(false), None, move |stop| {
         started.send(()).unwrap();
         let start = Instant::now();
         while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
@@ -141,22 +198,33 @@ fn media_race_does_not_wait_for_a_stalled_source() {
     }, move |_| { ready.recv().unwrap(); Ok(Some(42)) });
     assert_eq!(winner, Some(Ok(42)));
     assert!(finished.recv_timeout(Duration::from_secs(1)).unwrap());
+
+    let active = Arc::new(());
+    let sync = Arc::downgrade(&active);
+    let pending = Box::new(move |stop: Arc<AtomicBool>| {
+        let ready = wait_for_youtube_sync(&sync, &stop, Instant::now() + Duration::from_secs(2))?;
+        Ok(ready.then_some(7))
+    });
+    let winner = race_audio(&AtomicBool::new(false), Some(pending),
+        move |_| { drop(active); Err("LOGIN_REQUIRED".into()) },
+        |_| Err("no stream".into()));
+    assert_eq!(winner, Some(Ok(7)));
 }
 
 #[test]
 fn media_race_preserves_a_terminal_error_and_does_not_repeat_the_public_chain() {
     let active = AtomicBool::new(false);
-    let result = race_audio::<u8>(&active, |_| Err("Remote audio range: HTTP 403".into()),
+    let result = race_audio::<u8>(&active, None, |_| Err("Remote audio range: HTTP 403".into()),
         |_| Err("Oryva server playback: HTTP 502".into()));
     assert_eq!(result, Some(Err("Remote audio range: HTTP 403; Oryva server playback: HTTP 502".into())));
-    let result = race_audio::<u8>(&active, |_| Err("YouTube direct player: UNPLAYABLE".into()),
+    let result = race_audio::<u8>(&active, None, |_| Err("YouTube direct player: UNPLAYABLE".into()),
         |_| Err("Oryva server playback: HTTP 403".into()));
     assert_eq!(result, Some(Err("YouTube direct player: UNPLAYABLE; Oryva server playback: HTTP 403".into())));
-    let result = race_audio::<u8>(&active, |_| Err("YouTube direct audio: HTTP 403".into()),
+    let result = race_audio::<u8>(&active, None, |_| Err("YouTube direct audio: HTTP 403".into()),
         |_| Err("Oryva server playback: HTTP 429".into()));
     assert_eq!(result, Some(Err("Oryva server playback: HTTP 429".into())));
     active.store(true, Ordering::Relaxed);
-    assert!(race_audio::<u8>(&active, |_| panic!("cancelled"), |_| panic!("cancelled")).is_none());
+    assert!(race_audio::<u8>(&active, None, |_| panic!("cancelled"), |_| panic!("cancelled")).is_none());
 }
 
 use oryva_platform::audio_cache::AudioCache;
@@ -957,7 +1025,10 @@ impl Desktop {
         let prepared = prepared.ok_or("missing account player")??;
         if prepared.owner != owner { return Err("account player owner mismatch".into()); }
         let directory = profile_dir()?;
-        if let Some(catalog) = &self.catalog {catalog.element.reset();}
+        if let Some(catalog) = &mut self.catalog {
+            catalog.reset_playback_search();
+            catalog.element.reset();
+        }
         self.cancel_vibe();
         self.vibe_memory = prepared.vibe_memory;
         self.radio_refill = None;
@@ -980,7 +1051,10 @@ impl Desktop {
     }
 
     pub fn detach_account_player(&mut self, expanded: bool) -> Result<(), Box<dyn Error>> {
-        if let Some(catalog) = &self.catalog {catalog.element.reset();}
+        if let Some(catalog) = &mut self.catalog {
+            catalog.reset_playback_search();
+            catalog.element.reset();
+        }
         let saved = self.save_session(expanded);
         self.session_storage = None;
         self.player_owner = None;
@@ -1994,6 +2068,7 @@ impl Desktop {
             .filter(|track| queue.current().is_some_and(|current| current.id != track.id))
             .filter(|track| !track.id.starts_with("local:") && track.only_on_device.is_none())
             .map(|track| (**track).clone());
+        if let Some(catalog) = &self.catalog { catalog.prefetch_playback_search(next.as_ref()); }
         let Some(track) = next else { self.cancel_prefetch(); return };
         if self.skip_public_prefetch(&track.id) { self.cancel_prefetch(); return; }
         let quality = self.player.preferences.audio_quality;
@@ -2103,8 +2178,7 @@ impl Desktop {
             let audio = match (cached, catalog) {
                 (Some(audio), _) => Ok(audio),
                 (None, Some(catalog)) => {
-                    // Preserve explicit account-first playback before racing
-                    // independent Oryva and public direct media resolvers.
+                    let mut pending: Option<AudioJob<ResolvedAudio>> = None;
                     let mut preferred = || -> Result<Option<AudioFile>, String> {
                         if playback.is_none() || oryva_platform::catalog::youtube_video_id(&id).is_none() {
                             return Ok(None);
@@ -2128,24 +2202,18 @@ impl Desktop {
                         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
                         if let Some((owner, sync)) = &youtube_owner {
                             playback_debug(format_args!("stage=account session={session} track={id:?} owner_matches=true pending={}", sync.strong_count() > 0));
-                            while sync.strong_count() > 0 {
-                                if flag.load(Ordering::Relaxed) { return Err("Audio load cancelled".into()); }
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            match catalog.youtube_account_playback(owner, &track, quality, &flag, Some(&worker_progress), recovery.as_ref()) {
-                                Ok(audio) => {
-                                    playback_debug(format_args!("stage=resolver_winner session={session} source=youtube_account"));
-                                    return Ok(Some(audio));
+                            let start = Instant::now();
+                            let (owner, sync) = (owner.clone(), sync.clone());
+                            let (catalog, track) = (catalog.clone(), track.clone());
+                            let (progress, recovery) = (worker_progress.clone(), recovery.clone());
+                            pending = Some(Box::new(move |stop| {
+                                if !wait_for_youtube_sync(&sync, &stop, start + Duration::from_secs(20))? {
+                                    return Err("YouTube account sync timed out".into());
                                 }
-                                Err(error) if rate_limited(&error) || playback_restricted(&error) || flag.load(Ordering::Relaxed) => return Err(error),
-                                Err(error) => {
-                                    playback_debug(format_args!("stage=account_failed session={session} track={id:?} error={error}"));
-                                    account_failure = Some(match account_failure.take() {
-                                        Some(linked) => format!("{linked}; {error}"),
-                                        None => error,
-                                    });
-                                }
-                            }
+                                playback_debug(format_args!("stage=account_sync_ready session={session} elapsed_ms={}", start.elapsed().as_millis()));
+                                catalog.youtube_account_playback(&owner, &track, quality, &stop, Some(&progress), recovery.as_ref())
+                                    .map(|audio| Some((audio, None)))
+                            }));
                         }
                         Ok(None)
                     };
@@ -2153,14 +2221,15 @@ impl Desktop {
                         if let Some(audio) = direct { return Ok(audio); }
                         let resolved = if playback.is_none() {
                             catalog.prefetch_track_audio_with_progress(&track, quality, &flag, &worker_progress)
+                                .map(|(audio, quality)| (audio, Some(quality)))
                         } else {
-                            resolve_audio(catalog, track.clone(), quality, account, recovery, flag.clone(), worker_progress.clone())
+                            resolve_audio(catalog, track.clone(), quality, account, pending, recovery, flag.clone(), worker_progress.clone())
                         };
                         resolved.map(|(audio, retrieved_quality)| {
                             if let Some(other) = audio.alternate_id() {
                                 playback_debug(format_args!("stage=alternate_ready session={session} track={id:?} actual={other:?}"));
                             } else {
-                                store_quality = Some(retrieved_quality);
+                                store_quality = retrieved_quality;
                             }
                             audio
                         })

@@ -18,20 +18,40 @@ fn window(seconds: u8, duration: f64, position: f64, rate: f64) -> Option<(f64, 
     if !matches!(seconds, 5 | 10 | 15 | 20) || rate <= 0.0 { return None; }
     let remaining = (duration - position) / rate;
     let length = (seconds as f64 * 1000.).min(duration / rate / 2.);
-    (remaining >= 100. && remaining <= length + 3000_f64.max(length / 2.)).then_some((remaining, length))
+    (remaining >= 100. && remaining <= length * 1.5 + 3000.).then_some((remaining, length))
 }
 
-// The incoming audio starts one overlap before the old track ends.
+// Zero is the queue switch, when the incoming audio starts.
 fn artwork_progress(output_ms: f64, duration_ms: f64) -> f32 {
-    let t = (output_ms / duration_ms.max(1.) - 0.5).clamp(0., 1.);
-    (t * t * t * (t * (6. * t - 15.) + 10.)) as f32
+    (output_ms / duration_ms.max(1.) + 0.5).clamp(0., 1.) as f32
+}
+
+fn preview_progress(remaining: f64, length: f64) -> f32 {
+    // Hold the midpoint if the next audio stream is still opening.
+    artwork_progress((length - remaining).min(0.), length)
 }
 
 impl Desktop {
+    pub(crate) fn upcoming_artwork(&self) -> Option<(&str, f32)> {
+        let queue = self.player.queue();
+        if !matches!(self.player.status, Status::Playing | Status::Paused)
+            || queue.repeat() == RepeatMode::One || self.outgoing.is_some() { return None; }
+        let prefs = &self.player.preferences;
+        let audio = self.audio.as_ref()?;
+        if audio.failed() || audio.is_seeking() || prefs.playback_rate <= 0. { return None; }
+        let prep = self.transition.as_ref()?;
+        if matches!(prep.stage, Stage::Failed) { return None; }
+        let (remaining, length) = window(prefs.crossfade_seconds, self.player.duration_ms,
+            audio.position().as_millis() as f64, prefs.playback_rate)?;
+        let next = queue.entries().get(queue.next_index(true)? as usize)?;
+        if next.id != prep.id || next.id == queue.current()?.id { return None; }
+        Some((&next.id, preview_progress(remaining, length)))
+    }
+
     pub(crate) fn crossfade_progress(&self) -> Option<f32> {
         if self.crossfade_output_ms <= 0. { return None; }
         let audio = self.audio.as_ref()?;
-        let Some(start) = audio.first_output_at() else { return Some(0.) };
+        let Some(start) = audio.first_output_at() else { return Some(0.5) };
         let elapsed = (audio.submitted_ms() as f64).min(start.elapsed().as_secs_f64() * 1000.);
         let progress = artwork_progress(elapsed, self.crossfade_output_ms);
         (progress < 1.).then_some(progress)
@@ -152,7 +172,7 @@ impl Desktop {
                     let old = self.audio.take().unwrap();
                     old.set_fade_ms(-(remaining as i32));
                     ready.audio.set_fade_ms(remaining as i32);
-                    self.crossfade_output_ms = remaining.trunc();
+                    self.crossfade_output_ms = length;
                     self.outgoing = Some(AudioReady { audio: old, file: self.remote_file.take() });
                     self.source_retry_new_history = None;
                     self.output_retried = false;
@@ -183,15 +203,22 @@ fn actual_output_transport_crossfade() {
     }).collect();
     desktop.play_tracks_at(tracks, 0, "test", 9000.);
     let start = Instant::now();
+    let mut previewed = false;
     loop {
         desktop.tick(true);
+        if let Some((id, progress)) = desktop.upcoming_artwork() {
+            assert_eq!(id, "next");
+            assert_eq!(desktop.player.queue().current().unwrap().id, "first");
+            previewed |= progress > 0. && progress < 0.5;
+        }
         assert_ne!(desktop.player.status, Status::Error, "{:?}", desktop.player.error);
         if desktop.outgoing.is_some() && desktop.player.status == Status::Playing { break; }
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(previewed);
     assert_eq!(desktop.player.queue().current().unwrap().id, "next");
-    assert!(desktop.crossfade_progress().is_some_and(|p| (0.0..1.0).contains(&p)));
+    assert!(desktop.crossfade_progress().is_some_and(|p| (0.5..1.0).contains(&p)));
     let position = desktop.outgoing.as_ref().unwrap().audio.position().as_millis();
     assert!((10000..12000).contains(&position), "{position}");
     desktop.toggle();
@@ -204,16 +231,48 @@ fn actual_output_transport_crossfade() {
 }
 
 #[test]
+#[ignore = "requires a configured output device (CI uses ALSA null)"]
+fn actual_output_transport_artwork_without_overlap() {
+    let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+    desktop.audio_fixture = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/data/oryva-fixture.wav"));
+    desktop.audio_dir = None;
+    desktop.player.preferences.crossfade_seconds = 0;
+    desktop.player.preferences.autoplay_similar = false;
+    let tracks = ["first", "next"].into_iter().enumerate().map(|(i, id)| {
+        desktop.indices.insert(id.into(), i);
+        Track { id: id.into(), duration_ms: 15000., ..Default::default() }
+    }).collect();
+    desktop.play_tracks_at(tracks, 0, "test", 12000.);
+    let start = Instant::now();
+    loop {
+        desktop.tick(true);
+        assert_eq!(desktop.upcoming_artwork(), None);
+        assert_eq!(desktop.crossfade_progress(), None);
+        if desktop.player.queue().current().unwrap().id == "next" {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn timing_respects_speed_and_short_tracks() {
     assert_eq!(window(0, 60000., 59000., 1.), None);
     for s in [5, 10, 15, 20] {
         let ms = s as f64 * 1000.;
-        assert_eq!(artwork_progress(0., ms), 0.);
-        assert_eq!(artwork_progress(ms / 2., ms), 0.);
-        assert!((0.0..0.15).contains(&artwork_progress(ms * 0.75, ms)));
-        assert_eq!(artwork_progress(ms, ms), 0.5);
-        assert!(artwork_progress(ms * 1.25, ms) > 0.85);
-        assert_eq!(artwork_progress(ms * 1.5, ms), 1.);
+        let (remaining, length) = window(s, 120000., 120000. - 1.5 * ms, 1.).unwrap();
+        assert_eq!(preview_progress(remaining, length), 0.);
+        assert!(preview_progress(remaining - 250., length) > 0.);
+        assert_eq!(preview_progress(ms, length), 0.5);
+        assert_eq!(preview_progress(ms - 250., length), 0.5);
+        assert_eq!(artwork_progress(-ms / 2., ms), 0.);
+        assert_eq!(preview_progress(ms * 1.25, length), 0.25);
+        assert_eq!(artwork_progress(-ms * 0.25, ms), 0.25);
+        assert_eq!(artwork_progress(0., ms), 0.5);
+        assert_eq!(artwork_progress(ms * 0.25, ms), 0.75);
+        assert_eq!(artwork_progress(ms / 2., ms), 1.);
+        assert_eq!(artwork_progress(11000., ms), 1.);
         assert!(window(s, 120000., 120000. - ms * 1.5, 1.).is_some());
         assert_eq!(window(s, 120000., 120000. - ms * 2., 2.), Some((ms, ms)));
     }

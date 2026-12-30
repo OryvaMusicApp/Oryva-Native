@@ -310,9 +310,11 @@ impl Session {
     }
 
     fn publish_state(&mut self, settings: &Settings, state: &State, force: bool, full_queue: bool) {
-        if state.mirror.is_some() || (!force && self.peers.is_empty()) {
-            if (force || now().saturating_sub(self.heartbeat) >= 45_000)
-                && self.send(settings, json!({"t":"hello","requestState":false}))
+        let discovering = self.peers.is_empty();
+        if state.mirror.is_some() || (!force && discovering
+            && !matches!(state.desktop.player.status, Status::Playing | Status::Loading)) {
+            if (force || now().saturating_sub(self.heartbeat) >= 90_000)
+                && self.send(settings, json!({"t":"hello","requestState":discovering}))
             {
                 self.heartbeat = now();
             }
@@ -321,10 +323,12 @@ impl Session {
         self.refresh_epoch(state);
         let time = now();
         let elapsed = time.saturating_sub(self.heartbeat);
-        if !force && elapsed < 1200 {
+        let p = &state.desktop.player;
+        let new_playback = p.status == Status::Playing && self.last_state.as_ref().is_some_and(|old|
+            old["status"] != "playing" || old["track"]["id"].as_str() != p.queue().current().map(|t| t.id.as_str()));
+        if !force && !new_playback && elapsed < 1200 {
             return;
         }
-        let p = &state.desktop.player;
         let track = p.queue().current().and_then(|t| playing_wire(t, p.duration_ms));
         let status = if track.is_none() {
             "idle"
@@ -352,7 +356,7 @@ impl Session {
                 "kbps":f.kbps,"declared":f.declared_kbps,"current":current.saturating_add(500)/1000,
                 "average":average.saturating_add(500)/1000,"outputHz":hz,"outputBits":bits})
         });
-        let mut snapshot = json!({"track":track,"queue":queue,"status":status,
+        let mut snapshot = json!({"track":track,"queue":queue,"queueWindow":true,"status":status,
             "shuffle":p.queue().is_shuffled(),"repeat":state.desktop.repeat_index(),"audio":audio,
             "positionMs":p.position_ms,"at":time,"volume":p.preferences.volume,
             "epoch":self.epoch,"rate":p.preferences.playback_rate,"pitch":p.preferences.pitch_semitones});
@@ -372,27 +376,29 @@ impl Session {
                 || old["audio"]["codec"] != snapshot["audio"]["codec"]
                 || (expected - p.position_ms).abs() > 2500.0
         });
-        if !force && !changed && elapsed < 25000 {
+        if !force && !changed && elapsed < 60_000 {
             return;
         }
         self.seq = time.max(self.seq.saturating_add(1));
         snapshot["seq"] = json!(self.seq);
-        let previous = self.last_state.as_ref().filter(|s| !full_queue && self.peers.iter().all(|p| p.queue_v2)
+        let previous = self.last_state.as_ref().filter(|s| !discovering && !full_queue && self.peers.iter().all(|p| p.queue_v2)
             && s["queue"] == snapshot["queue"] && s["epoch"] == snapshot["epoch"])
             .and_then(|s| s["queueSeq"].as_u64());
         snapshot["queueSeq"] = json!(previous.unwrap_or(self.seq));
         let message = if snapshot["track"].is_null() {
-            json!({"t":"hello","requestState":false})
+            json!({"t":"hello","requestState":discovering})
         } else if previous.is_some() {
             let queue = snapshot["queue"].take();
             let message = json!({"t":"state","state":snapshot});
             snapshot["queue"] = queue;
             message
         } else {
-            json!({"t":"state","state":snapshot.clone()})
+            json!({"t":"state","state":snapshot.clone(),"requestState":discovering})
         };
         if self.send(settings, message) {
             self.heartbeat = time;
+            // A device discovered later may have missed this queue entirely.
+            if discovering { snapshot["queueSeq"] = Value::Null; }
             self.last_state = Some(snapshot);
         }
     }
@@ -410,9 +416,9 @@ impl Session {
             .skip(p.queue().cursor().max(0) as usize)
             .enumerate()
             .filter_map(|(i,t)| if i == 0 { playing_wire(t, p.duration_ms) } else { wire(t) })
-            .take(connect::MAX_QUEUE + 1)
+            .take(connect::MAX_QUEUE)
             .collect();
-        if !queue.is_empty() && queue.len() <= connect::MAX_QUEUE
+        if !queue.is_empty()
             && self.send(
                 settings,
                 json!({"t":"takeover","to":target,"queue":queue,
@@ -425,6 +431,19 @@ impl Session {
         } else {
             settings.set_pairing_status("Couldn’t complete this step. Try again.".into());
         }
+    }
+
+    fn show_remote(ui: &MainWindow, state: &mut State, remote: Mirror) {
+        if remote.dirty.get() {
+            let missing = remote.queue.iter().filter(|t| state.index_of(&t.id).is_none())
+                .cloned().collect();
+            state.register_tracks(missing);
+            for track in &remote.queue {
+                if let Some(index) = state.index_of(&track.id) { state.fill_queue_artwork(index); }
+            }
+        }
+        state.mirror = Some(remote);
+        publish_player(ui, state);
     }
 
     fn receive(&mut self, ui: &MainWindow, state: &mut State, value: Value) {
@@ -462,12 +481,21 @@ impl Session {
         }
         let addressed = value["to"] == self.id;
         let sequence = value["state"]["queueSeq"].as_u64();
-        let missing_queue = is_state && value["state"]["queue"].is_null() && sequence.is_some()
-            && !state.mirror.as_ref().is_some_and(|m| m.id == id && m.queue_seq == sequence
-                && value["state"]["track"]["id"] == m.queue[0].id);
-        // A delta proves presence even if its full queue is still in transit.
-        // Don't advance replay history past that snapshot.
-        if !missing_queue && !self.replay.accept(id, sent, addressed, &value) {
+        let same_queue = is_state && sequence.is_some() && state.mirror.as_ref().is_some_and(|m|
+            m.id == id && m.queue_seq == sequence && value["state"]["track"]["id"] == m.queue[0].id
+            && value["state"]["epoch"].as_u64().unwrap_or(0) == m.epoch);
+        if !self.replay.accept(id, sent, addressed, &value) {
+            // Only fill the missing queue. The newer delta owns playback and position.
+            if same_queue && state.mirror.as_ref().is_some_and(|m| m.waiting_for_queue)
+                && value["state"]["queue"].is_array() && value["state"]["seq"].as_u64() == sequence
+                && let Some(base) = Mirror::snapshot(id, 0, &value["state"])
+                && let Some(mut remote) = state.mirror.take()
+            {
+                remote.queue.extend(base.queue.into_iter().skip(1));
+                remote.waiting_for_queue = false;
+                remote.dirty.set(true);
+                Self::show_remote(ui, state, remote);
+            }
             return;
         }
         if self.health == Health::Connected && let Some(local) = self.language {
@@ -543,6 +571,15 @@ impl Session {
                 }
             }
             "state" => {
+                // The other device can publish but hasn't seen our initial hello.
+                if value["requestState"] == true {
+                    if self.health == Health::Connected {
+                        self.send(&settings, json!({"t":"hello","requestState":false}));
+                        self.heartbeat = now();
+                    } else {
+                        self.reply_due = true;
+                    }
+                }
                 if playing && self.health != Health::Connected { return; }
                 let remote_epoch = value["state"]["epoch"]
                     .as_u64()
@@ -583,12 +620,6 @@ impl Session {
                     }
                     None => active || state.desktop.player.queue().current().is_none(),
                 };
-                if missing_queue {
-                    if (confirmed || follow) && self.health == Health::Connected {
-                        self.probe(&settings);
-                    }
-                    return;
-                }
                 if confirmed { self.pending = None; }
                 if (confirmed || follow)
                     && let Some(mut remote) = Mirror::snapshot(id, remote_epoch, &value["state"])
@@ -608,28 +639,20 @@ impl Session {
                     if let Some(old) = &mut state.mirror
                         && old.id == id
                     {
-                        if remote.queue_seq.is_some() && value["state"]["queue"].is_null() {
+                        if same_queue && remote.waiting_for_queue {
                             std::mem::swap(&mut remote.queue, &mut old.queue);
+                            remote.waiting_for_queue = old.waiting_for_queue;
                             remote.dirty.set(old.dirty.get());
                         }
                         remote.commands = std::mem::take(&mut old.commands);
                         remote.overloaded = old.overloaded;
                         remote.unmuted = old.unmuted;
                     }
-                    if remote.dirty.get() {
-                        let missing = remote.queue.iter().filter(|t| state.index_of(&t.id).is_none())
-                            .cloned().collect();
-                        state.register_tracks(missing);
-                        for track in &remote.queue {
-                            if let Some(index) = state.index_of(&track.id) { state.fill_queue_artwork(index); }
-                        }
-                    }
-                    state.mirror = Some(remote);
                     if confirmed {
                         settings.set_pairing_status("Playback transferred.".into());
                         ui.global::<crate::App>().set_devices_open(false);
                     }
-                    publish_player(ui, state);
+                    Self::show_remote(ui, state, remote);
                 }
             }
             "theme-settings" => {
@@ -723,13 +746,17 @@ impl Session {
                         state.save_playback_preferences(ui);
                     }
                     "modes" => apply_modes(state, action),
-                    "remove" => {
+                    "remove" | "select" => {
                         let queue = state.desktop.player.queue();
                         let Some(offset) = action["index"].as_u64().filter(|&n| n < connect::MAX_QUEUE as u64) else { return };
                         let Some((index, _)) = queue.entries().iter().enumerate()
                             .skip(queue.cursor().max(0) as usize).filter(|(_, t)| wire(t).is_some())
                             .nth(offset as usize).filter(|(_, t)| action["id"] == t.id) else { return };
-                        state.desktop.remove_queue_position(index as i32);
+                        if action["type"] == "select" {
+                            state.desktop.play_queue_position(index as i32);
+                        } else {
+                            state.desktop.remove_queue_position(index as i32);
+                        }
                         state.shown_queue_session = None;
                     }
                     "load" | "enqueue" => {
@@ -745,6 +772,9 @@ impl Session {
                         if action["type"] == "enqueue" {
                             let Some(next) = action["next"].as_bool() else { return };
                             if next && queue.len() != 1 { return; }
+                            let current = state.desktop.player.queue();
+                            let remaining = current.entries().len().saturating_sub(current.cursor().max(0) as usize);
+                            if remaining + queue.len() > connect::MAX_QUEUE { return; }
                             state.desktop.enqueue_tracks(queue, next);
                             state.shown_queue_session = None;
                         } else {
@@ -758,14 +788,14 @@ impl Session {
                         let Some(from) = action["fromIndex"]
                             .as_i64()
                             .and_then(|v| i32::try_from(v).ok())
-                            .filter(|v| *v >= 0)
+                            .filter(|v| (0..connect::MAX_QUEUE as i32 - 1).contains(v))
                         else {
                             return;
                         };
                         let Some(to) = action["toIndex"]
                             .as_i64()
                             .and_then(|v| i32::try_from(v).ok())
-                            .filter(|v| *v >= 0)
+                            .filter(|v| (0..connect::MAX_QUEUE as i32 - 1).contains(v))
                         else {
                             return;
                         };
@@ -904,6 +934,17 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     assert!(session.peers.is_empty());
     session.reply_due = false;
     session.health = Health::Connected;
+    session.broadcast(&ui.global::<Settings>(), state, false);
+    let solo = replies.try_recv().expect("playing before discovery");
+    assert_eq!(solo["t"], "state");
+    assert_eq!(solo["requestState"], true);
+    assert_eq!(solo["state"]["queueWindow"], true);
+    assert!(solo["state"]["queue"].as_array().unwrap().len() <= connect::MAX_QUEUE);
+    session.last_state.as_mut().unwrap()["track"]["id"] = json!("previous");
+    session.broadcast(&ui.global::<Settings>(), state, false);
+    assert_eq!(replies.try_recv().unwrap()["state"]["track"], solo["state"]["track"]);
+    session.broadcast(&ui.global::<Settings>(), state, false);
+    assert!(replies.try_recv().is_err());
     let peer = json!({"id":"fixture","name":"Fixture","lastSeen":now(),"queueV":2});
     let local = session.id.clone();
     let command = |action: Value| json!({"t":"cmd","from":peer,"to":local,"action":action});
@@ -945,7 +986,25 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let app = ui.global::<crate::App>();
     assert!(!app.get_playing());
     let extra = json!({"id":"fixture:extra","title":"Extra","artists":"Fixture","durationMs":12000});
-    session.receive(ui, state, command(json!({"type":"enqueue","next":true,"queue":[extra]})));
+    let queue = state.desktop.player.queue();
+    let count = queue.entries().len();
+    let cursor = queue.cursor().max(0) as usize;
+    if count - cursor >= connect::MAX_QUEUE {
+        session.receive(ui, state, command(json!({"type":"enqueue","next":true,"queue":[extra]})));
+        assert_eq!(state.desktop.player.queue().entries().len(), count);
+        assert!(replies.try_recv().is_err());
+        state.desktop.player.edit_queue(0., |queue| {
+            for i in (cursor + connect::MAX_QUEUE - 1..count).rev() {
+                queue.remove(i as i32);
+            }
+            PlaybackAction::Unchanged
+        });
+        session.receive(ui, state, command(json!({"type":"enqueue","next":false,"queue":[extra, extra]})));
+        assert!(replies.try_recv().is_err());
+    }
+    let mut add = command(json!({"type":"enqueue","next":true,"queue":[extra]}));
+    add["clock"] = json!(now());
+    session.receive(ui, state, add);
     let added = replies.try_recv().unwrap();
     assert_eq!(added["state"]["queue"][1]["id"], "fixture:extra");
     session.receive(ui, state, command(json!({"type":"remove","index":1,"id":"fixture:extra"})));
@@ -970,13 +1029,30 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let snapshot = json!({"t":"state","from":peer,"state":{
         "shuffle":true,"repeat":2,"audio":{"codec":"AAC","current":96,"average":97,"outputHz":44100,"outputBits":32},
         "track":track,"queue":[track,wire(state.desktop.player.queue().current().unwrap())],
-        "positionMs":6000,"volume":0.75,"status":"playing","seq":6,"epoch":now()+2000}});
+        "positionMs":6000,"volume":0.75,"status":"playing","seq":6,"queueSeq":6,"epoch":now()+2000}});
     // A faster presence relay overtakes the snapshot after reconnection.
     session.peers.clear();
     let mut heartbeat = peer.clone();
     heartbeat["lastSeen"] = json!(peer["lastSeen"].as_u64().unwrap() + 1);
     heartbeat["name"] = json!("Renamed");
     session.receive(ui, state, json!({"t":"hello","from":heartbeat,"requestState":false}));
+    let mut delta = snapshot.clone();
+    delta["state"]["queue"] = Value::Null;
+    delta["state"]["seq"] = json!(7);
+    delta["requestState"] = json!(true);
+    session.receive(ui, state, delta);
+    let ack = replies.try_recv().unwrap();
+    assert_eq!(ack["t"], "hello");
+    assert_eq!(ack["requestState"], false);
+    assert_eq!(app.get_now_title(), "Remote track");
+    assert_eq!(state.mirror.as_ref().unwrap().queue.len(), 1);
+    assert!(replies.try_recv().is_err(), "give the original queue time to arrive");
+    let mut delayed = snapshot.clone();
+    delayed["state"]["status"] = json!("paused");
+    delayed["state"]["positionMs"] = json!(0);
+    session.receive(ui, state, delayed);
+    assert!(app.get_playing() && state.mirror.as_ref().unwrap().position() >= 6000.);
+    assert_eq!(state.mirror.as_ref().unwrap().queue.len(), 2);
     session.receive(ui, state, snapshot.clone());
     assert_eq!(session.peers.len(), 1);
     assert_eq!(session.peers[0].name, "Renamed");
@@ -1031,7 +1107,7 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     assert!(replies.try_recv().is_err());
     let mut paused = snapshot;
     paused["state"]["status"] = json!("paused");
-    paused["state"]["seq"] = json!(7);
+    paused["state"]["seq"] = json!(8);
     session.receive(ui, state, paused);
     assert!(!app.get_playing() && state.mirror.is_some());
     let (device, track, transport) = crate::discord::active_snapshot(state).expect("discord presence");

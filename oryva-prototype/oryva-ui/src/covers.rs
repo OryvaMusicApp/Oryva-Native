@@ -391,18 +391,29 @@ impl CoverCache {
                 }
             }
         }
-        // Keep the existing thumbnail visible while another resolution loads.
-        // A pending binding can be evaluated repeatedly during scrolling.
+        // A failed full-size download may leave only the original thumbnail.
+        if self.failed.contains_key(&key.source_variant()) {
+            return self.preview(key, true).unwrap_or_default();
+        }
         self.cached_preview(key).unwrap_or_default()
     }
 
     pub fn cached_preview(&mut self, key: CoverKey) -> Option<Image> {
         self.sync_owner();
+        self.preview(key, false)
+    }
+
+    fn preview(&mut self, key: CoverKey, allow_thumbnail: bool) -> Option<Image> {
         // Search only this slot, even when the cache holds thousands of covers.
         let first = CoverKey { size: 0, corner_radius: 0, blurred: false, ..key };
         let (preview, image) = self.entries.range(first..).take_while(|(other, _)| other.cover == key.cover)
             .filter(|(other, _)| other.blurred == key.blurred
                 && (other.corner_radius == 0) == (key.corner_radius == 0))
+            // Upscaling a grid icon also magnifies its baked-in corner mask.
+            .filter(|(other, _)| allow_thumbnail || key.size < 256 || (other.size >= 256
+                && other.size >= key.size.div_ceil(2)
+                && (u32::from(other.corner_radius) * u32::from(key.size))
+                    .abs_diff(u32::from(key.corner_radius) * u32::from(other.size)) <= 2 * u32::from(other.size)))
             .min_by_key(|(other, _)| other.size.abs_diff(key.size))
             .map(|(other, entry)| (*other, entry.image.clone()))?;
         self.touch(preview);
@@ -977,6 +988,14 @@ mod tests {
         assert_eq!(cache.lru.front(), Some(&other));
         assert!(cache.cached_preview(CoverKey { cover: 3, ..player }).is_none());
         assert!(cache.cached_preview(CoverKey { blurred: true, ..player }).is_none());
+        let large = CoverKey { size: 448, corner_radius: 17, ..grid };
+        assert!(cache.cached_preview(large).is_none());
+        assert!(cache.preview(large, true).is_some());
+        let image = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(512, 512));
+        cache.entries.insert(CoverKey { size: 512, corner_radius: 19, ..grid },
+            Entry { image, bytes: 512 * 512 * 4, check_at: None });
+        assert!(cache.cached_preview(large).is_some());
+        assert!(cache.cached_preview(CoverKey { corner_radius: 70, ..large }).is_none());
     }
 
     #[test]

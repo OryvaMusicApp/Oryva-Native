@@ -21,7 +21,7 @@ use std::{
 const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 // Electron MAX_SEALED = 3600 base64 characters, including IV and GCM tag.
 const MAX_PLAINTEXT: usize = 3600 / 4 * 3 - 12 - 16;
-pub const MAX_QUEUE: usize = 4096;
+pub const MAX_QUEUE: usize = 50;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const PART: usize = 1800;
 const MAX_PARTS: usize = MAX_BODY / PART + 8;
@@ -41,6 +41,23 @@ fn frames(value: Value) -> Option<Vec<Value>> {
     Some(data.chunks(PART).enumerate().map(|(i, bytes)| serde_json::json!({
         "t":"queue-part", "group":group, "i":i, "n":count, "data":STANDARD.encode(bytes)
     })).collect())
+}
+
+// Apply the same track limit to snapshots and explicit queue commands.
+fn publication_frames(mut value: Value) -> Option<Vec<Value>> {
+    if value["queue"].as_array().is_some_and(|q| q.len() > MAX_QUEUE)
+        || value["action"]["queue"].as_array().is_some_and(|q| q.len() > MAX_QUEUE) {
+        return None;
+    }
+    if value["t"] == "state" && value["legacy"] != true
+        && let Some(tracks) = value["state"]["queue"].as_array_mut()
+    {
+        tracks.truncate(MAX_QUEUE);
+        for track in tracks {
+            if let Some(fields) = track.as_object_mut() { fields.remove("coverUrl"); }
+        }
+    }
+    frames(value)
 }
 
 struct Parts {
@@ -405,7 +422,7 @@ impl Publication {
         };
         let queued = Instant::now();
         let mut parts = Vec::new();
-        for frame in frames(value)? {
+        for frame in publication_frames(value)? {
             if !bye && closed.load(Ordering::Acquire) { return None; }
             parts.push(keys.seal(&frame)?);
         }
@@ -434,10 +451,28 @@ impl Pending {
     }
 }
 
-fn backoff(failures: &mut u32, minimum: Duration) -> Instant {
-    let seconds = (1u64 << (*failures).min(8)).min(120);
+fn retry_delay(code: ResultCode, failures: u32, minimum: Duration) -> Duration {
+    let seconds = if code == ResultCode::Http(429) {
+        30 << failures.min(3)
+    } else {
+        (1u64 << failures.min(8)).min(120)
+    };
+    minimum.max(Duration::from_secs(seconds))
+}
+
+#[test]
+fn repeated_quota_errors_back_off_without_shortening_retry_after() {
+    let limited = ResultCode::Http(429);
+    for (n, seconds) in [30, 60, 120, 240, 240].into_iter().enumerate() {
+        assert_eq!(retry_delay(limited, n as u32, Duration::ZERO).as_secs(), seconds);
+    }
+    assert_eq!(retry_delay(limited, 1, Duration::from_secs(300)).as_secs(), 300);
+    assert_eq!(retry_delay(ResultCode::Network, 2, Duration::from_secs(5)).as_secs(), 5);
+}
+
+fn backoff(code: ResultCode, failures: &mut u32, minimum: Duration) -> Instant {
+    let delay = retry_delay(code, *failures, minimum);
     *failures = failures.saturating_add(1);
-    let delay = minimum.max(Duration::from_secs(seconds));
     let jitter = Duration::from_millis(rand::random::<u64>() % 1000);
     let now = Instant::now();
     now.checked_add(delay.saturating_add(jitter))
@@ -467,7 +502,8 @@ impl PublishPace {
 fn pending_replaces_whole_fragmented_snapshots_and_keeps_commands() {
     let keys = Keys::new("fixture");
     let message = |value| Arc::new(Publication::new(value, &keys, Arc::default()).unwrap());
-    let queue: Vec<_> = (0..500).map(|i| serde_json::json!({"id":i,"title":format!("Трек {i} 🎵")})).collect();
+    let queue: Vec<_> = (0..MAX_QUEUE).map(|i| serde_json::json!({"id":i,
+        "title":(0..32).map(|j| format!("{:x}", (i+1)*(j+17))).collect::<String>()})).collect();
     let full = serde_json::json!({"t":"state","state":{"queue":queue}});
     let mut pending = Pending::default();
     let base = message(full.clone());
@@ -615,7 +651,7 @@ fn relay_worker(
                 }
                 Err((code, delay)) => {
                     if code == ResultCode::Http(429) { pace.limited(Instant::now()); }
-                    limited.set(limited.get().max(backoff(&mut failures, delay)));
+                    limited.set(limited.get().max(backoff(code, &mut failures, delay)));
                     report(1, code);
                     if matches!(
                         code,
@@ -726,7 +762,7 @@ fn relay_worker(
                 failures = 0;
             }
             report(0, code);
-            let retry = backoff(&mut failures, delay);
+            let retry = backoff(code, &mut failures, delay);
             if matches!(code, ResultCode::Http(_)) {
                 limited.set(limited.get().max(retry));
             }
@@ -1068,6 +1104,46 @@ fn loopback_relay_reports_first_failure_and_rejects_html_streams() {
         drop(send);
         worker.join().unwrap();
         server.join().unwrap();
+    }
+}
+
+#[test]
+fn queue_publication_sizes() {
+    let keys = Keys::new("fixture");
+    let mut seed = 42u64;
+    let mut token = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        format!("{seed:016x}")
+    };
+    let tracks: Vec<_> = (0..4096).map(|i| serde_json::json!({
+        "id":format!("yt:{}", token()), "title":format!("Песня {i} {}", token()),
+        "artists":format!("Artist {}", token()), "durationMs":120000+i*31, "explicit":false,
+        "coverUrl":format!("https://example.org/covers/{}/{}/600.jpg", token(), token())
+    })).collect();
+    for n in [8, 12, 16, 24, 32, 49, 50, 51, 64, 128, 256, 512, 1024, 2048, 4096] {
+        let mut value = serde_json::json!({"t":"state","from":{"id":"fixture","name":"Android","queueV":2,"lastSeen":1798627164630u64},
+            "state":{"track":tracks[0],"status":"playing","queue":tracks[..n],"seq":1,"queueSeq":1,
+            "positionMs":3500,"audio":{"codec":"AAC","hz":44100,"channels":2,"kbps":256}}});
+        let before = frames(value.clone()).unwrap().len();
+        value["state"]["queueWindow"] = true.into();
+        let message = Publication::new(value, &keys, Arc::default()).unwrap();
+        let mut inbox = Inbox::default();
+        let received = message.parts.iter().find_map(|part| {
+            assert!(part.len() <= 3600);
+            inbox.assemble(keys.open(part).unwrap())
+        }).unwrap();
+        let queue = received["state"]["queue"].as_array().unwrap();
+        println!("queue={n} before={before} after={} visible={}", message.parts.len(), queue.len());
+        assert_eq!(queue.len(), n.min(50));
+        assert_eq!(received["state"]["track"], tracks[0]);
+        for (i, row) in queue.iter().enumerate() { assert_eq!(row["id"], tracks[i]["id"]); }
+    }
+    for n in [50, 51] {
+        for value in [serde_json::json!({"t":"takeover","queue":tracks[..n]}),
+            serde_json::json!({"t":"cmd","action":{"type":"load","queue":tracks[..n]}}),
+            serde_json::json!({"t":"cmd","action":{"type":"enqueue","queue":tracks[..n]}})] {
+            assert_eq!(publication_frames(value).is_some(), n == 50);
+        }
     }
 }
 

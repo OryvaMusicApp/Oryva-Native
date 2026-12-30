@@ -301,6 +301,7 @@ export global App {
     }
     in-out property <int> now-index: -1;
     in-out property <int> outgoing-cover;
+    in-out property <int> upcoming-cover;
     in-out property <float> crossfade-progress: 1;
     in property <bool> now-explicit;
     in property <int> queue-position: -1;
@@ -773,6 +774,7 @@ component CoverArt inherits Rectangle {
     in property <length> radius: 8px;
     in property <bool> show-shadow: false;
     in property <bool> show-missing-icon: false;
+    in property <bool> blur-while-loading: false;
     in property <int> fallback-slot;
     in property <int> cover-slot: root.track-index >= 0 ? App.track-cover-slots[root.track-index] : 0;
     background: show-missing-icon ? Theme.ink.transparentize(0.96) : #1a1a1a;
@@ -789,10 +791,22 @@ component CoverArt inherits Rectangle {
     }
     private property <bool> fetching: root.show-missing-icon && artwork.source.width == 0 && root.cover-slot > 0
         && App.cover-pending(root.cover-slot, App.cover-epochs[root.cover-slot], App.cover-retry-epoch);
-    if root.fetching: OrbitDots { width: 22px; accessible-role: image; accessible-label: Language.t("Loading…"); }
+    if root.fetching && root.blur-while-loading: Rectangle {
+        width: root.width; height: root.height; border-radius: root.radius;
+        clip: true; background: #19191d;
+        Image {
+            width: parent.width; height: parent.height;
+            image-fit: cover; opacity: 0.65;
+            source: App.cover-for(root.cover-slot, 128px, 0px, true, App.cover-epochs[root.cover-slot], App.cover-retry-epoch);
+        }
+    }
+    if root.fetching: OrbitDots {
+        width: root.blur-while-loading ? 44px : 22px;
+        accessible-role: image; accessible-label: Language.t("Loading…");
+    }
     if root.show-missing-icon && artwork.source.width == 0 && !root.fetching: Image {
         source: @image-url("icons/music.svg");
-        width: 20px; height: 20px;
+        width: root.blur-while-loading ? 64px : 20px; height: self.width;
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
         colorize: Theme.tertiary;
     }
@@ -4552,9 +4566,9 @@ component FullscreenPlayer inherits Rectangle {
     private property <QueueRow> swipe-row;
     private property <int> swipe-from: -1;
     private property <bool> previewing: self.slide-side != 0;
-    private property <bool> swiped;
-    out property <bool> show-outgoing: !self.swiped && !self.previewing
-        && (self.mix < 1 || self.previous-opacity > 0) && self.drag-x == 0px;
+    out property <bool> show-outgoing: !art.missing && App.outgoing-cover > 0
+        && art.cover-slot == App.outgoing-cover && App.now-index >= 0
+        && art.cover-slot != App.track-cover-slots[App.now-index];
     private property <length> drag-x: self.slide-side == 0 ? self.finger-x : -self.slide-side * self.cover-step;
     animate drag-x { duration: App.reduced-motion || (root.slide-side == 0 && !root.returning) ? 0ms : 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     private property <bool> returning;
@@ -4574,12 +4588,6 @@ component FullscreenPlayer inherits Rectangle {
     changed playing-index => {
         if player-actions.is-open { player-actions.close(); }
         self.lyrics-mounted = self.reading;
-        self.swiped = self.previewing && self.playing-index == self.swipe-row.index;
-        self.hold-previous = self.visible && !self.previewing && !App.reduced-motion
-            && App.crossfade-progress == 1 && App.outgoing-cover > 0 && self.playing-index >= 0;
-        release-cover.stop();
-        release-cover.frames = 0;
-        if self.hold-previous { release-cover.start(); }
         self.reset-art();
     }
     changed cursor => {
@@ -4609,23 +4617,10 @@ component FullscreenPlayer inherits Rectangle {
     private property <duration> burst-start;
     private property <float> cover-scale: self.wide-art ? 1 : 1 - 0.16 * min(1, abs(self.drag-x / self.cover-step));
     out property <[float]> cover-bounds: [(row.x + art.x) / 1px, row.y / 1px, art.width / 1px, art.height / 1px];
-    property <int> cover-slot: root.visible && App.now-index >= 0 ? App.track-cover-slots[App.now-index] : 0;
+    property <int> cover-slot: root.visible && App.now-index >= 0
+        ? (App.upcoming-cover > 0 ? App.upcoming-cover : App.track-cover-slots[App.now-index]) : 0;
     property <float> mix: App.crossfade-progress;
-    animate mix { duration: App.reduced-motion || App.crossfade-progress == 0 || App.crossfade-progress == 1 ? 0ms : 250ms; easing: linear; }
-    private property <bool> hold-previous;
-    private property <float> previous-opacity: self.hold-previous ? 1 : 0;
-    animate previous-opacity { duration: root.hold-previous || App.reduced-motion ? 0ms : 340ms; easing: ease-in-out; }
-    release-cover := Timer {
-        running: false; interval: 16ms;
-        property <int> frames;
-        triggered => {
-            if art.missing && root.cover-slot > 0 && self.frames < 45 {
-                self.frames += 1;
-            } else {
-                self.stop(); self.frames = 0; root.hold-previous = false;
-            }
-        }
-    }
+    animate mix { duration: App.reduced-motion || App.crossfade-progress == 0 ? 0ms : 250ms; easing: linear; }
     property <bool> has-lyrics: App.lyrics-lines.length > 0;
     property <bool> custom: App.lyrics-provider == "My lyrics";
     property <bool> has-flow: App.lyrics-flow-index >= 0;
@@ -4832,17 +4827,9 @@ component FullscreenPlayer inherits Rectangle {
             // Clip the same texture throughout the morph; don't decode a new bitmap per frame.
             decode-size: Shell.mobile ? max(root.width, root.art-height + root.top-inset + 92px * root.bleed) : root.cover-size;
             radius: 16px * (1 - root.expansion); decode-radius: Shell.mobile ? 0px : self.radius;
-            clip: Shell.mobile; cover-slot: root.cover-slot; background: #0003;
-            if root.cover-slot == 0: Image {
-                source: @image-url("icons/music.svg"); width: 64px; height: 64px; colorize: #fff6;
-            }
-        }
-        if root.visible && !App.reduced-motion && root.show-outgoing && App.outgoing-cover > 0
-            && App.outgoing-cover != root.cover-slot: CoverArt {
-            x: art.x; y: art.y; width: art.width; height: art.height;
-            radius: art.radius; decode-size: art.decode-size; decode-radius: art.decode-radius; clip: Shell.mobile;
-            cover-slot: App.outgoing-cover;
-            opacity: self.missing ? 0 : max(root.previous-opacity, 1 - root.mix);
+            clip: Shell.mobile; track-index: root.visible ? App.now-index : -1; background: #0003;
+            reveal: !App.reduced-motion;
+            show-missing-icon: true; blur-while-loading: true;
         }
         if root.expansion > 0: Rectangle {
             x: -row.x; width: root.width;

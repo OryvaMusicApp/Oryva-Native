@@ -181,7 +181,7 @@ impl Scene {
         };
         self.time += dt * speed;
         self.weight = if progress < 1. && !self.previous.is_empty() {
-            // Audio supplies an eased weight; skip the ordinary one-second fade.
+            // Follow the cover transition instead of the ordinary one-second fade.
             self.blend = 1.;
             progress
         } else {

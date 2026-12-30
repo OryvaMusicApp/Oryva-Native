@@ -359,7 +359,9 @@ impl State {
 
     fn update_backdrop(&mut self, ui: &MainWindow, active: bool) {
         let app = ui.global::<App>();
-        let slot = self.shown_index.and_then(|index| self.track_cover_slots.row_data(index)).unwrap_or(0);
+        let slot = if app.get_upcoming_cover() > 0 { app.get_upcoming_cover() } else {
+            self.shown_index.and_then(|index| self.track_cover_slots.row_data(index)).unwrap_or(0)
+        };
         if !active || slot <= 0 || ui.global::<Auth>().get_locked() {
             self.backdrop = None;
             app.set_backdrop_frame(slint::Image::default());
@@ -589,6 +591,7 @@ impl State {
         app.set_vibe_language_picker_open(false);
         app.set_now_index(-1);
         app.set_outgoing_cover(0);
+        app.set_upcoming_cover(0);
         app.set_crossfade_progress(1.);
         app.set_now_title("".into());
         app.set_now_release_year(Default::default());
@@ -2174,14 +2177,14 @@ fn playback_message(error: &str) -> &'static str {
     }
 }
 
-fn prefetch_queue_neighbors(state: &mut State, cursor: i32) {
+fn prefetch_queue_neighbors(state: &mut State, cursor: i32, mobile: bool) {
     if cursor < 0 { return; }
     for position in [cursor + 1, cursor - 1] {
         let Some(row) = usize::try_from(position).ok().and_then(|i| state.queue_model.row_data(i)) else { continue };
         let Some(slot) = usize::try_from(row.index).ok().and_then(|i| state.track_cover_slots.row_data(i)) else { continue };
         if slot <= 0 { continue; }
-        // A rounded preview can be reused by CoverArt while the full size loads.
-        let key = CoverKey { cover: slot as usize - 1, size: 384, corner_radius: 19, blurred: false };
+        let (size, corner_radius) = if mobile { (384, 0) } else { (512, 19) };
+        let key = CoverKey { cover: slot as usize - 1, size, corner_radius, blurred: false };
         if state.covers.cached_preview(key).is_none() {
             let _ = state.cover_image(key);
         }
@@ -2279,6 +2282,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     let context = if remote.is_some() { "connect" } else { queue.context().unwrap_or_default() };
     let index = current.and_then(|track| state.index_of(&track.id));
     let artwork_changed = index != state.shown_index;
+    let opening_player = player.fullscreen && !app.get_fullscreen_player();
     if app.get_playing_context().as_str() != context || app.get_source_kind().is_empty()
         || (artwork_changed && (context.is_empty() || context == "connect" || app.get_source_title().is_empty())) {
         let (kind, title) = player_source(ui, state, context, current);
@@ -2287,8 +2291,18 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     }
     ui.global::<Comments>().set_supported(state.desktop.account_owner().is_some()
         && current.is_some_and(|track| oryva_platform::account::comments::supported(&track.id)));
-    let fade = state.desktop.crossfade_progress().filter(|_| remote.is_none() && index.is_some());
-    if artwork_changed {
+    let upcoming = state.desktop.upcoming_artwork()
+        .filter(|_| remote.is_none() && !app.get_reduced_motion())
+        .and_then(|(id, progress)| {
+            let slot = state.track_cover_slots.row_data(state.index_of(id)?)?;
+            (slot > 0).then_some((slot, progress))
+        });
+    app.set_upcoming_cover(upcoming.map_or(0, |(slot, _)| slot));
+    let fade = upcoming.map(|(_, progress)| progress).or_else(|| state.desktop.crossfade_progress())
+        .filter(|_| remote.is_none() && index.is_some());
+    if upcoming.is_some() {
+        app.set_outgoing_cover(index.and_then(|i| state.track_cover_slots.row_data(i)).unwrap_or(0));
+    } else if artwork_changed {
         let slot = state.shown_index.filter(|_| index.is_some() && (player.fullscreen || fade.is_some()))
             .and_then(|i| state.track_cover_slots.row_data(i));
         app.set_outgoing_cover(slot.unwrap_or(0));
@@ -2372,7 +2386,9 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_player_load_progress(0);
         app.set_youtube_retry_session("".into());
         remote.publish(&app);
-        if queue_changed && ui.get_mobile() { prefetch_queue_neighbors(state, 0); }
+        if opening_player || (queue_changed && (ui.get_mobile() || player.fullscreen)) {
+            prefetch_queue_neighbors(state, 0, ui.get_mobile());
+        }
         if artwork_changed { update_player_colors(ui, state, None); }
         return;
     }
@@ -2448,7 +2464,9 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     }.into());
     app.set_visual_quality(i32::from(player.preferences.fullscreen_visual_quality.min(3)));
     app.set_fullscreen_player(player.fullscreen && current.is_some());
-    if queue_changed && ui.get_mobile() { prefetch_queue_neighbors(state, app.get_queue_position()); }
+    if opening_player || ((queue_changed || artwork_changed) && (ui.get_mobile() || player.fullscreen)) {
+        prefetch_queue_neighbors(state, app.get_queue_position(), ui.get_mobile());
+    }
     if artwork_changed {
         update_player_colors(ui, state, None);
     }

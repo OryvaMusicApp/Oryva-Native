@@ -23,6 +23,8 @@ pub(crate) struct Mirror {
     repeat: i32,
     pub(super) extended: bool,
     pub(super) queue_seq: Option<u64>,
+    pub(super) waiting_for_queue: bool,
+    queue_window: bool,
     pub(crate) format: oryva_platform::streaming::StreamFormat,
     rates: [i32; 4],
 }
@@ -32,9 +34,10 @@ impl Mirror {
         let track = remote_track(&data["track"])?;
         let mut queue = vec![track];
         if let Some(items) = data["queue"].as_array() {
-            let start = items.iter().position(|t| t["id"] == queue[0].id).map_or(0, |i| i + 1);
-            if items.len() > oryva_platform::connect::MAX_QUEUE { return None; }
-            queue.extend(items.iter().skip(start).map(remote_track).collect::<Option<Vec<_>>>()?);
+            let start = items.iter().take(oryva_platform::connect::MAX_QUEUE)
+                .position(|t| t["id"] == queue[0].id).map_or(0, |i| i + 1);
+            queue.extend(items.iter().skip(start).take(oryva_platform::connect::MAX_QUEUE - 1)
+                .map(remote_track).collect::<Option<Vec<_>>>()?);
         }
         let audio = &data["audio"];
         let number = |key: &str, max| u32::try_from(audio[key].as_u64()?).ok().filter(|n| *n <= max);
@@ -53,6 +56,8 @@ impl Mirror {
             repeat: data["repeat"].as_u64().filter(|&n| n <= 2).unwrap_or_default() as i32,
             extended: false, format,
             queue_seq: data["queueSeq"].as_u64(),
+            waiting_for_queue: data["queueSeq"].is_u64() && data["queue"].is_null(),
+            queue_window: data["queueWindow"] == true,
             rates: [("current",100000), ("average",100000), ("outputHz",768000), ("outputBits",64)]
                 .map(|(key,max)| number(key,max).unwrap_or_default() as i32),
             id: id.into(), epoch, queue, dirty: Cell::new(true), commands: vec![], overloaded: false,
@@ -69,9 +74,10 @@ impl Mirror {
 
     // Local seek/rate updates change `at` but are not proof of peer activity.
     pub(super) fn needs_snapshot(&self, last_probe: Option<std::time::Instant>) -> bool {
-        let stale = std::time::Duration::from_secs(if self.loading { 5 } else { 50 });
+        let stale = std::time::Duration::from_secs(if self.loading { 5 }
+            else if self.waiting_for_queue { 10 } else { 90 });
         self.received.elapsed() >= stale
-            && last_probe.is_none_or(|t| t.elapsed() >= stale.max(std::time::Duration::from_secs(10)))
+            && last_probe.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60))
     }
 
     pub(crate) fn position(&self) -> f64 {
@@ -189,16 +195,18 @@ impl Mirror {
 
     pub(crate) fn load(&mut self, tracks: &[Track], start: usize) -> bool {
         if tracks.get(start).and_then(wire).is_none() || !self.reserve("load") { return false; }
-        let queue: Vec<_> = tracks.iter().skip(start).filter_map(wire).collect();
-        if queue.len() > if self.extended { oryva_platform::connect::MAX_QUEUE } else { 8 } { return false; }
+        let queue: Vec<_> = tracks.iter().skip(start).filter_map(wire)
+            .take(if self.extended { oryva_platform::connect::MAX_QUEUE } else { 8 }).collect();
         self.commands.push(json!({"type":"load","queue":queue,"index":0,"context":null}));
         true
     }
 
     pub(crate) fn enqueue(&mut self, tracks: &[Track], next: bool) -> bool {
         if !self.extended || !self.reserve("enqueue") { return false; }
-        let queue: Vec<_> = tracks.iter().take(if next { 1 } else { tracks.len() }).filter_map(wire).collect();
-        if queue.is_empty() || queue.len() + self.queue.len() > oryva_platform::connect::MAX_QUEUE { return false; }
+        let available = oryva_platform::connect::MAX_QUEUE.saturating_sub(self.queue.len());
+        let queue: Vec<_> = tracks.iter().take(if next { 1 } else { tracks.len() })
+            .filter_map(wire).take(available).collect();
+        if queue.is_empty() { return false; }
         self.commands.push(json!({"type":"enqueue","next":next,"queue":queue}));
         true
     }
@@ -224,7 +232,12 @@ impl Mirror {
 
     pub(crate) fn select(&mut self, position: i32) {
         if position == 0 { self.toggle(); }
-        else if let Some(queue) = self.queue.get(position as usize..) {
+        else if self.queue_window {
+            // Loading a visible suffix would discard tracks beyond the window.
+            if self.reserve("select") && let Some(track) = self.queue.get(position as usize) {
+                self.commands.push(json!({"type":"select","index":position,"id":track.id}));
+            }
+        } else if let Some(queue) = self.queue.get(position as usize..) {
             self.load(&queue.to_vec(), 0);
         }
     }
@@ -237,6 +250,16 @@ impl Mirror {
         self.dirty.set(true);
         self.commands.push(json!({"type":"reorder","fromIndex":from-1,"toIndex":to-1}));
     }
+}
+
+#[test]
+fn selecting_from_a_window_keeps_the_rest_of_the_source_queue() {
+    let track = json!({"id":"a","title":"A","artists":"A","durationMs":1000});
+    let mut next = track.clone();
+    next["id"] = json!("b");
+    let mut m = Mirror::snapshot("peer", 1, &json!({"track":track,"queue":[track,next],"queueWindow":true})).unwrap();
+    m.select(1);
+    assert_eq!(m.commands, vec![json!({"type":"select","index":1,"id":"b"})]);
 }
 
 #[test]
@@ -272,20 +295,25 @@ fn extended_queue_keeps_order_duplicates_modes_and_remote_format() {
             "current":128,"average":122,"outputHz":44100,"outputBits":32}});
     let mut m = Mirror::snapshot("fixture", 1, &data).unwrap();
     m.extended = true;
-    assert_eq!(m.queue.len(), 100);
-    assert_eq!(m.queue[99].id, "item:9");
+    assert_eq!(m.queue.len(), 50);
+    assert_eq!(m.queue[49].id, "item:19");
     assert!(m.shuffle && m.repeat == 2);
     assert_eq!(m.format.codec, "Opus");
     assert_eq!(m.format.hz, Some(48000));
     assert_eq!(m.rates, [128,122,44100,32]);
     m.remove(39);
     assert_eq!(m.commands[0], json!({"type":"remove","index":39,"id":"item:9"}));
-    assert!(m.enqueue(&[m.queue[0].clone()], false));
+    assert!(!m.enqueue(&[m.queue[0].clone()], false));
+    m.queue.pop();
+    assert!(m.enqueue(&m.queue.clone(), false));
     assert_eq!(m.commands[1]["type"], "enqueue");
+    assert_eq!(m.commands[1]["queue"].as_array().unwrap().len(), 1);
     assert!(m.mode(true) && m.mode(false));
     assert!(!m.shuffle && m.repeat == 0);
-    assert!(m.load(&m.queue.clone(), 5));
-    assert_eq!(m.commands[4]["queue"].as_array().unwrap().len(), 95);
+    let tracks = rows.iter().map(|row| remote_track(row).unwrap()).collect::<Vec<_>>();
+    assert!(m.load(&tracks, 5));
+    assert_eq!(m.commands[4]["queue"].as_array().unwrap().len(), 50);
+    assert_eq!(m.commands[4]["queue"][0]["id"], "item:5");
 }
 
 #[test]
@@ -320,6 +348,8 @@ fn delayed_snapshot_and_command_backpressure_preserve_transport_order() {
     m.seek(0.75);
     assert!(m.needs_snapshot(None));
     assert!(!m.needs_snapshot(Some(Instant::now())));
+    assert!(!m.needs_snapshot(Some(Instant::now() - Duration::from_secs(30))));
+    assert!(m.needs_snapshot(Some(Instant::now() - Duration::from_secs(61))));
     assert_eq!(m.commands.len(), 3);
     assert_eq!(m.commands[0]["positionMs"], 3000.);
     assert_eq!(m.commands[2]["positionMs"], 9000.);

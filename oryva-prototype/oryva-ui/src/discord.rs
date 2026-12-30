@@ -556,7 +556,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let mut avatar_slot = 0;
     let mut avatar_loaded = false;
     let mut badges = BadgeCache::default();
-    timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+    let mut last_sent = Instant::now();
+    timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<Settings>();
         let mut borrowed = state.borrow_mut();
@@ -618,6 +619,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             badges.update(state, &mut sample.presence);
         }
         let changed = should_send(previous.as_ref(), next.as_ref());
+        if !changed && last_sent.elapsed() < Duration::from_secs(1) { return; }
         if changed {
             start = next.as_ref().map_or(0, |next| {
                 (next.at_ms / 1000).saturating_sub(((next.position_ms / 1000.) as u64).min(next.presence.duration_secs))
@@ -637,10 +639,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             }
             None => Value::Null,
         };
-        if changed {
-            previous = next;
-        }
-        if let Err(mpsc::TrySendError::Disconnected(_)) = send.try_send(value) {
+        let result = send.try_send(value);
+        if result.is_ok() {
+            last_sent = Instant::now();
+            if changed { previous = next; }
+        } else if let Err(mpsc::TrySendError::Disconnected(_)) = result {
             worker = None;
             previous = None;
             start = 0;
