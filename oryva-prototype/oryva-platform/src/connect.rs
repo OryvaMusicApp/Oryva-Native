@@ -54,9 +54,28 @@ struct Parts {
 struct Inbox {
     recent: VecDeque<String>,
     pending: VecDeque<Parts>,
+    deferred: VecDeque<(Instant, Value)>,
 }
 
 impl Inbox {
+    // Keep reading presence while POST is cooling down. Never execute controls
+    // on a one-way connection, or replay them outside the protocol's TTL.
+    fn deliver(&mut self, message: Value, health: Health, output: &mpsc::SyncSender<Event>) -> bool {
+        if health.accepts(&message) {
+            return output.send(Event::Incoming(message)).is_ok();
+        }
+        self.deferred.push_back((Instant::now(), message));
+        true
+    }
+
+    fn connected(&mut self, output: &mpsc::SyncSender<Event>) {
+        for (at, message) in self.deferred.drain(..) {
+            if at.elapsed() < Duration::from_secs(60) && output.send(Event::Incoming(message)).is_err() {
+                break;
+            }
+        }
+    }
+
     fn assemble(&mut self, frame: Value) -> Option<Value> {
         self.pending.retain(|p| p.started.elapsed() < Duration::from_secs(60));
         if frame["t"] != "queue-part" { return Some(frame); }
@@ -251,7 +270,7 @@ impl Health {
     /// A valid subscription can still deliver snapshots during a publish
     /// cooldown. Commands and transfers require a bidirectional connection.
     pub fn accepts(self, frame: &Value) -> bool {
-        self == Self::Connected || frame["t"] == "state"
+        self == Self::Connected || matches!(frame["t"].as_str(), Some("state" | "hello" | "bye"))
     }
 }
 
@@ -357,13 +376,41 @@ impl Drop for Link {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Background { Discovery, Heartbeat, Legacy, Queue, Delta, Theme }
+
+#[derive(Clone)]
 struct Publication {
-    text: String,
+    parts: Arc<[String]>,
+    index: usize,
     bye: bool,
-    presence: bool,
-    discovery: bool,
+    background: Option<Background>,
     queued: Instant,
     closed: Arc<AtomicBool>,
+}
+
+impl Publication {
+    fn new(value: Value, keys: &Keys, closed: Arc<AtomicBool>) -> Option<Self> {
+        let bye = value["t"] == "bye";
+        // Classify before fragmentation. A queue is one pending snapshot, not
+        // hundreds of independent control messages on a throttled relay.
+        let background = match value["t"].as_str() {
+            Some("hello") if value["requestState"] != false => Some(Background::Discovery),
+            Some("hello") => Some(Background::Heartbeat),
+            Some("state") if value["legacy"] == true => Some(Background::Legacy),
+            Some("state") if value["state"]["queue"].is_array() => Some(Background::Queue),
+            Some("state") => Some(Background::Delta),
+            Some("theme-settings") => Some(Background::Theme),
+            _ => None,
+        };
+        let queued = Instant::now();
+        let mut parts = Vec::new();
+        for frame in frames(value)? {
+            if !bye && closed.load(Ordering::Acquire) { return None; }
+            parts.push(keys.seal(&frame)?);
+        }
+        Some(Self { parts: parts.into(), index: 0, bye, background, queued, closed })
+    }
 }
 
 #[derive(Default)]
@@ -371,13 +418,10 @@ struct Pending(VecDeque<Arc<Publication>>);
 
 impl Pending {
     fn push(&mut self, message: Arc<Publication>) {
-        // A state or idle heartbeat supersedes older presence, never a
-        // discovery request, command, transfer acknowledgement or settings.
-        if message.presence {
-            self.0.retain(|p| !p.presence);
-        }
-        if message.discovery {
-            self.0.retain(|p| !p.discovery);
+        if let Some(kind) = message.background {
+            // A delta needs its base, and v1 peers still need the legacy frame.
+            self.0.retain(|p| p.background != Some(kind)
+                && !(kind == Background::Queue && p.background == Some(Background::Delta)));
         }
         self.0.push_back(message);
     }
@@ -400,6 +444,61 @@ fn backoff(failures: &mut u32, minimum: Duration) -> Instant {
         .unwrap_or_else(|| now + Duration::from_secs(365 * 86400))
 }
 
+// A single successful retry does not mean the relay's quota has recovered.
+#[derive(Default)]
+struct PublishPace {
+    last_limit: Option<Instant>,
+    slow_until: Option<Instant>,
+}
+
+impl PublishPace {
+    fn limited(&mut self, now: Instant) {
+        let repeated = self.last_limit.replace(now).is_some_and(|last| now.duration_since(last) < Duration::from_secs(90));
+        self.slow_until = Some(now + Duration::from_secs(if repeated { 180 } else { 90 }));
+    }
+
+    fn next(&self, now: Instant) -> Instant {
+        if self.slow_until.is_some_and(|until| now < until) { now + Duration::from_secs(30) }
+        else { now + Duration::from_secs(1) }
+    }
+}
+
+#[test]
+fn pending_replaces_whole_fragmented_snapshots_and_keeps_commands() {
+    let keys = Keys::new("fixture");
+    let message = |value| Arc::new(Publication::new(value, &keys, Arc::default()).unwrap());
+    let queue: Vec<_> = (0..500).map(|i| serde_json::json!({"id":i,"title":format!("Трек {i} 🎵")})).collect();
+    let full = serde_json::json!({"t":"state","state":{"queue":queue}});
+    let mut pending = Pending::default();
+    let base = message(full.clone());
+    assert!(base.parts.len() > 1);
+    pending.push(base.clone());
+    pending.push(message(serde_json::json!({"t":"cmd"})));
+    for seq in 1..5 {
+        pending.push(message(serde_json::json!({"t":"state","state":{"queueSeq":1,"seq":seq}})));
+    }
+    assert_eq!(pending.0.len(), 3);
+    assert!(Arc::ptr_eq(&pending.0[0], &base));
+    let new = message(full);
+    pending.push(new.clone());
+    assert_eq!(pending.0.len(), 2);
+    assert!(pending.0[0].background.is_none());
+    assert!(Arc::ptr_eq(&pending.0[1], &new));
+}
+
+#[test]
+fn repeated_limits_space_out_background_updates_then_recover() {
+    let mut pace = PublishPace::default();
+    let start = Instant::now();
+    pace.limited(start);
+    assert_eq!(pace.next(start), start + Duration::from_secs(30));
+    let retry = start + Duration::from_secs(32);
+    pace.limited(retry);
+    assert_eq!(pace.next(retry), retry + Duration::from_secs(30));
+    let later = retry + Duration::from_secs(181);
+    assert_eq!(pace.next(later), later + Duration::from_secs(1));
+}
+
 const RELAYS: [&str; 2] = ["https://ntfy.sh", "https://ntfy.envs.net"];
 
 fn relay_worker(
@@ -418,7 +517,6 @@ fn relay_worker(
                 return;
             }
             let previous = statuses.health();
-            let was_connected = statuses.0[index] == [ResultCode::Ok; 2];
             statuses.0[index][direction] = code;
             let current = statuses.health();
             eprintln!(
@@ -426,9 +524,12 @@ fn relay_worker(
                 now(),
                 ["GET", "POST"][direction]
             );
-            // Rediscover peers when a second relay recovers too.
-            if previous != current || (!was_connected && statuses.0[index] == [ResultCode::Ok; 2]) {
+            // A second relay recovering must not trigger another full queue broadcast.
+            if previous != current {
                 let _ = output.send(Event::Status(current));
+                if current == Health::Connected && let Ok(mut inbox) = seen.lock() {
+                    inbox.connected(&output);
+                }
             }
         }
     };
@@ -459,6 +560,8 @@ fn relay_worker(
     let publish = async {
         let mut pending = Pending::default();
         let mut failures = 0;
+        let mut pace = PublishPace::default();
+        let mut next_presence = Instant::now();
         loop {
             pending.prune();
             let wait = limited.get().saturating_duration_since(Instant::now());
@@ -476,7 +579,8 @@ fn relay_worker(
             // has failed. Keep actions queued until this relay can reply.
             // Discovery and presence must still be able to establish POST.
             let subscribed = online.lock().is_ok_and(|s| s.0[index][0] == ResultCode::Ok);
-            let ready = pending.0.iter().position(|p| subscribed || p.discovery || p.presence || p.bye);
+            let ready = pending.0.iter().position(|p| p.background.is_none() && (subscribed || p.bye))
+                .or_else(|| pending.0.iter().position(|p| p.background.is_some() && Instant::now() >= next_presence));
             let Some(pos) = ready else {
                 tokio::select! {
                     item = input.recv(), if pending.0.len() < 32 => match item {
@@ -487,19 +591,30 @@ fn relay_worker(
                 }
                 continue;
             };
-            let message = pending.0.remove(pos).unwrap();
+            let mut message = pending.0.remove(pos).unwrap();
             let result = client
                 .post(&url)
                 .timeout(Duration::from_secs(6))
-                .body(message.text.clone())
+                .body(message.parts[message.index].clone())
                 .send()
                 .await;
             match response(result) {
                 Ok(_) => {
                     failures = 0;
+                    let now = Instant::now();
+                    next_presence = if message.background.is_some() { pace.next(now) }
+                        else { next_presence.max(now + Duration::from_secs(1)) };
                     report(1, ResultCode::Ok);
+                    if message.index + 1 < message.parts.len() {
+                        Arc::make_mut(&mut message).index += 1;
+                        if message.background.is_some() && pace.slow_until.is_none_or(|t| t <= now) {
+                            next_presence = now + Duration::from_millis(150);
+                        }
+                        pending.0.push_front(message);
+                    }
                 }
                 Err((code, delay)) => {
+                    if code == ResultCode::Http(429) { pace.limited(Instant::now()); }
                     limited.set(limited.get().max(backoff(&mut failures, delay)));
                     report(1, code);
                     if matches!(
@@ -579,14 +694,19 @@ fn relay_worker(
                         let Some(message) = keys.open(text) else {
                             continue;
                         };
-                        // The UI accepts commands only once both directions work.
-                        // Keep this frame under backpressure rather than marking it
-                        // seen while the initial POST (or its retry) is outstanding.
-                        while !online.lock().is_ok_and(|s| s.health().accepts(&message)) {
+                        // Keep status and delivery ordered across both relay workers.
+                        // Backpressure only when the deferred control queue is full.
+                        let (statuses, mut recent) = loop {
+                            {
+                                let Ok(statuses) = online.lock() else { return Ok(()) };
+                                let Ok(mut inbox) = seen.lock() else { return Ok(()) };
+                                inbox.deferred.retain(|(at, _)| at.elapsed() < Duration::from_secs(60));
+                                if inbox.deferred.len() < 32 || statuses.health().accepts(&message)
+                                    || inbox.recent.iter().any(|previous| previous == text) {
+                                    break (statuses, inbox);
+                                }
+                            }
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        let Ok(mut recent) = seen.lock() else {
-                            continue;
                         };
                         if recent.recent.iter().any(|previous| previous == text) {
                             continue;
@@ -594,11 +714,7 @@ fn relay_worker(
                         recent.recent.push_back(text.to_owned());
                         if recent.recent.len() > 300 { recent.recent.pop_front(); }
                         let Some(message) = recent.assemble(message) else { continue };
-                        // Both relays carry the exact same ciphertext, as in Electron.
-                        // Only remember a message after the bounded UI queue accepts it.
-                        // Apply backpressure on this worker, never on the UI. Advancing
-                        // `since` and dropping a full-queue command loses it permanently.
-                        if output.send(Event::Incoming(message)).is_err() {
+                        if !recent.deliver(message, statuses.health(), &output) {
                             return Ok(());
                         }
                     }
@@ -659,18 +775,8 @@ fn start_link(keys: Keys) -> std::io::Result<Link> {
                 if stopping.load(Ordering::Acquire) && !bye {
                     continue;
                 }
-                for value in frames(value).into_iter().flatten() {
-                    if stopping.load(Ordering::Acquire) && !bye { break; }
-                    let Some(text) = keys.seal(&value) else { break };
-                    let text = Arc::new(Publication {
-                        text,
-                        bye,
-                        presence: value["t"] == "state"
-                            || (value["t"] == "hello" && value["requestState"] == false),
-                        discovery: value["t"] == "hello" && value["requestState"] == true,
-                        queued: Instant::now(),
-                        closed: stopping.clone(),
-                    });
+                if let Some(message) = Publication::new(value, &keys, stopping.clone()) {
+                    let text = Arc::new(message);
                     // Fan out before waiting on a busy relay. Backpressure reaches the
                     // UI queue without silently dropping commands at the second hop.
                     let mut busy = Vec::new();
@@ -722,13 +828,30 @@ fn identity_is_leased_per_installation_and_owner() {
 
 #[test]
 fn publish_cooldown_allows_snapshots_but_not_remote_actions() {
-    for kind in ["state", "cmd", "takeover", "theme-settings", "hello"] {
+    for kind in ["state", "cmd", "takeover", "theme-settings", "hello", "bye"] {
         let frame = serde_json::json!({"t": kind});
         assert!(Health::Connected.accepts(&frame));
         for health in [Health::RateLimited, Health::Offline, Health::Connecting] {
-            assert_eq!(health.accepts(&frame), kind == "state");
+            assert_eq!(health.accepts(&frame), matches!(kind, "state" | "hello" | "bye"));
         }
     }
+}
+
+#[test]
+fn publish_limit_does_not_block_discovery_behind_commands() {
+    let (out, events) = mpsc::sync_channel(4);
+    let mut inbox = Inbox::default();
+    for kind in ["cmd", "hello", "state", "bye"] {
+        assert!(inbox.deliver(serde_json::json!({"t":kind}), Health::RateLimited, &out));
+    }
+    for kind in ["hello", "state", "bye"] {
+        assert!(matches!(events.try_recv(), Ok(Event::Incoming(v)) if v["t"] == kind));
+    }
+    assert!(events.try_recv().is_err());
+    inbox.connected(&out);
+    assert!(matches!(events.try_recv(), Ok(Event::Incoming(v)) if v["t"] == "cmd"));
+    inbox.connected(&out);
+    assert!(events.try_recv().is_err());
 }
 
 #[test]
@@ -774,10 +897,10 @@ fn streaming_cooldown_preserves_commands_and_coalesces_state() {
     });
     let enqueue = |text: &str, presence| {
         send.blocking_send(Arc::new(Publication {
-            text: text.into(),
+            parts: Arc::from([text.into()]),
+            index: 0,
             bye: false,
-            presence,
-            discovery: false,
+            background: if presence { Some(Background::Heartbeat) } else { None },
             queued: Instant::now(),
             closed: Arc::default(),
         }))
@@ -919,10 +1042,10 @@ fn loopback_relay_reports_first_failure_and_rejects_html_streams() {
         let (send, input) = tokio::sync::mpsc::channel(1);
         let (output, events) = mpsc::sync_channel(4);
         send.blocking_send(Arc::new(Publication {
-            text: "x".into(),
+            parts: Arc::from(["x".into()]),
+            index: 0,
             bye: false,
-            presence: false,
-            discovery: true,
+            background: Some(Background::Discovery),
             queued: Instant::now(),
             closed: Arc::default(),
         }))

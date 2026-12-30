@@ -17,7 +17,7 @@ mod vibe;
 mod public_music;
 
 const PROXY_PATH: &str = "/v1/public/youtube/innertube/search";
-const WEB_REMIX_VERSION: &str = "1.20260911.08.00";
+pub(super) const WEB_REMIX_VERSION: &str = "1.20260911.08.00";
 const ARTIST: &str = "MUSIC_PAGE_TYPE_ARTIST";
 const ALBUM: &str = "MUSIC_PAGE_TYPE_ALBUM";
 const PLAYLIST: &str = "MUSIC_PAGE_TYPE_PLAYLIST";
@@ -31,7 +31,7 @@ pub(super) fn search_until(
     Ok(search_items(&response, kind))
 }
 
-fn music_context() -> Value {
+pub(super) fn music_context() -> Value {
     // Match the original client's catalog locale. It keeps Cyrillic artist
     // names where the English Music response uses a transliterated name.
     json!({

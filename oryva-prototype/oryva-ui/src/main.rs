@@ -247,6 +247,7 @@ struct State {
     credits_dirty: bool,
     mirror: Option<connect::Mirror>,
     remote_notice_until: Option<Instant>,
+    element_notice_until: Option<Instant>,
     effects_view: effects::ViewCache,
     lyrics_view: lyrics::View,
     backdrop: Option<backdrop::Renderer>,
@@ -377,7 +378,8 @@ impl State {
             self.covers.pixels(key)
         };
         if self.backdrop.is_none() { self.backdrop = backdrop::Renderer::start(); }
-        if let Some(frame) = self.backdrop.as_mut().and_then(|b| b.tick(cover, pixels, app.get_visual_quality())) {
+        let progress = if app.get_reduced_motion() { 1. } else { app.get_crossfade_progress() };
+        if let Some(frame) = self.backdrop.as_mut().and_then(|b| b.tick(cover, pixels, app.get_visual_quality(), progress)) {
             app.set_backdrop_frame(frame);
         }
     }
@@ -439,7 +441,8 @@ impl State {
         ui.global::<App>().set_local_dragging(false);
         ui.global::<App>().set_local_query("".into());
         ui.global::<App>().set_local_search_open(false);
-        ui.global::<App>().set_local_remove_index(-1);
+        ui.global::<App>().set_local_added(0);
+        ui.global::<App>().set_local_duplicates(0);
         ui.global::<App>().set_local_busy(false);
         ui.global::<App>().set_local_status("".into());
         if let Some(pending) = self.vibe_launch.take() { pending.profile.cancel(); }
@@ -563,6 +566,7 @@ impl State {
         app.set_release_status("".into());
         app.set_release_loading(false);
         app.set_release_opening(-1);
+        app.set_single_opening(Default::default());
         app.set_release_saving(-1);
         app.set_release_open_error("".into());
         app.set_weekly_loading(false);
@@ -964,7 +968,7 @@ impl State {
             Ok(_) => {
                 self.vibe_launch = Some(VibeLaunch { session, context, peer, profile, restart: false, result });
                 app.set_vibe_loading(true);
-                app.set_vibe_message("Preparing My Vibe…".into());
+                app.set_vibe_message("".into());
             }
             Err(_) => app.set_vibe_message("Could not start My Vibe. Try again.".into()),
         }
@@ -984,7 +988,7 @@ impl State {
             pending.profile.cancel();
             pending.restart = true;
             app.set_vibe_loading(true);
-            app.set_vibe_message("Updating My Vibe…".into());
+            app.set_vibe_message("".into());
         } else if vibe_taste::Character::from_context(self.desktop.player.queue().context()).is_some() {
             self.start_account_vibe(ui);
         } else {
@@ -1772,6 +1776,7 @@ fn run_ui(
         credits_dirty: false,
         mirror: None,
         remote_notice_until: None,
+        element_notice_until: None,
         effects_view: effects::ViewCache::default(),
         lyrics_view: lyrics::View::default(),
         backdrop: None,
@@ -2162,6 +2167,8 @@ fn playback_message(error: &str) -> &'static str {
         "Sign in to keep YouTube playback working"
     } else if error.contains("429") || error.contains("rate limited") {
         "Rate limited. Try again later."
+    } else if error.contains("Element unavailable") {
+        "Element is currently unavailable"
     } else {
         "Cannot play this track. Try again."
     }
@@ -2282,7 +2289,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         && current.is_some_and(|track| oryva_platform::account::comments::supported(&track.id)));
     let fade = state.desktop.crossfade_progress().filter(|_| remote.is_none() && index.is_some());
     if artwork_changed {
-        let slot = state.shown_index.filter(|_| index.is_some() && player.fullscreen)
+        let slot = state.shown_index.filter(|_| index.is_some() && (player.fullscreen || fade.is_some()))
             .and_then(|i| state.track_cover_slots.row_data(i));
         app.set_outgoing_cover(slot.unwrap_or(0));
     }
@@ -2421,7 +2428,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     app.set_player_loading_audio(player.status == Status::Loading);
     publish_audio_format(&app, state.desktop.audio.as_ref());
     app.set_player_load_progress(if player.status == Status::Loading {
-        i32::from(state.desktop.audio_loading_percent())
+        i32::from(state.desktop.audio_notice_percent())
     } else { 0 });
     app.set_youtube_retry_session(if player.status == Status::Error
         && player.preferences.youtube_prompt
@@ -2430,7 +2437,9 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         && queue.current().is_some_and(|t| oryva_platform::catalog::youtube_video_id(&t.id).is_some()) {
         queue.session().to_string().into()
     } else { "".into() });
-    app.set_player_error(if seeking {
+    app.set_player_error(if state.element_notice_until.is_some_and(|until| until > Instant::now()) {
+        "Element is currently unavailable"
+    } else if seeking {
         "Seeking audio…"
     } else if player.status == Status::Loading {
         ""
@@ -3289,7 +3298,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
                 let app = ui.global::<App>();
                 let shell = ui.global::<Shell>();
                 if app.get_page() == 10 && !matches!(page, 2 | 7 | 10) {
-                    app.set_local_remove_index(-1);
+                    app.set_local_added(0);
+                    app.set_local_duplicates(0);
                     app.set_local_dragging(false);
                     app.set_local_search_open(false);
                     if !app.get_local_query().is_empty() {
@@ -4276,7 +4286,11 @@ fn install_timers(
                 state.desktop.tick(advance);
                 let local = state.mirror.is_none();
                 if state.desktop.take_failed_load() && local {
-                    ui.invoke_track_not_loaded();
+                    if state.desktop.skip_unavailable_element() {
+                        state.element_notice_until = Some(Instant::now() + Duration::from_secs(4));
+                    } else {
+                        ui.invoke_track_not_loaded();
+                    }
                 }
                 publish_player(&ui, &mut state);
             } else {

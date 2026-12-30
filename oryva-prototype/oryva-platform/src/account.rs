@@ -732,7 +732,10 @@ impl AccountClient {
         }
         let url = self.api_url(&["v1", "tracks", video_id, "playback"])?;
         match self.request(Method::POST, url, Some(json!({}))) {
-            Err(Error::Http { status: 404, .. }) => Ok(None),
+            Err(Error::Http { status: 404, .. }) => {
+                crate::catalog::playback_debug(format_args!("stage=server_response track={video_id} http_status=404"));
+                Ok(None)
+            }
             result => result,
         }
     }

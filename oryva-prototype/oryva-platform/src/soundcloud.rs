@@ -778,7 +778,7 @@ pub(crate) fn save_hls(client: Client, mut url: Url, suffix: &str, cancelled: &A
     let stream = tail.map(|(parts, duration)| crate::catalog::AudioStream::Hls(
         HlsAudio::new(client, parts, duration, total)));
     crate::catalog::playback_debug(format_args!("stage=sc_hls_ready bytes={total} streaming={} elapsed_ms={}", stream.is_some(), started.elapsed().as_millis()));
-    Ok(crate::catalog::AudioFile(output, stream))
+    Ok(crate::catalog::AudioFile(output, stream, None))
 }
 
 fn append_hls(client: &Client, media: &[Url], output: &mut std::fs::File, total: u64,

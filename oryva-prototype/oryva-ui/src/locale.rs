@@ -18,7 +18,11 @@ static ROWS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         .collect()
 });
 
-fn index(code: &str) -> Option<usize> {
+pub(super) fn code(index: usize) -> Option<&'static str> {
+    COPY.lines().next()?.split('\t').nth(index)
+}
+
+pub(super) fn index(code: &str) -> Option<usize> {
     // A manually selected novelty locale must survive reopening the app.
     let normalized = code.to_ascii_lowercase();
     if let Some(i) = COPY.lines().next()?.split('\t').position(|key| key == normalized.as_str()) {
@@ -396,7 +400,7 @@ pub(super) fn install(ui: &MainWindow) {
     let weak = ui.as_weak();
     language.on_select(move |i| {
         let Some(ui) = weak.upgrade() else { return };
-        let Some(code) = COPY.lines().next().unwrap().split('\t').nth(i as usize) else {
+        let Some(code) = code(i as usize) else {
             return;
         };
         ui.global::<Language>().set_selected(i);
@@ -469,6 +473,13 @@ mod tests {
         assert_eq!(imported_title(sr, "yandex", "Music from Yandex"), Some("Музика из Yandex-а"));
         assert_eq!(imported_title(sr, "", "Music from Yandex"), None);
         assert_eq!(imported_title(sr, "spotify", "Liked Songs · Morning"), None);
+    }
+
+    #[test]
+    fn my_tracks_import_and_removal_follow_locale() {
+        let ru = index("ru").unwrap();
+        assert_eq!(lookup(ru, "Added {count}").replace("{count}", "1"), "Добавлено: 1");
+        assert_eq!(lookup(ru, "Delete"), "Удалить");
     }
 
     #[test]

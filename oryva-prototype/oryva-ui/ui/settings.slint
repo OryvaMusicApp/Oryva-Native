@@ -15,7 +15,7 @@ export struct HiddenItem {
 }
 export struct ProviderAccount { connected: bool, busy: bool, connecting: bool, name: string, subtitle: string, avatar: image, message: string }
 export enum SettingsToggle { Autoplay, Resume, PauseOnDeviceChange, Liked, Cached, Local, HideYandexImports, HideSpotifyImports, RememberCategory, RememberLayout, VolumeRepeats, OverlayEnabled, OverlayTopmost, OverlayAutoShow, GlobalShortcuts, CloseToTray, HideElementImports, ClassicCover, OverlayRemember }
-export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube, SyncQuality, SyncMix, SyncCrossfade, SyncEffects }
+export enum IntegrationOption { AccountPlayback, Prompt, SyncLibrary, AlsoLike, Presence, Format, Timeline, Artwork, ArtistBadge, Paused, ListenButton, DownloadButton, SyncTheme, DownloadLikes, LogoutYoutube, SyncQuality, SyncMix, SyncCrossfade, SyncEffects, SyncLanguage }
 export struct IntegrationRow { option: IntegrationOption, title: string, description: string, checked: bool }
 export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseOnDeviceChange, Language, Theme, CustomColor, Liked, Cached, Local, RememberCategory, RememberLayout, OverlayEnabled, OverlayPosition, OverlayGlobal, OverlayAutoShow, OverlayTopmost, LocalFiles, AudioCache, CacheLimit, CloseToTray, Crossfade, OverlayRemember, Normalize, Mono, Balance }
 export struct SettingEntry { id: SettingId, title: string, description: string }
@@ -2791,12 +2791,7 @@ export component SettingsDialog inherits Rectangle {
         Rectangle {
             visible: !Shell.mobile || !root.detail;
             x: 0px; y: 0px; width: Shell.mobile ? parent.width : 248px; height: parent.height;
-            if Shell.mobile: MobileGlass {
-                z: 1; y: 0px; height: root.toolbar-bottom + 63px + 24px;
-                cover-edge: true;
-                opacity: clamp(-nav.content-y / 24px, 0, 1);
-            }
-            Rectangle {
+            search-bar := Rectangle {
                 z: 2; x: 13px; y: (Shell.mobile ? root.toolbar-bottom : 0px) + 15px; width: parent.width - 24px; height: 40px;
                 border-radius: 10px; background: Theme.foreground.transparentize(0.94);
                 Image { x: 10px; width: 15px; height: 15px; source: @image-url("icons/settings-search.svg"); colorize: Theme.tertiary; }
@@ -2819,7 +2814,8 @@ export component SettingsDialog inherits Rectangle {
                 }
             }
             Rectangle {
-                x: 13px; y: Shell.mobile ? 0px : 63px;
+                x: 13px; y: search-bar.y + search-bar.height + 8px;
+                clip: true;
                 width: parent.width - 24px; height: parent.height - self.y - 1px;
             nav := ScrollView {
                 changed content-y => {
@@ -2831,7 +2827,6 @@ export component SettingsDialog inherits Rectangle {
                 content-width: self.visible-width;
                 VerticalLayout {
                     spacing: 14px; alignment: start;
-                    padding-top: Shell.mobile ? root.toolbar-bottom + 63px : 0px;
                     padding-bottom: 12px + root.scroll-end-inset;
                     if Settings.groups.length == 0: HorizontalLayout {
                         padding-left: 10px;

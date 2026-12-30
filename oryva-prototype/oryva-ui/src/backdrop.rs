@@ -11,7 +11,7 @@ pub const SIZE: usize = 160;
 type Cover = SharedPixelBuffer<Rgba8Pixel>;
 type Frame = SharedPixelBuffer<Rgb8Pixel>;
 type Color = [f32; 3];
-type Job = (usize, Option<Cover>, i32);
+type Job = (usize, Option<Cover>, i32, f32);
 
 // Keep the final dither at screen resolution instead of enlarging it
 // with the low-frequency warp. Reuse one tile across frames and tracks.
@@ -46,14 +46,14 @@ impl Renderer {
             .spawn(move || {
                 let mut scene = Scene::default();
                 let mut last = Instant::now();
-                while let Ok((id, cover, quality)) = input.recv() {
+                while let Ok((id, cover, quality, progress)) = input.recv() {
                     let now = Instant::now();
                     let dt = (now - last).as_secs_f32().min(0.1);
                     last = now;
                     if let Some(cover) = cover {
                         scene.replace(prepare(&cover));
                     }
-                    if done.send((id, scene.render(dt, quality))).is_err() {
+                    if done.send((id, scene.render(dt, quality, progress))).is_err() {
                         break;
                     }
                 }
@@ -68,14 +68,14 @@ impl Renderer {
     }
 
     // At most one frame in flight, even when the UI or the worker stalls.
-    pub fn tick(&mut self, id: usize, pixels: Option<Cover>, quality: i32) -> Option<Image> {
+    pub fn tick(&mut self, id: usize, pixels: Option<Cover>, quality: i32, progress: f32) -> Option<Image> {
         let result = self.output.try_recv().ok().and_then(|(ready, frame)| {
             self.pending = false;
             (ready == id).then(|| Image::from_rgb8(frame))
         });
         if !self.pending
             && (self.cover == Some(id) || pixels.is_some())
-            && self.send.try_send((id, pixels, quality)).is_ok()
+            && self.send.try_send((id, pixels, quality, progress)).is_ok()
         {
             self.pending = true;
             self.cover = Some(id);
@@ -158,34 +158,37 @@ struct Scene {
     previous: Vec<Color>,
     current: Vec<Color>,
     blend: f32,
+    weight: f32,
     time: f32,
 }
 
 impl Scene {
-    fn blend_weight(&self) -> f32 {
-        0.5 - 0.5 * (self.blend * std::f32::consts::PI).cos()
-    }
-
     fn replace(&mut self, next: Vec<Color>) {
         // Interrupt a transition at the currently visible color, not its target.
-        let weight = self.blend_weight();
         for (a, b) in self.current.iter_mut().zip(&self.previous) {
-            *a = mix(*b, *a, weight);
+            *a = mix(*b, *a, self.weight);
         }
         self.previous = std::mem::replace(&mut self.current, next);
         self.blend = if self.previous.is_empty() { 1. } else { 0. };
+        self.weight = self.blend;
     }
 
-    fn render(&mut self, dt: f32, quality: i32) -> Frame {
+    fn render(&mut self, dt: f32, quality: i32, progress: f32) -> Frame {
         let (warp, speed, saturation, w, h) = match quality {
             1 => (0.84, 0.76, 1.2, 128, 80),
             2 => (0.55, 0.52, 1.08, 96, 60),
             _ => (1.1, 1., 1.3, 192, 120),
         };
         self.time += dt * speed;
-        self.blend = (self.blend + dt).min(1.);
-        let weight = self.blend_weight();
-        if self.blend == 1. {
+        self.weight = if progress < 1. && !self.previous.is_empty() {
+            // Audio supplies an eased weight; skip the ordinary one-second fade.
+            self.blend = 1.;
+            progress
+        } else {
+            self.blend = (self.blend + dt).min(1.);
+            0.5 - 0.5 * (self.blend * std::f32::consts::PI).cos()
+        };
+        if self.weight == 1. {
             self.previous.clear();
         }
         let t = self.time * 0.08;
@@ -208,8 +211,8 @@ impl Scene {
             let sx = coord(u, qx, rx);
             let sy = coord(v, qy, ry);
             let mut color = sample(&self.current, sx, sy);
-            if self.blend < 1. {
-                color = mix(sample(&self.previous, sx, sy), color, weight);
+            if self.weight < 1. {
+                color = mix(sample(&self.previous, sx, sy), color, self.weight);
             }
             let vignette = 1. - (x * x + y * y) * 0.3;
             let rgb = mix([luma(color); 3], color, saturation);
@@ -225,10 +228,13 @@ fn interrupted_transition_starts_at_the_visible_eased_color() {
     let mut scene = Scene::default();
     scene.replace(vec![[0.; 3]; SIZE * SIZE]);
     scene.replace(vec![[200.; 3]; SIZE * SIZE]);
-    scene.render(0.25, 2);
+    scene.render(0.25, 2, 1.);
     scene.replace(vec![[100.; 3]; SIZE * SIZE]);
     assert!((scene.previous[0][0] - 29.28932).abs() < 0.001);
-    assert_eq!(scene.blend_weight(), 0.);
-    scene.render(1., 2);
+    assert_eq!(scene.weight, 0.);
+    scene.render(1., 2, 0.5);
+    assert_eq!(scene.weight, 0.5);
+    assert!(!scene.previous.is_empty());
+    scene.render(1., 2, 1.);
     assert!(scene.previous.is_empty());
 }

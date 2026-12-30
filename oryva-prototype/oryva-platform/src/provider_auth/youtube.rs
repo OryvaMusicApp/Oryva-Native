@@ -85,6 +85,9 @@ fn tv_reply(
         expires_in: Option<u64>,
         scope: Option<String>,
     }
+    if interval.is_none() && status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(Error::RateLimited);
+    }
     let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
     let mut reply: Reply = read_json(reader).map_err(|error| match status {
         _ if transient => Error::Network,
@@ -556,22 +559,25 @@ impl Attempt {
         job.store_locked(&session).is_ok()
     }
 
-    pub(crate) fn youtube_access(owner: &str) -> Option<crate::integrations::Access> {
-        let job = Self::new(Provider::Youtube, owner);
-        let gate = job.gate();
-        let _guard = gate.lock().ok()?;
-        let mut session = job.load().ok()??;
+    pub(crate) fn youtube_access(owner: &str) -> Result<Option<crate::integrations::Access>, Error> {
+        Self::new(Provider::Youtube, owner).playback_access()
+    }
+
+    pub(super) fn playback_access(&self) -> Result<Option<crate::integrations::Access>, Error> {
+        let gate = self.gate();
+        let _guard = gate.lock().map_err(|_| Error::Vault)?;
+        let Some(mut session) = self.load()? else { return Ok(None) };
         if session.tokens.access_token.is_empty() {
-            return None;
+            return Ok(None);
         }
         if session.issued.saturating_add(session.tokens.expires_in) <= now() + 60 {
             if session.tokens.refresh_token.is_empty() {
-                return None;
+                return Err(Error::Expired);
             }
-            job.refresh_locked(&http().ok()?, &mut session).ok()?;
-            job.store_locked(&session).ok()?;
+            self.refresh_locked(&http()?, &mut session)?;
+            self.store_locked(&session)?;
         }
-        Some(crate::integrations::Access {
+        Ok(Some(crate::integrations::Access {
             tv_revision: session.tv_revision,
             native: true,
             youtube_tv: session.youtube_tv,
@@ -584,7 +590,7 @@ impl Attempt {
                     .saturating_add(session.tokens.expires_in)
                     .saturating_mul(1000),
             ),
-        })
+        }))
     }
 }
 
@@ -757,6 +763,7 @@ mod tests {
             );
         }
         assert_eq!(interval.as_secs(), 10);
+        assert!(matches!(tv_reply(&b""[..], StatusCode::TOO_MANY_REQUESTS, "old", None), Err(Error::RateLimited)));
         for error in ["unauthorized_client", "invalid_grant"] {
             let body = format!(r#"{{"error":"{error}","access_token":"ignored"}}"#);
             assert!(matches!(

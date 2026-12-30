@@ -155,7 +155,10 @@ export component OryvaMenu inherits PopupWindow {
             Rectangle {
                 x: 0px; width: 112px; height: 112px; border-radius: 14px; clip: true;
                 background: Theme.elevated;
-                Image { source: root.sheet-art; image-fit: cover; }
+                Image {
+                    width: parent.width; height: parent.height;
+                    source: root.sheet-art; image-fit: contain;
+                }
             }
             VerticalLayout {
                 x: 128px; width: max(0px, parent.width - 128px); alignment: center; spacing: 4px;

@@ -273,7 +273,7 @@ pub(super) fn open(
             duration: song.track.duration_ms,
         })
     });
-    Ok(AudioFile(temp, stream))
+    Ok(AudioFile(temp, stream, None))
 }
 pub(super) fn cover(client: Arc<Client>, file: u64) -> Result<Vec<u8>, String> {
     let cancel = AtomicBool::new(false);

@@ -10,6 +10,7 @@ use std::{
 };
 
 const LIMITED: &str = "Too many requests. Wait a bit and try again.";
+const CATALOG_ERROR: &str = "Could not reach the Oryva catalog";
 const UNAVAILABLE: &str =
     "Could not read the Yandex Music library. Check your connection and try again.";
 
@@ -108,16 +109,38 @@ fn track_key(track: &Track) -> Key {
     }
 }
 
-/// Snapshot for one import only. Never share saved recordings between accounts.
+/// One import source and account only. Keep proposals separate from confirmed likes.
+#[derive(Clone, Default)]
+pub struct MatchCache(std::sync::Arc<Mutex<HashMap<(usize, String, String, Option<u64>), Matched>>>);
+
+impl MatchCache {
+    fn lookup(&self, position: usize, title: &str, artist: &str, duration: Option<f64>,
+        search: impl FnOnce() -> Result<Option<Matched>, &'static str>,
+    ) -> Result<Option<Matched>, &'static str> {
+        let key = (position, title.to_owned(), artist.to_owned(), duration.map(f64::to_bits));
+        if let Some(row) = self.0.lock().unwrap().get(&key).cloned() {
+            return Ok(Some(row));
+        }
+        let row = search()?;
+        if let Some(found) = &row {
+            self.0.lock().unwrap().insert(key, found.clone());
+        }
+        Ok(row)
+    }
+}
+
 #[derive(Default)]
-pub struct SavedRecordings(HashMap<Key, Vec<Track>>);
+pub struct SavedRecordings {
+    likes: HashMap<Key, Vec<Track>>,
+    pub matches: MatchCache,
+}
 
 impl SavedRecordings {
     pub fn new(tracks: impl IntoIterator<Item = Track>) -> Self {
         let mut saved = Self::default();
         for track in tracks {
             if !track.id.starts_with("local:") && crate::chart_match::is_playable(&track) {
-                saved.0.entry(track_key(&track)).or_default().push(track);
+                saved.likes.entry(track_key(&track)).or_default().push(track);
             }
         }
         saved
@@ -126,7 +149,7 @@ impl SavedRecordings {
     fn find(&self, title: &str, artists: &[String], duration: Option<f64>) -> Option<Track> {
         let expected = key(title, artists.iter().map(String::as_str));
         if expected.0.is_empty() || expected.1.is_empty() { return None; }
-        let tracks = self.0.get(&expected)?;
+        let tracks = self.likes.get(&expected)?;
         let artist = artists.join(", ");
         let mut matches = tracks.iter().filter(|t| {
             duration.is_none_or(|ms| (ms - t.duration_ms).abs() <= 2000.)
@@ -303,19 +326,21 @@ impl Song {
             }
         }
         if failed {
-            Err("Could not reach the Oryva catalog")
+            Err(CATALOG_ERROR)
         } else {
             Ok(None)
         }
     }
 }
 
+#[derive(Clone)]
 pub struct Proposal {
     pub position: usize,
     pub original: String,
     pub score: u32,
 }
 
+#[derive(Clone)]
 pub struct Matched {
     pub track: Track,
     pub proposal: Option<Proposal>,
@@ -410,12 +435,13 @@ pub fn match_saved_songs(
                 if i < 3 { preview(i, &track); }
                 return Ok(Some(Matched { track, proposal: None }));
             }
-            choose(
+            let artist = song.artists.join(", ");
+            saved.matches.lookup(i, &song.title, &artist, song.duration, || choose(
                 i,
-                &songs[i].title,
-                &songs[i].artists.join(", "),
+                &song.title,
+                &artist,
                 |inspect| songs[i].lookup(catalog, &cancel, inspect),
-            ).inspect(|row| {
+            )).inspect(|row| {
                 if i < 3 && let Some(row) = row { preview(i, &row.track); }
             })
         },
@@ -507,12 +533,12 @@ fn match_with_recordings(
                 return Ok(Some(Matched { track: track.clone(), proposal: None }));
             }
             let duration = album.map(|a| a.durations[position]).filter(|ms| *ms > 0.);
-            if !artist.is_empty() && !saved.0.is_empty() && let Some(track) = saved.find(title,
+            if !artist.is_empty() && !saved.likes.is_empty() && let Some(track) = saved.find(title,
                 &artist.split(", ").map(str::to_owned).collect::<Vec<_>>(), duration) {
                 if position < 3 { preview(position, &track); }
                 return Ok(Some(Matched { track, proposal: None }));
             }
-            choose(position, title, artist, |inspect| {
+            saved.matches.lookup(position, title, artist, duration, || choose(position, title, artist, |inspect| {
                 for attempt in 0..=4 {
                     if cancelled() {
                         return Err("");
@@ -538,11 +564,11 @@ fn match_with_recordings(
                             }
                             wait(Duration::from_millis(1500 << attempt), &cancelled)?;
                         }
-                        Err(_) => return Err("Could not reach the Oryva catalog"),
+                        Err(_) => return Err(CATALOG_ERROR),
                     }
                 }
                 Err(LIMITED)
-            }).inspect(|row| {
+            })).inspect(|row| {
                 if position < 3 && let Some(row) = row { preview(position, &row.track); }
             })
         },
@@ -569,7 +595,7 @@ fn ordered<T: Send>(
     progress: impl Fn(usize, usize) -> bool + Sync,
 ) -> Result<Vec<T>, &'static str> {
     let queue = Mutex::new(0..count);
-    let results = Mutex::new((0, Vec::from_iter((0..count).map(|_| None)), None));
+    let results = Mutex::new((0, Vec::from_iter((0..count).map(|_| None)), None, 0));
     let worker = || loop {
         let cancelled = || {
             let state = results.lock().unwrap();
@@ -581,10 +607,21 @@ fn ordered<T: Send>(
         let Some(i) = queue.lock().unwrap().next() else {
             break;
         };
-        let result = lookup(i, &cancelled);
+        let result = match lookup(i, &cancelled) {
+            Err(CATALOG_ERROR) => wait(Duration::from_millis(350), &cancelled)
+                .and_then(|_| lookup(i, &cancelled)),
+            other => other,
+        };
         let mut state = results.lock().unwrap();
         match result {
             Ok(track) => state.1[i] = track,
+            Err(CATALOG_ERROR) => {
+                state.3 += 1;
+                // Stop a complete outage after one batch; keep isolated misses for review.
+                if state.3 >= 4 && state.3 == state.0 + 1 {
+                    state.2.get_or_insert(CATALOG_ERROR);
+                }
+            }
             Err(error) => {
                 state.2.get_or_insert(error);
             }
@@ -597,14 +634,42 @@ fn ordered<T: Send>(
         }
         worker();
     });
-    let (done, tracks, fatal) = results.into_inner().unwrap();
+    let (done, tracks, fatal, failures) = results.into_inner().unwrap();
     if let Some(error) = fatal {
         return Err(error);
     }
     if done != count || !progress(done, count) {
         return Err("");
     }
+    if failures > 0 && tracks.iter().all(Option::is_none) {
+        return Err(CATALOG_ERROR);
+    }
     Ok(tracks.into_iter().flatten().collect())
+}
+
+#[test]
+fn retry_keeps_proposals_but_rechecks_changed_and_missing_songs() {
+    let cache = MatchCache::default();
+    let found = Matched { track: Track::default(), proposal: Some(Proposal {
+        position: 0, original: "Song".into(), score: 75,
+    }) };
+    cache.lookup(0, "Song", "Artist", None, || Ok(Some(found))).unwrap();
+    let row = cache.clone().lookup(0, "Song", "Artist", None, || panic!("duplicate search")).unwrap().unwrap();
+    assert_eq!(row.proposal.unwrap().score, 75);
+    assert!(cache.lookup(0, "Song", "Artist", Some(100.), || Ok(None)).unwrap().is_none());
+    assert!(cache.lookup(0, "Song", "Artist", Some(100.), || Err(CATALOG_ERROR)).is_err());
+}
+
+#[test]
+fn import_retries_catalog_failures_and_preserves_other_matches() {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let rows = ordered(4, |i, _| match i {
+        1 if first.swap(false, std::sync::atomic::Ordering::Relaxed) => Err(CATALOG_ERROR),
+        2 => Err(CATALOG_ERROR),
+        _ => Ok(Some(i)),
+    }, |_, _| true).unwrap();
+    assert_eq!(rows, [0, 1, 3]);
+    assert_eq!(ordered::<usize>(1, |_, _| Err(CATALOG_ERROR), |_, _| true), Err(CATALOG_ERROR));
 }
 
 #[test]

@@ -65,7 +65,8 @@ fn drop_batches_persist_every_track_and_report_progress() {
             Some(format!("Importing audio… {count} of {count}"))
         );
         assert_eq!(progress.update(), None);
-        assert_eq!(result.message, format!("Imported {count}"));
+        assert_eq!((result.added, result.duplicates), (count, 0));
+        assert!(result.message.is_empty());
         assert_eq!(result.records.len(), count);
         let reopened = local_media::records(&root);
         assert!(
@@ -95,9 +96,9 @@ fn retry_skips_exact_matches_but_preserves_distinct_names_and_changed_audio() {
     let paths = [a.clone(), a, b, c];
     let run = || paths.iter().cloned().collect::<Batch>().run(&root, None);
     let first = run();
-    assert_eq!(first.message, "Imported 3 · Duplicates 1");
+    assert_eq!((first.added, first.duplicates, first.message.as_str()), (3, 1, ""));
     let retry = run();
-    assert_eq!(retry.message, "Imported 0 · Duplicates 4");
+    assert_eq!((retry.added, retry.duplicates, retry.message.as_str()), (0, 4, ""));
     assert_eq!(retry.records.len(), 3);
     assert!(
         first
@@ -124,16 +125,15 @@ fn failed_files_do_not_abort_or_duplicate_successes_on_retry() {
     let run = || paths.iter().cloned().collect::<Batch>().run(&root, None);
     let first = run();
     assert_eq!(first.records.len(), 2);
-    assert!(first.message.starts_with("Imported 2 · Failed 3: "));
+    assert_eq!(first.added, 2);
+    assert!(first.message.starts_with("Failed 3: "));
     assert_eq!(fs::read(&paths[2]).unwrap(), b"not audio");
     fixture.wav("broken.wav", 42);
     let second = run();
     assert_eq!(second.records.len(), 3);
-    assert!(
-        second
-            .message
-            .starts_with("Imported 1 · Duplicates 2 · Failed 2: ")
-    );
+    assert_eq!(second.added, 1);
+    assert_eq!(second.duplicates, 2);
+    assert!(second.message.starts_with("Failed 2: "));
     assert_eq!(fs::read_dir(root).unwrap().count(), 3);
 }
 
@@ -156,15 +156,14 @@ fn folder_import_and_cancellation_keep_committed_audio() {
     fs::write(fixture.0.join("album/readme.txt"), b"not audio").unwrap();
     let folder = || [fixture.0.join("album")].into_iter().collect::<Batch>();
     let first = folder().run(&root, None);
-    assert_eq!(first.message, "Imported 1");
+    assert_eq!(first.added, 1);
+    assert!(first.message.is_empty());
     fixture.wav("album/disc/two.wav", 2);
     let progress = folder().progress().unwrap();
     progress.cancel();
     let cancelled = folder().run(&root, Some(progress));
     assert!(cancelled.message.contains("cancelled"));
     assert_eq!(cancelled.records.len(), 1);
-    assert_eq!(
-        folder().run(&root, None).message,
-        "Imported 1 · Duplicates 1"
-    );
+    let retry = folder().run(&root, None);
+    assert_eq!((retry.added, retry.duplicates, retry.message.as_str()), (1, 1, ""));
 }

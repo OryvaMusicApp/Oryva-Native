@@ -667,6 +667,8 @@ struct Import {
     job: Option<mpsc::Receiver<ResultState>>,
     review: Option<Review>,
     saved: Option<String>,
+    source: Option<(bool, String)>,
+    matches: oryva_platform::integrations::yandex_import::MatchCache,
 }
 
 fn pick(#[cfg(target_os = "android")] activity: Option<slint::android::AndroidApp>) -> Result<Option<(String, String)>, &'static str> {
@@ -821,6 +823,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             let mut import = current.borrow_mut();
             reset(&settings, &mut import);
             let state = state.borrow();
+            let source = (yandex, link.to_string());
+            if import.owner.as_deref() != state.desktop.account_owner() || import.source.as_ref() != Some(&source) {
+                import.matches = Default::default();
+            }
+            import.source = Some(source);
+            let matches = import.matches.clone();
             import.owner = state.desktop.account_owner().map(str::to_owned);
             let account = state.account_commands.clone().zip(import.owner.clone());
             let alive = Arc::downgrade(import.alive.insert(Arc::new(())));
@@ -865,7 +873,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 .name("oryva-match-import".into())
                 .spawn(move || {
                     use oryva_platform::integrations::yandex_import as matching;
-                    let saved = matching::SavedRecordings::new(saved);
+                    let mut saved = matching::SavedRecordings::new(saved);
+                    saved.matches = matches;
                     let result = (|| {
                         let source = playlist.as_ref().map(|p| p.source)
                             .unwrap_or(if yandex { "yandex" } else { "spotify" });
@@ -1070,8 +1079,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 || (settings.get_import_from_link() && settings.get_import_also_like());
             let single = review.single_link(settings.get_import_from_link());
             preview(&settings, &mut state, &review);
-            settings.set_import_fraction(0.);
-            settings.set_import_message(format!("{} 0/{}", crate::locale::lookup(
+            let added = review.progress.added;
+            settings.set_import_fraction(added as f32 / review.tracks.len().max(1) as f32);
+            settings.set_import_message(format!("{} {added}/{}", crate::locale::lookup(
                 ui.global::<crate::Language>().get_selected() as usize, "Saving tracks…"), review.tracks.len()).into());
             let (send, receive) = mpsc::sync_channel(2);
             import.job = Some(receive);
@@ -1494,6 +1504,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         let mut import = current.borrow_mut();
         if import.owner.as_deref() != state.borrow().desktop.account_owner() {
             reset(&settings, &mut import);
+            import.matches = Default::default();
+            import.source = None;
             import.owner = state.borrow().desktop.account_owner().map(str::to_owned);
         }
         if let Some(id) = &import.saved {
@@ -1533,6 +1545,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             }
             Ok(ResultState::Saved(id, message, title, cover)) => {
                 reset(&settings, &mut import);
+                import.matches = Default::default();
+                import.source = None;
                 settings.set_import_complete(true);
                 settings.set_import_title(title.into());
                 settings.set_import_cover(state.borrow_mut().register_cover(&cover));

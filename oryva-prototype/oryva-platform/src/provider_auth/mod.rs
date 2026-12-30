@@ -195,7 +195,7 @@ fn exchange(
         .form(&params)
         .send()
         .map_err(|_| Error::Network)?;
-    if provider == Provider::Spotify && response.status() == StatusCode::TOO_MANY_REQUESTS {
+    if matches!(provider, Provider::Spotify | Provider::Youtube) && response.status() == StatusCode::TOO_MANY_REQUESTS {
         return Err(Error::RateLimited);
     }
     if !response.status().is_success() {
@@ -732,6 +732,12 @@ mod tests {
         assert_eq!(job(Provider::Yandex, "hyprr:one").restore(), Ok(None));
         assert_eq!(job(Provider::Yandex, "liner:two").restore(), Ok(None));
         assert_eq!(job(Provider::Youtube, "liner:one").restore(), Ok(None));
+        let youtube = || job(Provider::Youtube, "liner:one");
+        assert!(matches!(youtube().playback_access(), Ok(None)));
+        youtube().save(&session).unwrap();
+        assert!(matches!(youtube().playback_access(), Err(Error::Expired)));
+        assert!(matches!(job(Provider::Youtube, "liner:two").playback_access(), Ok(None)));
+        youtube().disconnect().unwrap();
         assert_eq!(yandex().restore(), Err(Error::Expired));
         let stale = yandex();
         assert!(stale.cancel());

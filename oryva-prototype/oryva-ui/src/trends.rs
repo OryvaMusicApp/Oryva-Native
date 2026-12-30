@@ -454,6 +454,12 @@ fn match_song(catalog: &Catalog, song: &AppleSong) -> Result<Option<Track>, Stri
     Ok(matched)
 }
 
+impl Controller {
+    pub(crate) fn russia_updated(&self) -> Option<u64> {
+        self.regions[0].refreshed
+    }
+}
+
 fn publish(ui: &MainWindow, state: &mut State, charts: &Controller, region: usize) {
     let rows = charts.regions[region]
         .songs

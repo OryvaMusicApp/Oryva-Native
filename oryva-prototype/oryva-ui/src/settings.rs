@@ -217,6 +217,7 @@ fn integration_rows(settings: &Settings, prefs: &Preferences, query: &str) {
     settings.set_also_like(prefs.yandex_also_like);
     settings.set_sync_theme(prefs.sync_theme);
     settings.set_connect_audio(sync_rows(settings.get_connect_audio(), [
+        (OptionId::SyncLanguage, "Sync interface language", prefs.sync_language),
         (OptionId::SyncQuality, "Sync playback quality", prefs.sync_quality),
         (OptionId::SyncMix, "Sync normalization, mono and balance", prefs.sync_mix),
         (OptionId::SyncCrossfade, "Sync crossfade", prefs.sync_crossfade),
@@ -2018,6 +2019,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     OptionId::Prompt => &mut prefs.youtube_prompt,
                     OptionId::SyncLibrary => &mut prefs.youtube_library,
                     OptionId::AlsoLike => &mut prefs.yandex_also_like,
+                    OptionId::SyncLanguage => &mut prefs.sync_language,
                     OptionId::SyncQuality => &mut prefs.sync_quality,
                     OptionId::SyncMix => &mut prefs.sync_mix,
                     OptionId::SyncCrossfade => &mut prefs.sync_crossfade,

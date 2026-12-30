@@ -27,6 +27,7 @@ enum Action {
 
 #[derive(Default)]
 struct Card {
+    syncing: std::sync::Weak<()>,
     pending: Option<(Action, Arc<Attempt>)>,
     name: Option<String>,
     checked: Option<Instant>,
@@ -127,14 +128,16 @@ impl Controller {
         self.start(ui, Provider::Youtube, Action::Restore, String::new());
     }
 
-    pub fn youtube_connected(&self, owner: Option<&str>) -> bool {
+    pub fn youtube_playback(&self, owner: &str) -> Option<std::sync::Weak<()>> {
         let accounts = self.0.borrow();
-        owner.is_some()
-            && accounts.owner.as_deref() == owner
-            && accounts
-                .cards
-                .get(&Provider::Youtube)
-                .is_some_and(|c| c.name.is_some())
+        if accounts.owner.as_deref() != Some(owner) { return None; }
+        let card = accounts.cards.get(&Provider::Youtube)?;
+        match &card.pending {
+            Some((Action::Disconnect, _)) => None,
+            Some((Action::Restore, _)) => Some(card.syncing.clone()),
+            _ if card.name.is_some() || card.saved => Some(card.syncing.clone()),
+            _ => None,
+        }
     }
 
     pub fn set_owner(
@@ -334,6 +337,9 @@ impl Controller {
         }
         card.error = None;
         card.pending = Some((action, job.clone()));
+        // Playback only needs the owner-scoped vault sync, not the profile lookup.
+        let syncing = Arc::new(());
+        card.syncing = Arc::downgrade(&syncing);
         let device = provider == Provider::Youtube
             && action == Action::SignIn
             && Attempt::youtube_device_flow();
@@ -356,6 +362,7 @@ impl Controller {
                     Action::Restore => {
                         // A temporarily unavailable Worker must not block local playback.
                         let _ = sync(false);
+                        drop(syncing);
                         worker.restore()
                     }
                     Action::Disconnect => {
@@ -530,6 +537,28 @@ pub(crate) fn error_text(error: Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_playback_is_owner_scoped_and_ends_on_disconnect() {
+        let controller = Controller::default();
+        let owner = "liner:first";
+        let job = Arc::new(Attempt::new(Provider::Youtube, owner));
+        let sync = Arc::new(());
+        {
+            let mut accounts = controller.0.borrow_mut();
+            accounts.owner = Some(owner.into());
+            let card = accounts.cards.entry(Provider::Youtube).or_default();
+            card.pending = Some((Action::Restore, job.clone()));
+            card.syncing = Arc::downgrade(&sync);
+        }
+        assert!(controller.youtube_playback("liner:other").is_none());
+        let pending = controller.youtube_playback(owner).unwrap();
+        assert!(pending.upgrade().is_some());
+        drop(sync);
+        assert!(pending.upgrade().is_none());
+        controller.0.borrow_mut().cards.get_mut(&Provider::Youtube).unwrap().finish(&job, Ok(None));
+        assert!(controller.youtube_playback(owner).is_none());
+    }
 
     #[test]
     fn cancelled_and_previous_owner_results_do_not_replace_the_active_card() {

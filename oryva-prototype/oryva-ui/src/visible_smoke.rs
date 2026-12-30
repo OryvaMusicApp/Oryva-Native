@@ -2266,6 +2266,9 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
         if app.get_page() != 10 || app.get_local_busy() { return; }
         if step == 0 {
             if app.get_local_count() != 2 { return; }
+            assert_eq!(app.get_local_added(), 2);
+            assert_eq!(app.get_local_duplicates(), if cfg!(target_os = "android") { 0 } else { 1 });
+            assert!(app.get_local_status().is_empty());
             let row = app.get_local_tracks().iter().find(|row| row.title.as_str() == "Smoke Track").expect("local row");
             assert_eq!(row.artists.as_str(), "Smoke Artist");
             let records = oryva_platform::local_media::records(&root);
@@ -2322,14 +2325,12 @@ pub fn start_local(ui: &MainWindow, state: Rc<RefCell<State>>) -> Result<Timer, 
             assert_eq!(state.borrow().desktop.player.queue().entries().len(), 2);
             assert_eq!(app.get_playing_context(), "local");
             shell.set_search_open(false);
-            app.invoke_confirm_local_removal(row.index);
-            assert_eq!(app.get_local_remove_index(), row.index);
-            app.set_local_remove_index(-1);
-            app.invoke_remove_local(row.index);
+            app.invoke_remove_local(-1);
+            app.invoke_remove_local(i32::MAX);
             assert!(!app.get_local_busy());
             assert!(oryva_platform::local_media::audio_path(&root, &removed_id).is_some());
-            app.invoke_confirm_local_removal(row.index);
             app.invoke_remove_local(row.index);
+            assert!(app.get_local_busy());
             // Removal is asynchronous and needs its own event-loop budget.
             started = Instant::now();
             step = 1;
@@ -3123,7 +3124,8 @@ mod menu_tests {
         settings.set_page(crate::SettingsPage::Connect);
         settings.set_title("Oryva Connect".into());
         crate::settings::publish(&ui, &Default::default());
-        assert_eq!(settings.get_connect_audio().row_count(), 4);
+        assert_eq!(settings.get_connect_audio().row_count(), 5);
+        assert_eq!(settings.get_connect_audio().row_data(0).unwrap().title, "Sync interface language");
         settings.set_device_name("Android".into());
         settings.set_connect_channel("fixture".into());
         settings.set_pairing_code("TEST-CODE-ABCD-EFGH".into());
@@ -4051,6 +4053,39 @@ mod menu_tests {
         // The unselected first preset must have dark text against its light fill.
         let preset = (66..90).flat_map(|y| &frame.as_slice()[y*390+45..y*390+94]);
         assert!(preset.clone().any(|p| p.r < 90) && preset.clone().any(|p| p.r > 150));
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_back_keeps_playing_track_open() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(0);
+        app.set_now_index(0);
+        app.set_playing(true);
+        let weak = ui.as_weak();
+        app.on_close_fullscreen(move || weak.upgrade().unwrap().global::<App>().set_fullscreen_player(false));
+        let background = Rc::new(Cell::new(false));
+        let called = background.clone();
+        ui.on_background_task(move || called.set(true));
+        ui.window().set_size(PhysicalSize::new(390, 800));
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        let back = || {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Back.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Back.into() });
+        };
+        back();
+        assert!(!app.get_fullscreen_player());
+        back();
+        assert!(app.get_playing() && !background.get());
+        app.set_playing(false);
+        back();
+        assert!(background.get());
         ui.hide().unwrap();
     }
 
@@ -5019,6 +5054,44 @@ mod menu_tests {
         assert_eq!(added.get(), Some((7, 1)));
         assert_eq!(app.get_playlist_picker_track(), -1);
         ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_home_chart_hold_opens_menu_without_playing() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 800));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(0);
+        app.set_all_time_chart(slint::ModelRc::new(slint::VecModel::from(vec![crate::ShelfRow {
+            index: 7, title: "Червоний мак".into(), subtitle: "Kolibri, Zlata Ko".into(), ..Default::default()
+        }])));
+        let menu = Rc::new(Cell::new(-1));
+        app.on_prepare_chart_menu({ let menu = menu.clone(); move |index| menu.set(index) });
+        let played = Rc::new(Cell::new(false));
+        app.on_play_chart({ let played = played.clone(); move |_, _| played.set(true) });
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        let y = (1..=10).find_map(|step| {
+            app.set_scroll_offset(-300. * step as f32);
+            clock.settled_frame(&ui);
+            find_smoke_target_y(&ui, 100., 100..620, "", 7)
+        }).expect("visible home chart card");
+        let button = PointerEventButton::Left;
+        let position = LogicalPosition::new(100., y);
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        // Both scrollers can defer the press before the card starts its hold timer.
+        for _ in 0..45 {
+            clock.0.set(clock.0.get() + Duration::from_millis(16));
+            slint::platform::update_timers_and_animations();
+        }
+        assert_eq!(menu.get(), 7);
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        clock.settled_frame(&ui);
+        assert!(!played.get());
     }
 
     #[test]

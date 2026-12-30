@@ -21,20 +21,20 @@ fn window(seconds: u8, duration: f64, position: f64, rate: f64) -> Option<(f64, 
     (remaining >= 100. && remaining <= length + 3000_f64.max(length / 2.)).then_some((remaining, length))
 }
 
-// Both gain ramps run on output frames, even when playback speed changes.
+// The incoming audio starts one overlap before the old track ends.
 fn artwork_progress(output_ms: f64, duration_ms: f64) -> f32 {
-    let t = (output_ms / duration_ms.max(1.)).clamp(0., 1.);
-    // Keep each cover legible on its side of the equal-gain midpoint.
+    let t = (output_ms / duration_ms.max(1.) - 0.5).clamp(0., 1.);
     (t * t * t * (t * (6. * t - 15.) + 10.)) as f32
 }
 
 impl Desktop {
     pub(crate) fn crossfade_progress(&self) -> Option<f32> {
-        self.outgoing.as_ref()?;
+        if self.crossfade_output_ms <= 0. { return None; }
         let audio = self.audio.as_ref()?;
         let Some(start) = audio.first_output_at() else { return Some(0.) };
         let elapsed = (audio.submitted_ms() as f64).min(start.elapsed().as_secs_f64() * 1000.);
-        Some(artwork_progress(elapsed, self.crossfade_output_ms))
+        let progress = artwork_progress(elapsed, self.crossfade_output_ms);
+        (progress < 1.).then_some(progress)
     }
 
     fn cancel_preparation(&mut self) {
@@ -48,6 +48,11 @@ impl Desktop {
     }
 
     pub(super) fn cancel_transition(&mut self) {
+        self.crossfade_output_ms = 0.;
+        self.finish_overlap();
+    }
+
+    fn finish_overlap(&mut self) {
         self.cancel_preparation();
         if let Some(old) = self.outgoing.take() {
             self.audio_lifecycle.retire(old);
@@ -79,14 +84,16 @@ impl Desktop {
 
     fn fetch_next(&mut self, track: &Track) -> Stage {
         if track.id.starts_with("local:") || !self.audio_downloads.can_start() { return Stage::Failed; }
-        self.spawn_audio_download(self.player.queue().session(), track.clone(), Arc::new(AtomicU8::new(3)))
+        self.spawn_audio_download(Some(self.player.queue().session()), track.clone(), Arc::new(AtomicU8::new(3)))
             .map_or(Stage::Failed, Stage::Fetch)
     }
 
     pub(super) fn crossfade(&mut self, advance: bool) -> bool {
         if let Some(old) = &self.outgoing {
-            if old.audio.finished() || old.audio.failed() || self.player.status == Status::Error {
+            if old.audio.failed() || self.player.status == Status::Error {
                 self.cancel_transition();
+            } else if old.audio.finished() {
+                self.finish_overlap();
             }
             return false;
         }
@@ -117,7 +124,7 @@ impl Desktop {
         if let Stage::Fetch(download) = &prep.stage {
             let result = download.result.try_recv();
             if !matches!(result, Err(TryRecvError::Empty)) {
-                let speculative = download.session == 0;
+                let speculative = download.session.is_none();
                 let Stage::Fetch(done) = prep.stage else { unreachable!() };
                 self.audio_downloads.retired.push(done);
                 prep.stage = match result {
@@ -202,10 +209,11 @@ fn timing_respects_speed_and_short_tracks() {
     for s in [5, 10, 15, 20] {
         let ms = s as f64 * 1000.;
         assert_eq!(artwork_progress(0., ms), 0.);
-        assert!(artwork_progress(ms / 4., ms) < 0.15);
-        assert_eq!(artwork_progress(ms / 2., ms), 0.5);
-        assert!(artwork_progress(ms * 0.75, ms) > 0.85);
-        assert_eq!(artwork_progress(ms, ms), 1.);
+        assert_eq!(artwork_progress(ms / 2., ms), 0.);
+        assert!((0.0..0.15).contains(&artwork_progress(ms * 0.75, ms)));
+        assert_eq!(artwork_progress(ms, ms), 0.5);
+        assert!(artwork_progress(ms * 1.25, ms) > 0.85);
+        assert_eq!(artwork_progress(ms * 1.5, ms), 1.);
         assert!(window(s, 120000., 120000. - ms * 1.5, 1.).is_some());
         assert_eq!(window(s, 120000., 120000. - ms * 2., 2.), Some((ms, ms)));
     }

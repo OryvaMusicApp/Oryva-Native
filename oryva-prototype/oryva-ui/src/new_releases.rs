@@ -191,6 +191,10 @@ impl Candidate {
     fn try_play(self) -> bool { !self.excluded && self.count <= 1.0 }
 }
 
+pub(crate) fn single_candidate(release: &ArtistRelease) -> bool {
+    Candidate::from_release(release).try_play()
+}
+
 enum OpenResult { Play(Track), Album, Unavailable }
 struct PendingSave {
     target: CollectionRow,
@@ -198,6 +202,7 @@ struct PendingSave {
 }
 struct Opening {
     target: CollectionRow,
+    artist: Option<slint::SharedString>,
     session: u64,
     receiver: Receiver<OpenResult>,
 }
@@ -232,6 +237,7 @@ fn open(ui: &MainWindow, state: &mut State, index: i32) {
     let Ok(index) = usize::try_from(index) else { return };
     let Some(target) = app.get_release_targets().row_data(index) else { return };
     state.releases.opening = None;
+    app.set_single_opening(Default::default());
     app.set_release_open_error("".into());
     app.set_release_opening(-1);
     let Some(candidate) = state.releases.candidates.get(target.id.as_str()).copied() else {
@@ -242,23 +248,41 @@ fn open(ui: &MainWindow, state: &mut State, index: i32) {
         crate::collections::open_home_release(ui, state, target);
         return;
     }
+    start_open(state, target, None);
+    app.set_release_opening(index as i32);
+}
+
+pub(crate) fn start_open(state: &mut State, target: CollectionRow, artist: Option<slint::SharedString>) {
     let Some(catalog) = state.catalog.clone() else { return };
     let (sender, receiver) = mpsc::sync_channel(1);
     let (id, title) = (target.id.to_string(), target.title.to_string());
     std::thread::spawn(move || {
+        if id.starts_with("apple-release:") {
+            let result = match catalog.apple_release_tracks(&id, true).as_deref() {
+                Some([track]) if valid_id(&track.id) && track.catalog_unavailable != Some(true) => OpenResult::Play(track.clone()),
+                Some(rows) if rows.len() > 1 => OpenResult::Album,
+                _ => OpenResult::Unavailable,
+            };
+            let _ = sender.send(result);
+            return;
+        }
         let details = catalog.details(DetailKind::Album, &id);
         let _ = sender.send(decide_release(&id, &title, details, &catalog));
     });
-    state.releases.opening = Some(Opening { target, session: state.desktop.player.queue().session(), receiver });
-    app.set_release_opening(index as i32);
+    state.releases.opening = Some(Opening { target, artist, session: state.desktop.player.queue().session(), receiver });
 }
 
 fn poll_open(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
     let app = ui.global::<App>();
     let Some(opening) = controller.opening.as_ref() else { return };
-    if app.get_page() != 0 || state.desktop.player.queue().session() != opening.session {
+    let current = match &opening.artist {
+        Some(id) => app.get_page() == 9 && app.get_detail().kind == crate::collections::ARTIST && app.get_detail().id == *id,
+        None => app.get_page() == 0,
+    };
+    if !current || state.desktop.player.queue().session() != opening.session {
         controller.opening = None;
         app.set_release_opening(-1);
+        app.set_single_opening(Default::default());
         return;
     }
     let result = match opening.receiver.try_recv() {
@@ -266,8 +290,9 @@ fn poll_open(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
         Err(TryRecvError::Disconnected) => OpenResult::Album,
         Err(TryRecvError::Empty) => return,
     };
-    let target = controller.opening.take().unwrap().target;
+    let Opening { target, artist, .. } = controller.opening.take().unwrap();
     app.set_release_opening(-1);
+    app.set_single_opening(Default::default());
     match result {
         OpenResult::Play(track) => {
             let context = format!("album:{}", target.id);
@@ -275,7 +300,9 @@ fn poll_open(ui: &MainWindow, state: &mut State, controller: &mut Controller) {
             state.play_catalog(&[index], 0, &context);
             crate::publish_player(ui, state);
         }
+        OpenResult::Album if artist.is_some() => crate::collections::open_artist_release(ui, state, target),
         OpenResult::Album => crate::collections::open_home_release(ui, state, target),
+        OpenResult::Unavailable if artist.is_some() => app.set_detail_status("No playable tracks".into()),
         OpenResult::Unavailable => app.set_release_open_error(format!("Track unavailable: {}", target.title).into()),
 
     }
@@ -403,22 +430,24 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
     if ui.global::<Auth>().get_locked() { return; }
     let Some(catalog) = state.catalog.clone() else { return };
     let app = ui.global::<App>();
+    let mut controller = std::mem::take(&mut state.releases);
+    let owner = state.desktop.account_owner().map(str::to_owned);
+    if controller.owner != owner {
+        controller = Controller::default();
+        app.set_single_opening(Default::default());
+        if let Some(owner) = owner.as_deref() { controller.cache = read_cache(owner); }
+        controller.owner = owner;
+    }
+    poll_open(ui, state, &mut controller);
     if !app.get_likes_ready() {
+        state.releases = controller;
         app.set_release_loading(true);
         if app.get_page() == 0 && app.get_release_status().as_str() != "Waiting for liked songs…" {
             app.set_release_status("Waiting for liked songs…".into());
         }
         return;
     }
-    let mut controller = std::mem::take(&mut state.releases);
-    let owner = state.desktop.account_owner().map(str::to_owned);
-    if controller.owner != owner {
-        controller = Controller::default();
-        if let Some(owner) = owner.as_deref() { controller.cache = read_cache(owner); }
-        controller.owner = owner;
-    }
     poll_save(ui, state, &mut controller);
-    poll_open(ui, state, &mut controller);
     let at = now();
     let today = at / 86400;
     let mut dirty = controller.day != today;
@@ -526,6 +555,12 @@ mod tests {
     }
     #[test]
     fn single_candidate_never_autoplays_known_multi_track_or_ep() {
+        for (kind, expected) in [("single", true), ("EP", false), ("episode", false)] {
+            let release = serde_json::from_value(serde_json::json!({
+                "id": "test", "title": "Title", "releaseType": kind, "trackCount": 1
+            })).unwrap();
+            assert_eq!(single_candidate(&release), expected);
+        }
         assert!(Candidate { count: 1.0, excluded: false }.try_play());
         assert!(!Candidate { count: 2.0, excluded: false }.try_play());
         assert!(!Candidate { count: 1.0, excluded: true }.try_play());

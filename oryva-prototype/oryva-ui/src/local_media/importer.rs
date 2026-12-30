@@ -158,6 +158,8 @@ impl Batch {
         if files.paths.is_empty() {
             return ResultSet {
                 records,
+                added: 0,
+                duplicates: 0,
                 message: if cancelled() {
                     "Import cancelled".into()
                 } else if errors > 0 {
@@ -218,25 +220,24 @@ impl Batch {
                 .cmp(&a.added_at)
                 .then_with(|| a.track.id.cmp(&b.track.id))
         });
-        let mut message = format!("Imported {imported}");
-        if duplicates > 0 {
-            message.push_str(&format!(" · Duplicates {duplicates}"));
-        }
+        let mut details = Vec::new();
         if cancelled() {
-            message.push_str(" · Import cancelled");
+            details.push("Import cancelled".into());
         }
         if errors > 0 {
-            message.push_str(&format!(" · Unreadable entries: {errors}"));
+            details.push(format!("Unreadable entries: {errors}"));
         }
         if files.overflow > 0 {
-            message.push_str(&format!(" · Over batch limit: {} skipped", files.overflow));
+            details.push(format!("Over batch limit: {} skipped", files.overflow));
         }
         if let Some(reason) = first_error {
-            message.push_str(&format!(" · Failed {failed}: {reason}"));
+            details.push(format!("Failed {failed}: {reason}"));
         }
         ResultSet {
             records,
-            message,
+            added: imported,
+            duplicates,
+            message: details.join(" · "),
             removed: None,
         }
     }

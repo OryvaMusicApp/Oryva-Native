@@ -18,7 +18,7 @@ use oryva_core::{
 use oryva_platform::{
     artwork_cache::ArtworkCache,
     account::{playlist_cover, playlist_description},
-    catalog::{ArtistCatalog, ArtistStat, Catalog, MixSource},
+    catalog::{ArtistCatalog, ArtistStat, Catalog, MixSource, same_country_track},
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -35,10 +35,12 @@ const CACHED: i32 = 8;
 
 const COUNTRY_CACHE_TTL: u64 = 24 * 60 * 60;
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct CountryEntry {
     at: u64,
     tracks: Vec<Track>,
+    #[serde(default)]
+    movement: Vec<i32>,
 }
 
 fn now_secs() -> u64 {
@@ -48,10 +50,19 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+fn country_date(ui: &MainWindow, at: u64) -> slint::SharedString {
+    if at == 0 { return Default::default(); }
+    crate::track_search::date_label(
+        Some(&oryva_core::client_track::TrackDate::Number(at as f64 * 1000.)),
+        ui.global::<crate::Language>().get_selected(),
+    )
+}
+
 fn valid_country_tracks(tracks: &[Track]) -> bool {
-    if tracks.len() != oryva_platform::catalog::COUNTRY_TRACKS {
-        return false;
-    }
+    tracks.len() == oryva_platform::catalog::COUNTRY_TRACKS && playable_country_tracks(tracks)
+}
+
+fn playable_country_tracks(tracks: &[Track]) -> bool {
     let mut seen = HashSet::with_capacity(tracks.len());
     tracks.iter().all(|track| {
         !track.id.is_empty()
@@ -62,6 +73,27 @@ fn valid_country_tracks(tracks: &[Track]) -> bool {
 }
 
 impl CountryEntry {
+    fn deduplicate(&mut self) {
+        let mut unique = Vec::new();
+        for track in self.tracks.drain(..) {
+            if !unique.iter().any(|old| same_country_track(old, &track)) {
+                unique.push(track);
+            } else {
+                self.movement.clear();
+            }
+        }
+        unique.truncate(oryva_platform::catalog::COUNTRY_TRACKS);
+        self.tracks = unique;
+    }
+
+    fn changes(&self, tracks: &[Track]) -> Vec<i32> {
+        tracks.iter().enumerate().map(|(rank, track)| {
+            self.tracks.iter().position(|old| same_country_track(old, track))
+                // Match trends::Snapshot: 2 is new, ±1 is the direction.
+                .map_or(2, |previous| (previous as i32 - rank as i32).signum())
+        }).collect()
+    }
+
     fn fresh(&self, time: u64) -> bool {
         time.checked_sub(self.at)
             .is_some_and(|age| age < COUNTRY_CACHE_TTL)
@@ -69,8 +101,8 @@ impl CountryEntry {
 }
 
 enum CountryUpdate {
-    Cached(Vec<Track>, bool),
-    Network(Result<(Vec<Track>, MixSource), String>),
+    Cached(CountryEntry, bool),
+    Network(Result<(CountryEntry, MixSource), String>),
 }
 
 struct CountryRequest {
@@ -106,18 +138,16 @@ fn country_request(id: String, title: String, catalog: Option<Catalog>) -> Count
         let path = crate::desktop::profile_dir()
             .ok()
             .map(|dir| dir.join(format!("country-{}-v2.json", id.to_ascii_uppercase())));
-        let entry = path
+        let mut previous = path
             .as_deref()
             .and_then(crate::trends::read_cache::<CountryEntry>)
-            .map(|mut entry| {
-                // Older v2 charts contain 30 ranked tracks.
-                entry.tracks.truncate(oryva_platform::catalog::COUNTRY_TRACKS);
-                entry
-            })
-            .filter(|entry| entry.at <= now_secs() && valid_country_tracks(&entry.tracks));
-        if let Some(entry) = entry {
-            let fresh = entry.fresh(now_secs());
-            if tx.send(CountryUpdate::Cached(entry.tracks, fresh)).is_err() || fresh {
+            // Older v2 charts contain 30 ranked tracks. Keep reserves until deduplication.
+            .filter(|entry| entry.at <= now_secs() && (oryva_platform::catalog::COUNTRY_TRACKS..=30).contains(&entry.tracks.len())
+                && playable_country_tracks(&entry.tracks));
+        if let Some(entry) = &mut previous {
+            entry.deduplicate();
+            let fresh = entry.fresh(now_secs()) && valid_country_tracks(&entry.tracks);
+            if tx.send(CountryUpdate::Cached(entry.clone(), fresh)).is_err() || fresh {
                 return;
             }
         }
@@ -128,16 +158,17 @@ fn country_request(id: String, title: String, catalog: Option<Catalog>) -> Count
             }
             let name = crate::home::country_name(&id.to_ascii_uppercase())
                 .unwrap_or_else(|| title.split_once(" · ").map_or(title.as_str(), |(_, name)| name));
-            let result = catalog.country_mix_with_source(&id, name);
-            if let Ok((tracks, MixSource::Chart)) = &result
-                && valid_country_tracks(tracks)
+            let result = catalog.country_mix_with_source(&id, name).map(|(tracks, source)| {
+                let movement = previous.as_ref().filter(|_| source == MixSource::Chart)
+                    .map_or_else(Vec::new, |old| old.changes(&tracks));
+                let at = if source == MixSource::Stale { 0 } else { now_secs() };
+                (CountryEntry { at, tracks, movement }, source)
+            });
+            if let Ok((entry, MixSource::Chart)) = &result
+                && valid_country_tracks(&entry.tracks)
                 && let Some(path) = path
             {
-                let entry = CountryEntry {
-                    at: now_secs(),
-                    tracks: tracks.clone(),
-                };
-                if let Err(error) = crate::trends::write_cache(&path, &entry) {
+                if let Err(error) = crate::trends::write_cache(&path, entry) {
                     eprintln!("Save country mix: {error}");
                 }
             }
@@ -155,9 +186,24 @@ mod country_cache_tests {
     use super::*;
 
     #[test]
+    fn legacy_chart_removes_reissues_before_comparing_ranks() {
+        let song = |id: &str, title: &str| Track { id: id.into(), title: title.into(),
+            artists: "Kolibri, Zlata Ko".into(), duration_ms: 180_000., ..Default::default() };
+        let mut old = CountryEntry { at: 100, movement: vec![], tracks: vec![
+            song("1", "Червоний мак"), song("2", "Червоний мак"), song("3", "Other")] };
+        old.deduplicate();
+        let tracks = vec![song("3", "Other"), song("2", "Червоний мак"), song("4", "New")];
+        let updated = CountryEntry { at: 200, movement: old.changes(&tracks), tracks };
+        let saved: CountryEntry = serde_json::from_slice(&serde_json::to_vec(&updated).unwrap()).unwrap();
+        assert_eq!(saved.movement, [1, -1, 2]);
+        assert_eq!(saved.changes(&saved.tracks), [0, 0, 0]);
+    }
+
+    #[test]
     fn country_hits_do_not_slide_the_network_expiry() {
         let entry = CountryEntry {
             at: 100,
+            movement: vec![],
             tracks: (0..oryva_platform::catalog::COUNTRY_TRACKS)
                 .map(|id| Track {
                     id: id.to_string(),
@@ -208,6 +254,8 @@ pub struct Collections {
     pub(super) releases: PlayerReleases,
     portrait_slots: std::collections::VecDeque<(SharedString, SharedString, i32, Option<ArtistStat>)>,
     last_artist: Option<(std::time::Instant, String, Collection)>,
+    recent_playlists: std::collections::VecDeque<(std::time::Instant, String, Collection)>,
+    last_country_mix: Option<(String, CountryEntry)>,
     discography: Option<ArtistCatalog>,
     artist_sources: Option<(u64, Receiver<Vec<(String, Vec<Track>)>>)>,
     release_tracks: Option<Receiver<Vec<Track>>>,
@@ -234,6 +282,7 @@ pub struct Collections {
 
 impl Collections {
     pub(super) fn cancel_youtube(&mut self, ui: &MainWindow) {
+        self.recent_playlists.clear();
         if self.youtube_request.take().is_some() {
             self.pending = None;
             ui.global::<App>().set_detail_status("Not signed in".into());
@@ -242,6 +291,22 @@ impl Collections {
 
     pub(super) fn retain_track_indices(&self, keep: &mut HashSet<usize>) {
         keep.extend(self.indices.iter().copied());
+    }
+
+    fn remember_playlist(&mut self, id: &str, page: &Collection) {
+        if id.is_empty() || id.starts_with("share:") || page.tracks.is_empty()
+            || page.tracks.len() > 5000 || page.tracks.iter().any(|t| t.id.starts_with("local:"))
+        {
+            return;
+        }
+        self.recent_playlists.retain(|(_, key, _)| key != id);
+        self.recent_playlists.push_front((std::time::Instant::now(), id.into(), page.clone()));
+        self.recent_playlists.truncate(3);
+    }
+
+    fn recent_playlist(&self, id: &str) -> Option<Collection> {
+        self.recent_playlists.iter().find(|(at, key, _)| key == id && at.elapsed().as_secs() < 180)
+            .map(|(_, _, page)| page.clone())
     }
 
     pub(super) fn ordered_indices<'a>(
@@ -274,6 +339,22 @@ pub struct Collection {
     pub cover_url: String,
     pub tracks: Vec<Track>,
     pub related: Vec<SearchResult>,
+}
+
+#[test]
+fn recent_playlist_keeps_order_expires_and_excludes_share_links() {
+    let mut pages = Collections::default();
+    let page = Collection {
+        artist: ArtistInfo::default(), playlist_id: None, title: "Test".into(),
+        subtitle: String::new(), cover_url: String::new(), description: String::new(),
+        related: vec![], tracks: ["a", "b", "a"].map(|id| Track { id: id.into(), ..Default::default() }).into(),
+    };
+    pages.remember_playlist("p", &page);
+    pages.remember_playlist("share:token", &page);
+    assert!(pages.recent_playlist("share:token").is_none());
+    assert_eq!(pages.recent_playlist("p").unwrap().tracks, page.tracks);
+    pages.recent_playlists[0].0 -= std::time::Duration::from_secs(180);
+    assert!(pages.recent_playlist("p").is_none());
 }
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -598,12 +679,13 @@ pub fn from_details(catalog: &Catalog, details: Details) -> Collection {
     }
 }
 
-fn release_rows(state: &mut State, mut releases: Vec<ArtistRelease>, seen: &mut HashSet<String>, language: usize) -> Vec<CollectionRow> {
+fn release_rows(state: &mut State, mut releases: Vec<ArtistRelease>, seen: &mut HashSet<String>, language: usize, singles: bool) -> Vec<CollectionRow> {
     releases.sort_by_cached_key(|r| std::cmp::Reverse((
         r.year.map(|year| year as u16).or_else(|| r.release_date.as_ref()?.get(..4)?.parse().ok()),
         r.release_date.clone(),
     )));
     releases.into_iter().filter(|r| !r.id.is_empty() && seen.insert(r.id.clone())).map(|r| {
+        let play_single = singles && crate::new_releases::single_candidate(&r);
         let year = r.year.map(|y| y.to_string()).or_else(|| r.release_date?.get(..4).map(str::to_owned));
         let kind = match r.release_type.as_deref() {
             Some("ep") => Some("EP".to_owned()),
@@ -614,6 +696,7 @@ fn release_rows(state: &mut State, mut releases: Vec<ArtistRelease>, seen: &mut 
             .map(|n| crate::locale::media_count(language, n as i32, true).to_string());
         let subtitle = [kind, year, count].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let mut tile = row(ALBUM, &r.id, &r.title, &subtitle, "");
+        tile.play_single = play_single;
         tile.explicit = r.explicit.unwrap_or(false);
         if let Some(cover) = r.cover {
             let url = state.catalog.as_ref().map_or_else(|| cover.url.clone(), |c| c.media_url(&cover.url));
@@ -848,6 +931,13 @@ pub(crate) fn open_home_release(ui: &MainWindow, state: &mut State, target: Coll
     load(ui, state, target);
 }
 
+pub(crate) fn open_artist_release(ui: &MainWindow, state: &mut State, target: CollectionRow) {
+    if ui.get_mobile() && let Some(parent) = state.collections.current.clone() {
+        state.collections.previous.push(parent);
+    }
+    load(ui, state, target);
+}
+
 fn inherit_artist_portrait(target: &mut CollectionRow, mut rows: impl Iterator<Item = CollectionRow>) {
     if target.cover_slot > 0 || target.id.is_empty() { return; }
     if let Some(row) = rows.find(|row| row.id == target.id && row.cover_slot > 0) {
@@ -905,6 +995,8 @@ fn load(ui: &MainWindow, state: &mut State, mut target: CollectionRow) {
     app.set_detail_marks(ModelRc::default());
     collections.current = Some(target.clone());
     app.set_detail(target.clone());
+    app.set_country_updated(Default::default());
+    app.set_country_movement(ModelRc::default());
     app.set_detail_country(if target.kind == COUNTRY {
         crate::home::country_name(&target.id).unwrap_or(&target.id)
     } else { "" }.into());
@@ -1001,6 +1093,13 @@ fn load(ui: &MainWindow, state: &mut State, mut target: CollectionRow) {
         return;
     }
     if target.kind == COUNTRY {
+        if let Some((id, entry)) = &state.collections.last_country_mix
+            && id == target.id.as_str() && now_secs().checked_sub(entry.at).is_some_and(|age| age < 180)
+        {
+            let entry = entry.clone();
+            show_country(ui, state, target, entry, "");
+            return;
+        }
         if state.catalog.is_none()
             && target.id == "RU"
             && app.get_trends_russia().row_count() >= oryva_platform::catalog::COUNTRY_TRACKS
@@ -1018,6 +1117,10 @@ fn load(ui: &MainWindow, state: &mut State, mut target: CollectionRow) {
             crate::home::country_name(&target.id).unwrap_or(&target.title).to_string(),
             state.catalog.clone(),
         ));
+        return;
+    }
+    if target.kind == PLAYLIST && let Some(page) = state.collections.recent_playlist(&target.id) {
+        finish(ui, state, Ok(page));
         return;
     }
     if target.kind == USER {
@@ -1248,7 +1351,10 @@ fn request_collection(state: &mut State, target: &CollectionRow, catalog: Catalo
             && !collection.tracks.iter().any(|t| t.catalog_unavailable == Some(true))
             && let Ok(bytes) = serde_json::to_vec(collection)
         {
+            // Disk pruning can block behind artwork writes. Display the result first.
+            let _ = sender.send(result);
             let _ = disk.store_if_changed(&key, &bytes);
+            return;
         }
         let _ = sender.send(result);
     });
@@ -1260,9 +1366,20 @@ fn local_detail(ui: &MainWindow, state: &mut State, target: &CollectionRow, erro
     app.set_collection_loading(false);
     let mut indices = fixture_indices(state, target);
     if target.kind == COUNTRY && target.id == "RU" {
-        indices = app.get_trends_russia().iter().filter_map(|track| usize::try_from(track.index).ok())
-            .take(oryva_platform::catalog::COUNTRY_TRACKS).collect();
-        if indices.len() != oryva_platform::catalog::COUNTRY_TRACKS { indices.clear(); }
+        indices.clear();
+        let mut movement = Vec::new();
+        for row in app.get_trends_russia().iter() {
+            let Ok(index) = usize::try_from(row.index) else { continue };
+            let Some(track) = state.track(index) else { continue };
+            if indices.iter().filter_map(|&i| state.track(i)).any(|old| same_country_track(old, track)) { continue; }
+            indices.push(index);
+            movement.push(row.movement);
+            if indices.len() == oryva_platform::catalog::COUNTRY_TRACKS { break; }
+        }
+        if !indices.is_empty() {
+            app.set_country_movement(model(movement));
+            app.set_country_updated(country_date(ui, state.charts.russia_updated().unwrap_or_default()));
+        }
     }
     if target.kind == ARTIST {
         app.set_artist_loading(false);
@@ -1632,10 +1749,15 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
         else {
             return;
         };
-        let (tracks, status) = match update {
+        let (entry, status) = match update {
             CountryUpdate::Cached(tracks, true) => (tracks, ""),
             CountryUpdate::Cached(tracks, false) => (tracks, "Saved mix · refreshing…"),
-            CountryUpdate::Network(Ok((tracks, MixSource::Chart | MixSource::Search))) => (tracks, ""),
+            CountryUpdate::Network(Ok((entry, MixSource::Search))) => {
+                // Search fills gaps but must never become the previous ranked chart.
+                state.collections.last_country_mix = Some((target.id.to_string(), entry.clone()));
+                (entry, "")
+            }
+            CountryUpdate::Network(Ok((tracks, MixSource::Chart))) => (tracks, ""),
             CountryUpdate::Network(_) if !state.collections.indices.is_empty() => {
                 app.set_detail_status("Saved mix · update unavailable".into());
                 return;
@@ -1648,21 +1770,7 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
                 return;
             }
         };
-        finish(
-            ui,
-            state,
-            Ok(Collection {
-                artist: ArtistInfo::default(),
-                playlist_id: None,
-                title: target.title.to_string(),
-                subtitle: target.subtitle.to_string(),
-                description: String::new(),
-                cover_url: target.cover_url.to_string(),
-                tracks,
-                related: Vec::new(),
-            }),
-        );
-        app.set_detail_status(status.into());
+        show_country(ui, state, target, entry, status);
         return;
     }
     if let Some(receiver) = &state.collections.pending_profile {
@@ -1748,7 +1856,28 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
     };
     state.collections.pending = None;
     state.collections.youtube_request = None;
+    if let Ok(page) = &result && let Some(target) = &state.collections.current && target.kind == PLAYLIST {
+        let id = target.id.clone();
+        state.collections.remember_playlist(&id, page);
+    }
     finish(ui, state, result);
+}
+
+fn show_country(ui: &MainWindow, state: &mut State, target: CollectionRow, entry: CountryEntry, status: &str) {
+    let app = ui.global::<App>();
+    app.set_country_updated(country_date(ui, entry.at));
+    app.set_country_movement(model(entry.movement));
+    finish(ui, state, Ok(Collection {
+        artist: ArtistInfo::default(),
+        playlist_id: None,
+        title: target.title.to_string(),
+        subtitle: target.subtitle.to_string(),
+        description: String::new(),
+        cover_url: target.cover_url.to_string(),
+        tracks: entry.tracks,
+        related: Vec::new(),
+    }));
+    app.set_detail_status(status.into());
 }
 
 fn append_artist_tracks(ui: &MainWindow, state: &mut State, rows: Vec<Track>) {
@@ -2156,8 +2285,8 @@ fn finish(ui: &MainWindow, state: &mut State, result: Result<Collection, String>
                 let [albums, singles] = collection.artist.releases;
                 let mut seen = HashSet::new();
                 let language = ui.global::<crate::Language>().get_selected() as usize;
-                rows.extend(release_rows(state, albums, &mut seen, language));
-                app.set_artist_singles(model(release_rows(state, singles, &mut seen, language)));
+                rows.extend(release_rows(state, albums, &mut seen, language, false));
+                app.set_artist_singles(model(release_rows(state, singles, &mut seen, language, true)));
                 if !collection.artist.warning.is_empty() { app.set_detail_status(collection.artist.warning.into()); }
             }
             app.set_detail_related(model(rows));
@@ -2711,6 +2840,18 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(pin) = state.pins.get(index as usize) else { return };
             let target = from_pin(pin);
             toggle_pin(&ui, &mut state, target);
+        }
+    });
+    app.on_play_artist_single({
+        let state = state.clone();
+        let weak = ui.as_weak();
+        move |target| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            if app.get_page() == 9 && app.get_detail().kind == ARTIST && target.play_single && state.borrow().catalog.is_some() {
+                app.set_single_opening(target.id.clone());
+                crate::new_releases::start_open(&mut state.borrow_mut(), target, Some(app.get_detail().id));
+            }
         }
     });
     app.on_open_collection({

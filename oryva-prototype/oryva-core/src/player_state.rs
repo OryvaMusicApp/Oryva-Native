@@ -123,6 +123,9 @@ pub struct Preferences {
     pub device_name: String,
     pub connect_account: bool,
     pub sync_theme: bool,
+    pub sync_language: bool,
+    pub interface_language: String,
+    pub language_version: u64,
     pub sync_quality: bool,
     pub sync_mix: bool,
     pub sync_crossfade: bool,
@@ -264,6 +267,9 @@ impl Default for Preferences {
             device_name: String::new(),
             connect_account: false,
             sync_theme: false,
+            sync_language: false,
+            interface_language: String::new(),
+            language_version: 0,
             sync_quality: true,
             sync_mix: true,
             sync_crossfade: true,
@@ -319,10 +325,13 @@ fn connect_audio_switches_default_on_and_persist_independently() {
     let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
     assert!(prefs.sync_quality && prefs.sync_mix && prefs.sync_crossfade && prefs.sync_effects);
     prefs.sync_mix = false;
+    assert!(!prefs.sync_language);
+    prefs.sync_language = true;
     prefs.sync_effects = false;
     let saved: Preferences = serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
     assert!(saved.sync_quality && saved.sync_crossfade && !saved.sync_mix && !saved.sync_effects);
     assert!(!saved.sync_theme);
+    assert!(saved.sync_language);
 }
 
 #[test]

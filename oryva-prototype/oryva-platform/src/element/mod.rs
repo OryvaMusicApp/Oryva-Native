@@ -679,7 +679,7 @@ impl Element {
         matching_recording(source, [song.track.clone()])?;
         if stopped() { return None; }
         let file = stream::open(client.clone(), song, cancel, true).ok()?;
-        (!stopped()).then_some(file)
+        (!stopped()).then(|| file.alternate(&candidate.id))
     }
 
     pub(crate) fn audio(

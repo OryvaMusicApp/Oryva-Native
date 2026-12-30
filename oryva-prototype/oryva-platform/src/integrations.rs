@@ -164,7 +164,7 @@ fn numeric(value: &Value) -> Option<String> {
 impl Access {
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     pub fn native_youtube(owner: &str) -> Result<Self, &'static str> {
-        crate::provider_auth::Attempt::youtube_access(owner)
+        crate::provider_auth::Attempt::youtube_access(owner).ok().flatten()
             .ok_or("Session expired. Sign in again.")
     }
 

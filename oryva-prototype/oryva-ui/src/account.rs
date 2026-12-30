@@ -642,8 +642,10 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             }
             Command::PlaybackUrl { owner, video_id, deadline, cancelled, result } => {
                 let current = || !cancelled.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline;
-                if !current() || owner != account_owner || !client.has_session() {
-                    let _ = result.send(Ok(None));
+                if !current() { continue; }
+                if owner != account_owner || !client.has_session() {
+                    let reason = if owner != account_owner { "owner mismatch" } else { "no session" };
+                    let _ = result.send(Err(format!("Oryva server playback: {reason}")));
                     continue;
                 }
                 let response = client.resolve_liner_audio(&video_id).map_err(|error| {
@@ -653,7 +655,11 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                     }
                 });
                 if current() && client.has_session() {
+                    oryva_platform::catalog::playback_debug(format_args!("stage=server_result track={video_id} result={}",
+                        match &response { Ok(Some(_)) => "stream", Ok(None) => "no_stream", Err(_) => "error" }));
                     let _ = result.send(response);
+                } else if current() {
+                    let _ = result.send(Err(response.err().unwrap_or_else(|| "Oryva server playback: session expired".into())));
                 }
                 if !client.has_session() {
                     library = LikedLibrary::default();
@@ -1341,6 +1347,16 @@ pub(super) struct RecentPlaylist {
     items: Vec<OwnedPlaylistItem>,
     slots: Vec<i32>,
     duration: i32,
+}
+
+impl RecentPlaylist {
+    fn matches(&self, playlist: &UserPlaylist) -> bool {
+        self.id == playlist.id && self.revision == playlist.revision && self.updated == playlist.updated_at
+    }
+
+    fn fresh(&self) -> bool {
+        (!self.updated.is_empty() || self.revision > 0.) && self.loaded.elapsed() < Duration::from_secs(60)
+    }
 }
 
 #[derive(Clone)]
@@ -2033,6 +2049,18 @@ pub fn install(
                 return;
             };
             let id = playlist.id.clone();
+            *pending_open.borrow_mut() = None;
+            if state.playlist_id == id && ui.get_playlist_editable() && !auth.get_busy()
+                && state.recent_playlists.iter().any(|page| page.matches(&playlist) && page.fresh())
+            {
+                show_playlist_summary(&ui, &mut state, &playlist);
+                ui.global::<App>().invoke_end_selection();
+                ui.set_playlist_sort(0);
+                ui.set_playlist_query("".into());
+                refresh_playlist_availability(&ui, &state);
+                ui.global::<App>().invoke_nav(8);
+                return;
+            }
             ui.set_playlist_editable(false);
             ui.set_playlist_share_link("".into());
             show_playlist_summary(&ui, &mut state, &playlist);
@@ -2041,8 +2069,7 @@ pub fn install(
             clear_playlist_tracks(&ui);
             ui.global::<App>().invoke_nav(8);
             // Reuse stable track indices, never an old copy of like/playback state.
-            if let Some(pos) = state.recent_playlists.iter().position(|p| p.id == id
-                && p.revision == playlist.revision && p.updated == playlist.updated_at
+            if let Some(pos) = state.recent_playlists.iter().position(|p| p.matches(&playlist)
                 && p.items.iter().all(|item| state.track(item.track_index).is_some()))
             {
                 let cached = state.recent_playlists.remove(pos).unwrap();
@@ -2053,7 +2080,7 @@ pub fn install(
                 ui.set_playlist_artwork(model(cached.slots.clone()));
                 ui.set_playlist_tracks(model(cached.items.iter().map(|item| state.track_row(item.track_index)).collect()));
                 refresh_playlist_availability(&ui, &state);
-                let fresh = !cached.updated.is_empty() && cached.loaded.elapsed() < Duration::from_secs(60);
+                let fresh = cached.fresh();
                 state.recent_playlists.push_front(cached);
                 if fresh && !auth.get_busy() {
                     ui.set_playlist_editable(true);
@@ -2370,6 +2397,13 @@ pub fn install(
             }
             if !matches!(event, Event::Preview(..) | Event::Security(_, security::Reply::Panel(_))) {
                 next_after_event.set(Instant::now() + Duration::from_secs(120));
+            }
+            // A second visit while the first request was running is satisfied by its reply.
+            if let Event::Playlist(owner, details, _) = &event {
+                let mut pending = pending_open.borrow_mut();
+                if pending.as_ref().is_some_and(|(who, id)| who == owner && *id == details.playlist.id) {
+                    pending.take();
+                }
             }
             apply(&ui, &mut state.borrow_mut(), event);
         }
@@ -2762,9 +2796,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             ui.set_playlist_editable(true);
             publish_playlist_tracks(ui, state, tracks);
             state.recent_playlists.retain(|p| p.id != playlist.id);
-            if local_error.is_none() && state.playlist_items.len() <= 5000
-                && !state.playlist_items.iter().any(|item| state.track(item.track_index).is_some_and(|t| t.id.starts_with("local:")))
-            {
+            if local_error.is_none() && state.playlist_items.len() <= 5000 {
                 state.recent_playlists.push_front(RecentPlaylist {
                     id: playlist.id.clone(), updated: playlist.updated_at.clone(), revision: playlist.revision,
                     loaded: Instant::now(), items: state.playlist_items.clone(),
@@ -2839,6 +2871,7 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_message("".into());
         }
         Event::PlaylistStale(id, message) => {
+            state.recent_playlists.retain(|p| p.id != id);
             if state.playlist_id == id {
                 ui.set_playlist_editable(false);
             }
@@ -3194,6 +3227,20 @@ fn update_playlist_summary(
 #[cfg(test)]
 mod playlist_tests {
     use super::*;
+
+    #[test]
+    fn recent_playlist_checks_revision_even_without_timestamp() {
+        let mut summary: UserPlaylist = serde_json::from_value(serde_json::json!({
+            "id": "p", "title": "List", "isPublic": false, "createdAt": "", "updatedAt": "", "revision": 4
+        })).unwrap();
+        let mut cached = RecentPlaylist { id: "p".into(), revision: 4., updated: String::new(),
+            loaded: Instant::now(), items: vec![], slots: vec![], duration: 0 };
+        assert!(cached.matches(&summary) && cached.fresh());
+        summary.revision += 1.;
+        assert!(!cached.matches(&summary));
+        cached.loaded -= Duration::from_secs(60);
+        assert!(!cached.fresh());
+    }
 
     #[test]
     fn filtered_positions_keep_duplicate_occurrences_and_full_playable_context() {

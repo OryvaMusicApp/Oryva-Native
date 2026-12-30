@@ -9,6 +9,8 @@ use importer::{Batch, Progress};
 
 struct ResultSet {
     records: Vec<LocalRecord>,
+    added: usize,
+    duplicates: usize,
     message: String,
     removed: Option<Removal>,
 }
@@ -76,7 +78,7 @@ pub(crate) fn drop_event(ui: &MainWindow, state: &mut State, event: &slint::wini
     let available = app.get_page() == 10 && !ui.global::<Auth>().get_locked()
         && !shell.get_settings_open() && !shell.get_search_open() && !app.get_fullscreen_player()
         && !app.get_lyrics_editor_open() && app.get_playlist_picker_track() < 0
-        && app.get_local_remove_index() < 0 && !state.local_media.picking;
+        && !state.local_media.picking;
     match event {
         WindowEvent::HoveredFile(_) if available => {
             app.set_local_dragging(true);
@@ -122,6 +124,8 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
         refresh_rows(ui, state);
     }
     if visible && state.local_media.pending.is_some() {
+        app.set_local_added(0);
+        app.set_local_duplicates(0);
         app.set_local_busy(true);
         if let Some(message) = state.local_media.progress.as_mut().and_then(Progress::update) {
             app.set_local_status(message.into());
@@ -145,6 +149,10 @@ pub fn tick(ui: &MainWindow, state: &mut State) {
                 app.set_local_count_ready(true);
                 if visible { refresh_rows(ui, state); }
                 crate::refresh_search_library(ui, state, false);
+                if visible {
+                    app.set_local_added(result.added as i32);
+                    app.set_local_duplicates(result.duplicates as i32);
+                }
                 app.set_local_status(result.message.into());
             }
             Err(_) => {
@@ -294,7 +302,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                             result
                         }
                         other => ResultSet {
-                            records: local_media::records(root), removed: None,
+                            records: local_media::records(root), added: 0, duplicates: 0, removed: None,
                             message: other.err().unwrap_or_default().into(),
                         },
                     }
@@ -349,20 +357,6 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             refresh_rows(&ui, &state.borrow());
         }
     });
-    app.on_confirm_local_removal({
-        let weak = ui.as_weak();
-        let state = state.clone();
-        move |index| {
-            let Some(ui) = weak.upgrade() else { return };
-            let Ok(row) = usize::try_from(index) else { return };
-            let state = state.borrow();
-            if state.local_media.pending.is_some() || !state.local_media.indices.contains(&row) { return; }
-            let Some(track) = state.track(row) else { return };
-            let app = ui.global::<App>();
-            app.set_local_remove_title(track.title.as_str().into());
-            app.set_local_remove_index(index);
-        }
-    });
     app.on_remove_local({
         let weak = ui.as_weak();
         move |index| {
@@ -370,20 +364,19 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let app = ui.global::<App>();
             let Ok(row) = usize::try_from(index) else { return };
             let mut state = state.borrow_mut();
-            if app.get_page() != 10 || app.get_local_remove_index() != index
+            if app.get_page() != 10 || ui.global::<Auth>().get_locked()
                 || state.local_media.pending.is_some() || !state.local_media.indices.contains(&row) { return; }
-            app.set_local_remove_index(-1);
             let Some(root) = root() else { app.set_local_status("Device storage is unavailable".into()); return };
             let Some(track) = state.track(row) else { return };
             let removal = Removal { id: track.id.clone(), owner: state.desktop.account_owner().map(str::to_owned) };
             app.set_local_busy(true);
-            app.set_local_status("Removing the imported copy…".into());
+            app.set_local_status("Removing track…".into());
             state.local_media.start_worker(root, move |root| {
                 let (message, removed) = match local_media::remove(root, &removal.id) {
                     Ok(cleaned) => {
                         let lyrics_cleared = removal.owner.as_deref().is_none_or(|owner| crate::lyrics::clear_local_track(owner, &removal.id).is_ok());
                         let message = match (cleaned, lyrics_cleared) {
-                            (true, true) => "Removed from My tracks.",
+                            (true, true) => "",
                             (false, true) => "Removed from My tracks. Some imported files could not be deleted.",
                             (true, false) => "Removed from My tracks. Custom lyrics could not be cleared.",
                             (false, false) => "Removed from My tracks. Some imported files and custom lyrics could not be cleared.",
@@ -392,7 +385,7 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     }
                     Err(error) => (format!("Could not remove track: {error}"), None),
                 };
-                ResultSet { records: local_media::records(root), message, removed }
+                ResultSet { records: local_media::records(root), added: 0, duplicates: 0, message, removed }
             });
         }
     });

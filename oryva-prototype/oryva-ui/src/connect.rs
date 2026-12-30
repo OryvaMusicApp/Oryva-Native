@@ -96,11 +96,13 @@ struct Session {
     restart_at: Option<Instant>,
     replay: replay::History,
     probe: Option<Instant>,
+    reply_due: bool,
     identity: Option<Rc<Identity>>,
     device_name: String,
     outbox: RefCell<std::collections::VecDeque<Value>>,
     departed: Vec<(String, u64)>,
     theme: Theme,
+    language: Option<(&'static str, u64)>,
     pending: Option<(String, u64, u64)>,
 }
 
@@ -215,6 +217,7 @@ impl Session {
             restart_at: None,
             replay: Default::default(),
             probe: None,
+            reply_due: false,
             heartbeat: 0,
             last_sent: Cell::new(0),
             seq: 0,
@@ -224,6 +227,7 @@ impl Session {
             was_active: false,
             last_state: None,
             theme: Theme::from(&state.desktop.player.preferences),
+            language: None,
             pending: None,
         }
     }
@@ -254,6 +258,10 @@ impl Session {
         // each frame a distinct timestamp without changing the v1 envelope.
         let time = now().max(self.last_sent.get().saturating_add(1));
         payload["from"] = json!({"id":self.id,"name":settings.get_device_name().as_str(),"kind":crate::settings::connect_device().kind,"lastSeen":time,"queueV":2});
+        if let Some((code, version)) = self.language {
+            payload["from"]["language"] = json!(code);
+            payload["from"]["languageVersion"] = json!(version);
+        }
         payload["clock"] = json!(time.max(self.clock));
         if payload["t"] == "state" {
             if payload["state"]["queue"].is_array() && self.peers.iter().any(|peer| !peer.queue_v2) {
@@ -298,8 +306,12 @@ impl Session {
     }
 
     fn broadcast(&mut self, settings: &Settings, state: &State, force: bool) {
-        if state.mirror.is_some() {
-            if (force || now().saturating_sub(self.heartbeat) >= 25_000)
+        self.publish_state(settings, state, force, force);
+    }
+
+    fn publish_state(&mut self, settings: &Settings, state: &State, force: bool, full_queue: bool) {
+        if state.mirror.is_some() || (!force && self.peers.is_empty()) {
+            if (force || now().saturating_sub(self.heartbeat) >= 45_000)
                 && self.send(settings, json!({"t":"hello","requestState":false}))
             {
                 self.heartbeat = now();
@@ -357,7 +369,7 @@ impl Session {
             ]
             .iter()
             .any(|key| old[*key] != snapshot[*key])
-                || (old["audio"] != snapshot["audio"] && elapsed >= 5000)
+                || old["audio"]["codec"] != snapshot["audio"]["codec"]
                 || (expected - p.position_ms).abs() > 2500.0
         });
         if !force && !changed && elapsed < 25000 {
@@ -365,7 +377,7 @@ impl Session {
         }
         self.seq = time.max(self.seq.saturating_add(1));
         snapshot["seq"] = json!(self.seq);
-        let previous = self.last_state.as_ref().filter(|s| !force && self.peers.iter().all(|p| p.queue_v2)
+        let previous = self.last_state.as_ref().filter(|s| !full_queue && self.peers.iter().all(|p| p.queue_v2)
             && s["queue"] == snapshot["queue"] && s["epoch"] == snapshot["epoch"])
             .and_then(|s| s["queueSeq"].as_u64());
         snapshot["queueSeq"] = json!(previous.unwrap_or(self.seq));
@@ -449,15 +461,17 @@ impl Session {
             return;
         }
         let addressed = value["to"] == self.id;
-        if is_state && value["state"]["queue"].is_null()
-            && let Some(sequence) = value["state"]["queueSeq"].as_u64()
-            && !state.mirror.as_ref().is_some_and(|m| m.id == id && m.queue_seq == Some(sequence)
-                && value["state"]["track"]["id"] == m.queue[0].id) {
-            self.probe(&settings);
+        let sequence = value["state"]["queueSeq"].as_u64();
+        let missing_queue = is_state && value["state"]["queue"].is_null() && sequence.is_some()
+            && !state.mirror.as_ref().is_some_and(|m| m.id == id && m.queue_seq == sequence
+                && value["state"]["track"]["id"] == m.queue[0].id);
+        // A delta proves presence even if its full queue is still in transit.
+        // Don't advance replay history past that snapshot.
+        if !missing_queue && !self.replay.accept(id, sent, addressed, &value) {
             return;
         }
-        if !self.replay.accept(id, sent, addressed, &value) {
-            return;
+        if self.health == Health::Connected && let Some(local) = self.language {
+            self.language = Some(newer_language(local, from, sent));
         }
         if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
             if sent < peer.last_message {
@@ -499,6 +513,10 @@ impl Session {
         match value["t"].as_str().unwrap_or("") {
             "hello" => {
                 if value["requestState"] != false {
+                    if self.health != Health::Connected {
+                        self.reply_due = true;
+                        return;
+                    }
                     self.broadcast(&settings, state, true);
                     self.send_theme(&settings);
                 }
@@ -525,6 +543,7 @@ impl Session {
                 }
             }
             "state" => {
+                if playing && self.health != Health::Connected { return; }
                 let remote_epoch = value["state"]["epoch"]
                     .as_u64()
                     .filter(|v| *v <= now() + 60_000)
@@ -546,7 +565,6 @@ impl Session {
                     if playing && value["state"]["status"] != "playing" {
                         return;
                     }
-                    self.pending = None;
                     true
                 } else {
                     false
@@ -565,6 +583,13 @@ impl Session {
                     }
                     None => active || state.desktop.player.queue().current().is_none(),
                 };
+                if missing_queue {
+                    if (confirmed || follow) && self.health == Health::Connected {
+                        self.probe(&settings);
+                    }
+                    return;
+                }
+                if confirmed { self.pending = None; }
                 if (confirmed || follow)
                     && let Some(mut remote) = Mirror::snapshot(id, remote_epoch, &value["state"])
                 {
@@ -761,7 +786,8 @@ impl Session {
                     _ => return,
                 }
                 publish_player(ui, state);
-                self.broadcast(&settings, state, true);
+                // Acknowledge immediately; volume, pause and seek don't change the queue.
+                self.publish_state(&settings, state, true, false);
             }
             _ => {}
         }
@@ -825,6 +851,28 @@ impl Drop for Session {
     }
 }
 
+fn newer_language(local: (&'static str, u64), from: &Value, sent: u64) -> (&'static str, u64) {
+    if let Some(version) = from["languageVersion"].as_u64()
+        && version > 0 && version <= sent.saturating_add(60_000)
+        && let Some(code) = from["language"].as_str().filter(|s| s.len() <= 16)
+        && let Some(known) = crate::locale::index(code).and_then(crate::locale::code)
+        && known == code && (version, known) > (local.1, local.0)
+    {
+        return (known, version);
+    }
+    local
+}
+
+#[test]
+fn language_sync_accepts_only_newer_supported_codes() {
+    let local = ("ru", 10);
+    let peer = |code: &str, version: u64| json!({"language":code,"languageVersion":version});
+    assert_eq!(newer_language(local, &peer("uk", 11), 11), ("uk", 11));
+    for row in [peer("en", 9), peer("ru-unknown", 12), peer("de", u64::MAX), json!({})] {
+        assert_eq!(newer_language(local, &row, 12), local);
+    }
+}
+
 fn detach(ui: &MainWindow, state: &mut State) {
     if state.mirror.take().is_some() {
         state.effects_view = Default::default();
@@ -848,6 +896,14 @@ pub(super) fn clear(settings: &Settings) {
 pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     let (link, replies) = Link::fixture(8);
     let mut session = Session::new(state, link, false, None);
+    session.health = Health::RateLimited;
+    session.receive(ui, state, json!({"t":"hello","requestState":true,
+        "from":{"id":"limited","name":"Waiting","lastSeen":now()}}));
+    assert!(session.reply_due && session.peers.len() == 1 && replies.try_recv().is_err());
+    session.receive(ui, state, json!({"t":"bye","from":{"id":"limited","name":"Waiting","lastSeen":now()}}));
+    assert!(session.peers.is_empty());
+    session.reply_due = false;
+    session.health = Health::Connected;
     let peer = json!({"id":"fixture","name":"Fixture","lastSeen":now(),"queueV":2});
     let local = session.id.clone();
     let command = |action: Value| json!({"t":"cmd","from":peer,"to":local,"action":action});
@@ -864,6 +920,7 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
     remote["state"]["seq"] = json!(4);
     session.receive(ui, state, remote);
     assert_eq!(state.desktop.player.status, Status::Playing);
+    let mut baseline = None;
     for action in [
         json!({"type":"pause"}),
         json!({"type":"pause"}),
@@ -877,6 +934,13 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
         session.receive(ui, state, command(action));
         let reply = replies.try_recv().expect("missing Connect state response");
         assert_eq!(reply["state"]["status"], "paused");
+        if let Some(seq) = baseline {
+            assert!(reply["state"]["queue"].is_null());
+            assert_eq!(reply["state"]["queueSeq"].as_u64(), Some(seq));
+        } else {
+            assert!(reply["state"]["queue"].is_array());
+            baseline = Some(reply["state"]["queueSeq"].as_u64().unwrap());
+        }
     }
     let app = ui.global::<crate::App>();
     assert!(!app.get_playing());
@@ -1081,18 +1145,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             let auto = allow_account && owner.is_some() && !locked;
             if refresh.replace(false) && !locked {
                 retry_at = 0;
-                if let Some(session) = active.as_mut() {
-                    session.restart_at = Some(Instant::now());
-                    session.health = Health::Connecting;
-                    session.pending = None;
-                    session.peers.clear();
-                    session.outbox.get_mut().clear();
-                    session.last_state = None;
-                    detach(&ui, &mut state);
-                    settings.set_connect_linked(false);
-                    settings.set_peers(ModelRc::default());
-                    settings.set_peer_phones(ModelRc::default());
-                    settings.set_pairing_status("Connecting…".into());
+                if let Some(session) = active.as_mut() && session.owner == owner {
+                    if session.restart_at.is_some() {
+                        session.restart_at = Some(Instant::now());
+                    } else if session.health != Health::RateLimited {
+                        session.probe(&settings);
+                    }
                 }
             }
             // Drop old event queues before draining anything for a new owner.
@@ -1147,6 +1205,22 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             session.probe = None;
             settings.set_pairing_status("Connecting…".into());
         }
+        let language = ui.global::<crate::Language>();
+        {
+            let mut state = state.borrow_mut();
+            let prefs = &mut state.desktop.player.preferences;
+            session.language = None;
+            if prefs.sync_language && let Some(code) = crate::locale::code(language.get_selected() as usize) {
+                let edited = prefs.interface_language != code || prefs.language_version == 0;
+                if edited {
+                    prefs.interface_language = code.into();
+                    prefs.language_version = now().max(prefs.language_version.saturating_add(1));
+                    session.heartbeat = 0;
+                }
+                session.language = Some((code, prefs.language_version));
+                if edited { state.save_playback_preferences(&ui); }
+            }
+        }
         let mut changed = false;
         session.drain_outbox();
         let mut sync = false;
@@ -1171,21 +1245,20 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
             match event {
                 Event::Status(health) => {
                     changed |= health != session.health;
+                    // A successful retry already used a publish slot. Do not
+                    // immediately flood the same relay with discovery and state.
+                    sync = health == Health::Connected && session.health != Health::RateLimited;
+                    if session.health == Health::RateLimited && health == Health::Connected {
+                        session.heartbeat = now();
+                    }
                     session.health = health;
-                    sync = health == Health::Connected;
-                    if !sync {
+                    if health != Health::Connected {
                         session.pending = None;
                         // A relay cooldown isn't a peer departure. Keep the
                         // current mirror until bye, lock, owner change or TTL.
                     }
                 }
                 Event::Incoming(value) if session.health.accepts(&value) => {
-                    if session.health != Health::Connected
-                        && matches!(state.borrow().desktop.player.status, Status::Playing | Status::Loading)
-                    {
-                        // One-way snapshots must never take over local playback.
-                        continue;
-                    }
                     session.receive(&ui, &mut state.borrow_mut(), value);
                     changed = true;
                 }
@@ -1200,26 +1273,28 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
         // Timestamp commands when issued, even during a transient outage.
         // The relay queues enforce Retry-After and expire undelivered frames.
         session.flush(&settings, &mut state.borrow_mut());
-        if !online {
+        if !online && (session.health != Health::RateLimited
+            || session.probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))) {
             session.probe(&settings);
-        } else {
+        } else if online {
             let name = settings.get_device_name();
-            if sync || name.as_str() != session.device_name {
+            let reply = std::mem::take(&mut session.reply_due) && !session.peers.is_empty();
+            if sync || reply || name.as_str() != session.device_name {
                 session.device_name = name.to_string();
                 // The probe that established POST already requested state.
                 // Don't immediately send another request and an idle hello.
-                if (!sync || session.probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(6)))
+                if !reply && (!sync || session.probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(6)))
                     && session.send(&settings, json!({"t":"hello","requestState":true}))
                 {
                     session.probe = Some(Instant::now());
                 }
                 let state = state.borrow();
-                if state.mirror.is_none() && state.desktop.player.queue().current().is_some() {
+                if reply || (!session.peers.is_empty() && state.mirror.is_none() && state.desktop.player.queue().current().is_some()) {
                     session.broadcast(&settings, &state, true);
                 } else {
                     session.heartbeat = now();
                 }
-                session.send_theme(&settings);
+                if !session.peers.is_empty() { session.send_theme(&settings); }
             }
             if let Some(remote) = &mut state.borrow_mut().mirror {
                 if remote.needs_snapshot(session.probe) {
@@ -1263,6 +1338,17 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
         if !session.theme.matches(prefs) {
             session.theme = Theme::from(prefs);
             if online { session.send_theme(&settings); }
+        }
+        if let Some((code, version)) = session.language && prefs.sync_language
+            && (prefs.language_version != version || prefs.interface_language != code)
+            && let Some(index) = crate::locale::index(code)
+        {
+            state.desktop.player.preferences.interface_language = code.into();
+            state.desktop.player.preferences.language_version = version;
+            state.save_playback_preferences(&ui);
+            // Language.select refreshes the library and borrows State again.
+            drop(state);
+            language.invoke_select(index as i32);
         }
     });
     timer
