@@ -337,7 +337,17 @@ impl PlaybackQueue {
         }
         // A Connect handoff already carries the sender's exact playback order.
         let transferred = context == Some("connect");
-        if self.shuffled && !options.preserve_queue {
+        let mut preserved_order = None;
+        if self.shuffled && options.preserve_queue {
+            // The caller supplies fresh tracks even when selecting a row in
+            // the current queue. Rebind the original order to those occurrences.
+            if self.entries.len() == next.len() && self.entries.iter().zip(&next)
+                .all(|(a, b)| a.id == b.id && a.playlist_item_id == b.playlist_item_id)
+            {
+                preserved_order = self.shuffle_order();
+            }
+            self.master.clear();
+        } else if self.shuffled {
             self.master.clone_from(&next);
             if !transferred && next.len() > 1 {
                 let at = slice_index(index, next.len());
@@ -357,6 +367,9 @@ impl PlaybackQueue {
         self.update_context(options.context);
         self.current = Some(next.get(index as usize).cloned().unwrap_or(selected));
         self.entries = next;
+        if let Some(order) = preserved_order {
+            self.restore_shuffle_order(order);
+        }
         self.cursor = index;
         self.session = self.session.wrapping_add(1);
     }

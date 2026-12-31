@@ -186,6 +186,23 @@ fn shuffle_uses_the_latest_selection_even_when_length_and_position_match() {
 }
 
 #[test]
+fn selecting_in_a_preserved_queue_keeps_edits_bound_to_the_same_rows() {
+    let mut queue = PlaybackQueue::from_selection(vec![
+        track("a", "past"), track("a", "now"), track("b", "tail"),
+    ], 1).unwrap();
+    queue.set_shuffle(true, |_| unreachable!());
+    let visible = vec![track("a", "now"), track("b", "tail")];
+    queue.play_track(visible[1].clone(), visible, PlayOptions {
+        index: Some(1), preserve_queue: true, ..Default::default()
+    }, |_| unreachable!());
+    assert_eq!(queue.remove(1), Some(PlaybackAction::Stop));
+    queue.set_shuffle(false, |_| unreachable!());
+    assert_eq!(queue.cursor(), -1);
+    assert_eq!(queue.entries().iter().map(|t| t.playlist_item_id.as_deref().unwrap()).collect::<Vec<_>>(),
+        ["past", "now"]);
+}
+
+#[test]
 fn shuffle_after_resume_restores_the_saved_position_and_order() {
     let tracks = vec![track("a", "a"), track("b", "b"), track("c", "c")];
     let original = PlaybackQueue::from_selection(tracks, 1).unwrap();
