@@ -428,6 +428,27 @@ mod synthetic_fixture_tests {
     }
 
     #[test]
+    fn muted_session_restores_its_own_gain_and_legacy_sessions_keep_the_fallback() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let quiet = 0.1_f32.powi(2);
+        desktop.set_volume(quiet);
+        desktop.toggle_mute();
+        desktop.set_volume(0.);
+        let saved = serde_json::to_vec(&desktop.session_snapshot(false)).unwrap();
+        let muted: NativeSession = serde_json::from_slice(&saved).unwrap();
+        desktop.player = PlayerState::restore(muted.player);
+        assert_eq!(desktop.player.preferences.volume, 0.);
+        desktop.toggle_mute();
+        assert_eq!(desktop.player.preferences.volume, f64::from(quiet));
+        assert!(desktop.player.preferences.last_unmuted_volume.is_none());
+
+        let legacy: NativeSession = serde_json::from_str(r#"{"volume":0}"#).unwrap();
+        desktop.player = PlayerState::restore(legacy.player);
+        desktop.toggle_mute();
+        assert_eq!(desktop.player.preferences.volume, f64::from(0.7_f32 * 0.7));
+    }
+
+    #[test]
     fn background_session_writer_preserves_account_and_order() {
         let directory = std::env::temp_dir().join(format!("oryva-session-test-{:016x}", fastrand::u64(..)));
         std::fs::create_dir_all(&directory).unwrap();
@@ -636,7 +657,6 @@ pub struct Desktop {
     failed_load: Option<u64>,
     range_recovery: Option<RangeRecovery>,
     pub(crate) playback_diagnostics: PlaybackDiagnostics,
-    last_unmuted_volume: Option<f32>,
     pub sidebar_expanded: bool,
     pub liked_view: i32,
     indices: HashMap<String, usize>,
@@ -908,7 +928,7 @@ impl Desktop {
     ) -> Result<Self, Box<dyn Error>> {
         if !fixture {
             return Ok(Self {
-                last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
+                output_monitor: Default::default(), reopen_output: false,
                 output_retried: false,
                 source_retry_new_history: None,
                 switching_stream: false, switch_backup: None, queued_variant: None,
@@ -980,7 +1000,6 @@ impl Desktop {
             failed_load: None,
             range_recovery: None,
             playback_diagnostics: Default::default(),
-            last_unmuted_volume: None,
             player,
             catalog,
             audio_cache: None,
@@ -1076,7 +1095,6 @@ impl Desktop {
         self.session_storage = Some(prepared.writer);
         self.player_owner = Some(owner);
         self.playback_diagnostics = Default::default();
-        self.last_unmuted_volume = None;
         Ok(true)
     }
 
@@ -1095,7 +1113,6 @@ impl Desktop {
         self.clear_playback();
         self.vibe_memory = Arc::default();
         self.player = PlayerState::default();
-        self.last_unmuted_volume = None;
         self.sidebar_expanded = false;
         self.liked_view = 1;
         saved
@@ -1431,10 +1448,14 @@ impl Desktop {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        self.player.preferences.volume = f64::from(volume.clamp(0.0, 1.0));
-        if self.player.preferences.volume > 0.0 {
-            self.last_unmuted_volume = Some(self.player.preferences.volume as f32);
+        let volume = volume.clamp(0.0, 1.0);
+        let prefs = &mut self.player.preferences;
+        if volume > 0.0 {
+            prefs.last_unmuted_volume = None;
+        } else if prefs.volume > 0.0 {
+            prefs.last_unmuted_volume = Some(prefs.volume as f32);
         }
+        prefs.volume = f64::from(volume);
         if let Some(audio) = &self.audio {
             audio.set_volume(volume);
         }
@@ -1443,12 +1464,12 @@ impl Desktop {
     }
 
     pub fn toggle_mute(&mut self) {
-        let current = self.player.preferences.volume as f32;
-        if current > 0.0 {
-            self.last_unmuted_volume = Some(current);
+        if self.player.preferences.volume > 0.0 {
             self.set_volume(0.0);
         } else {
-            self.set_volume(self.last_unmuted_volume.unwrap_or(0.7 * 0.7));
+            let gain = self.player.preferences.last_unmuted_volume
+                .filter(|&v| v > 0.0 && v <= 1.0).unwrap_or(0.7 * 0.7);
+            self.set_volume(gain);
         }
     }
 
