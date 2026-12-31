@@ -114,6 +114,8 @@ fn parse(bytes: &[u8], host: &str, path: &str, state: &str) -> Option<Reply> {
 
 fn receive(mut socket: TcpStream, host: &str, path: &str, state: &str) -> Option<Reply> {
     let timeout = Duration::from_millis(500);
+    // Accepted sockets can inherit the listener's nonblocking mode on macOS.
+    socket.set_nonblocking(false).ok()?;
     socket.set_read_timeout(Some(timeout)).ok()?;
     socket.set_write_timeout(Some(timeout)).ok()?;
     let start = Instant::now();
@@ -217,6 +219,23 @@ mod tests {
         let request = b"GET /cb?code=x&state=y HTTP/1.1\r\nHost: localhost\r\n\r\n";
         assert!(parse(request, "127.0.0.1", "/cb", "y").is_none());
         assert!(parse(request, "localhost", "/other", "y").is_none());
+    }
+
+    #[test]
+    fn callback_waits_for_the_rest_of_a_split_request() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        client.write_all(b"GET /cb?state=expected&code=test HTTP/1.1\r\n").unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            write!(client, "Host: {addr}\r\n\r\n").unwrap();
+        });
+        let reply = receive(socket, &addr.to_string(), "/cb", "expected");
+        sender.join().unwrap();
+        assert!(matches!(reply, Some(Ok(code)) if code.as_str() == "test"));
     }
 
     #[test]
