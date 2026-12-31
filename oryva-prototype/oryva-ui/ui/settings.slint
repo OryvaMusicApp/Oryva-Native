@@ -21,7 +21,7 @@ export enum SettingId { Exclusions, Output, Autoplay, TrackClick, Resume, PauseO
 export struct SettingEntry { id: SettingId, title: string, description: string }
 export enum ShortcutAction { None, PlayPause, Next, Previous, SeekForward, SeekBackward, VolumeUp, VolumeDown, Mute, Search, Queue, Lyrics, Fullscreen, Back, ToggleOverlay, QuickLike, Like, FocusMain }
 export enum ShortcutScope { Main, Overlay, System }
-export struct ShortcutEntry { action: ShortcutAction, scope: ShortcutScope, title: string, keys: [string], customized: bool, card-width: length, failed: bool }
+export struct ShortcutEntry { action: ShortcutAction, scope: ShortcutScope, title: string, keys: [string], customized: bool, failed: bool }
 export struct ShortcutRow { entries: [ShortcutEntry] }
 export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
@@ -1666,9 +1666,21 @@ component ColorScale inherits VerticalLayout {
     opacity: root.enabled ? 1 : 0.4;
     HorizontalLayout {
         Text { text: root.label; font-size: 13px; color: Theme.secondary; }
-        Text {
-            text: root.display-value; horizontal-alignment: right;
-            font-size: 12px; font-family: "SF Pro Display"; color: Theme.secondary;
+        Rectangle {
+            width: max(44px, amount.preferred-width);
+            amount := Text {
+                text: root.display-value; horizontal-alignment: right;
+                font-size: 12px; font-family: "SF Pro Display";
+                color: reset.enabled && reset.has-hover ? Theme.foreground : Theme.secondary;
+            }
+            reset := TouchArea {
+                enabled: root.controlled && root.enabled && root.value != root.maximum / 2;
+                mouse-cursor: MouseCursor.pointer;
+                accessible-role: button; accessible-enabled: self.enabled;
+                accessible-label: root.label + ": " + Language.t("Centered");
+                accessible-action-default => { if self.enabled { root.update(root.maximum / 2); } }
+                clicked => { root.update(root.maximum / 2); }
+            }
         }
     }
     keys := FocusScope {
@@ -2578,36 +2590,43 @@ component ShortcutCard inherits Rectangle {
     callback reset();
     private property <bool> recording: Settings.recording-scope == shortcut.scope && Settings.recording == shortcut.action;
     private property <string> badge: Language.t(shortcut.failed ? "Shortcut unavailable" : shortcut.scope == ShortcutScope.Main ? "Main App" : shortcut.scope == ShortcutScope.Overlay ? "Overlay" : "Global");
-    width: shortcut.card-width;
-    height: 59px;
+    private property <bool> show-badge: Settings.searching-shortcuts || shortcut.failed;
+    private property <bool> stacked: recording || chips.x < 150px;
+    height: stacked && show-badge ? 82px : 59px;
     border-radius: 12px;
-    background: Theme.ink.transparentize(hit.has-hover ? 0.89 : 0.94);
+    background: hit.has-hover || recording ? Theme.accent.with-alpha(0.13) : Theme.ink.transparentize(0.94);
     animate background { duration: 180ms; easing: ease-out; }
-    border-width: keys.has-focus ? 1px : 0px;
-    border-color: Theme.tertiary;
+    border-width: 1px;
+    border-color: keys.has-focus || recording ? Theme.accent : hit.has-hover ? Theme.accent.with-alpha(0.45) : Theme.ink.with-alpha(0.05);
     accessible-role: button;
     accessible-label: badge + ": " + Language.t(shortcut.title);
     accessible-action-default => { root.record(); }
     forward-focus: keys;
 
     Image {
-        x: 13px; width: 18px; height: 18px; source: root.icon;
-        colorize: hit.has-hover ? Theme.foreground : Theme.tertiary;
+        x: 12px; y: root.stacked ? 7px : (parent.height - self.height) / 2;
+        width: 18px; height: 18px; source: root.icon;
+        colorize: hit.has-hover ? Theme.accent : Theme.secondary;
         animate colorize { duration: 180ms; easing: ease-out; }
     }
     VerticalLayout {
-        x: 44px; width: max(0px, chips.x - self.x - 2px);
+        x: 39px; y: root.stacked ? 6px : 0px;
+        height: root.stacked ? (root.show-badge ? 43px : 20px) : parent.height;
+        width: max(0px, (root.stacked ? root.width - 12px : chips.x - 8px) - self.x);
         alignment: center; spacing: 3px;
         Text {
             text: Language.t(root.shortcut.title); color: Theme.foreground;
-            height: 20px; font-size: 13.5px; font-weight: 500; font-family: Settings.shortcut-font;
+            height: root.stacked || root.show-badge ? 20px : 38px;
+            wrap: root.stacked || root.show-badge ? no-wrap : word-wrap;
+            font-size: 13.5px; font-weight: 500; font-family: Settings.shortcut-font;
             vertical-alignment: center; overflow: elide;
         }
-        Rectangle {
-            width: badge-text.preferred-width + 16px; height: 20px; border-radius: 10px;
+        if root.show-badge: Rectangle {
+            width: min(parent.width, badge-text.preferred-width + 16px); height: 20px; border-radius: 10px;
             background: root.shortcut.scope == ShortcutScope.Main ? Theme.ink.transparentize(0.92) :
                 root.shortcut.scope == ShortcutScope.Overlay ? #c084fc1a : #fbbf241a;
             badge-text := Text {
+                overflow: elide;
                 text: root.badge; font-size: 10.5px; font-weight: 500; font-family: Settings.shortcut-font; letter-spacing: 0.2625px;
                 color: root.shortcut.failed ? #fb7185 : root.shortcut.scope == ShortcutScope.Main ? Theme.secondary :
                     root.shortcut.scope == ShortcutScope.Overlay ? #d8b4fe : #fcd34d;
@@ -2617,13 +2636,16 @@ component ShortcutCard inherits Rectangle {
     }
     chips := HorizontalLayout {
         x: parent.width - self.width - (root.shortcut.customized ? 42px : 12px);
+        y: root.stacked ? parent.height - 30px : (parent.height - self.height) / 2;
         width: self.preferred-width; height: 24px;
         spacing: 4px;
         for chip in root.recording ? [] : root.shortcut.keys: Rectangle {
-            width: max(22px, cap.preferred-width + 16px); height: 24px;
+            width: min(max(26px, cap.preferred-width + 14px), (root.width - (root.shortcut.customized ? 54px : 24px) + 4px) / max(1, root.shortcut.keys.length) - 4px);
+            height: 24px; border-width: 1px; border-color: Theme.ink.with-alpha(0.10);
             border-radius: 6px; background: Theme.ink.transparentize(0.92);
             cap := Text {
-                text: chip; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; letter-spacing: -0.3px; color: Theme.foreground;
+                text: chip == "Right" ? "→" : chip == "Left" ? "←" : chip == "Up" ? "↑" : chip == "Down" ? "↓" : chip;
+                overflow: elide; font-size: 12px; font-weight: 500; font-family: Settings.shortcut-font; color: Theme.foreground;
                 horizontal-alignment: center; vertical-alignment: center;
             }
         }
@@ -2639,7 +2661,7 @@ component ShortcutCard inherits Rectangle {
     }
     if root.recording && Settings.shortcut-message != "": Rectangle {
         z: 1;
-        x: parent.width - self.width - 12px; y: 48px;
+        x: parent.width - self.width - 12px; y: parent.height - 11px;
         width: error-text.preferred-width + 20px; height: 25px; border-radius: 8px;
         background: #18181b;
         error-text := Text { text: Language.t(Settings.shortcut-message); color: #fb7185; font-size: 11.5px; font-family: Settings.shortcut-font; horizontal-alignment: center; vertical-alignment: center; }
@@ -2652,6 +2674,7 @@ component ShortcutCard inherits Rectangle {
     }
     hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.record(); } }
     if root.shortcut.customized: ChromeButton {
+        y: root.stacked ? parent.height - 31px : (parent.height - self.height) / 2;
         x: parent.width - 35px; width: 26px; height: 26px; icon-size: 13px;
         icon: @image-url("icons/reset.svg"); label: "Reset shortcut: " + root.shortcut.title;
         clicked => { root.reset(); }
@@ -3264,6 +3287,7 @@ export component SettingsDialog inherits Rectangle {
                                 for row in Settings.shortcut-rows: HorizontalLayout {
                                     alignment: start; spacing: 8px;
                                     for shortcut in row.entries: ShortcutCard {
+                                        width: row.entries.length == 1 ? Settings.shortcut-width : (Settings.shortcut-width - 8px) / 2;
                                         shortcut: shortcut; icon: root.shortcut-icon(shortcut.action);
                                         record => { root.toggle-recording(shortcut.scope, shortcut.action); }
                                         reset => {

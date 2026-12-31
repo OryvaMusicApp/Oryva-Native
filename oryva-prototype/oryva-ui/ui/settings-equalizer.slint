@@ -103,32 +103,35 @@ export component SettingsEqualizer inherits Rectangle {
     private property <[EqPreset]> presets: groups[category].presets;
     private property <[string]> labels: ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
     private property <[string]> frequencies: ["32", "64", "125", "250", "500", "1000", "2000", "4000", "8000", "16000"];
-    height: panel.preferred-height + (popup ? 0px : 40px);
+    private property <bool> split: !popup && self.width >= 552px;
+    private property <length> inset: popup ? 0px : 20px;
+    height: max(panel.y + panel.height, bands.y + bands.height) + inset;
     border-radius: 14px;
     background: popup ? transparent : Theme.ink.transparentize(Theme.light ? 0.95 : 0.93);
 
-    panel := VerticalLayout {
-        width: root.popup ? parent.width : min(328px, parent.width - 32px);
-        y: root.popup ? 0px : 20px; height: self.preferred-height;
-        spacing: 16px;
-        Rectangle {
-            height: root.popup ? 40px : 22px;
-            Text {
-                x: 0px; y: 0px; height: 19.5px; text: Language.t("Equalizer");
-                font-family: Settings.shortcut-font; font-size: 13px; font-weight: 600;
-                color: Theme.foreground; vertical-alignment: center;
-            }
-            if root.popup: Text {
-                x: 0px; y: 23.5px; height: 16.5px; text: Language.t("Make the music sound your way");
-                font-family: Settings.shortcut-font; font-size: 11px;
-                color: Theme.tertiary; vertical-alignment: center;
-            }
-            SettingSwitch {
-                x: parent.width - self.width; y: 0px;
-                label: Language.t("Equalizer"); checked: root.enabled;
-                toggled(value) => { root.toggle(value); }
-            }
+    header := Rectangle {
+        width: root.popup ? parent.width : root.split ? parent.width - 32px : min(328px, parent.width - 32px);
+        y: root.inset; height: root.popup ? 40px : 22px;
+        Text {
+            x: 0px; y: 0px; height: 19.5px; text: Language.t("Equalizer");
+            font-family: Settings.shortcut-font; font-size: 13px; font-weight: 600;
+            color: Theme.foreground; vertical-alignment: center;
         }
+        if root.popup: Text {
+            x: 0px; y: 23.5px; height: 16.5px; text: Language.t("Make the music sound your way");
+            font-family: Settings.shortcut-font; font-size: 11px;
+            color: Theme.tertiary; vertical-alignment: center;
+        }
+        SettingSwitch {
+            x: parent.width - self.width; y: 0px;
+            label: Language.t("Equalizer"); checked: root.enabled;
+            toggled(value) => { root.toggle(value); }
+        }
+    }
+    panel := VerticalLayout {
+        x: header.x; y: header.y + header.height + 16px;
+        width: root.split ? (header.width - 24px) / 2 : header.width;
+        height: self.preferred-height; spacing: 16px;
         Rectangle {
             height: 36.5px; border-radius: 9px;
             background: Theme.ink.transparentize(0.95);
@@ -238,6 +241,11 @@ export component SettingsEqualizer inherits Rectangle {
                 }
             }
         }
+    }
+    bands := VerticalLayout {
+        x: root.split ? panel.x + panel.width + 24px : panel.x;
+        y: root.split ? panel.y : panel.y + panel.height + 16px;
+        width: panel.width; height: self.preferred-height; spacing: 16px;
         HorizontalLayout {
             spacing: 4px;
             for gain[index] in root.gains: FrequencyBand {

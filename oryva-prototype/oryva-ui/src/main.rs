@@ -217,7 +217,14 @@ struct VibeLaunch {
     result: std::sync::mpsc::Receiver<Vec<Track>>,
 }
 
+#[derive(Clone, Copy)]
+enum SleepTimer {
+    Deadline(Instant),
+    Track(u64),
+}
+
 struct State {
+    sleep_timer: Option<SleepTimer>,
     startup: Option<Rc<Timer>>,
     session_restore_error: bool,
     desktop: Desktop,
@@ -338,6 +345,33 @@ fn missing_chart_art_prefers_known_cover_and_only_builds_youtube_thumbnails_for_
 }
 
 impl State {
+    fn update_sleep_timer(&mut self, ui: &MainWindow, now: Instant) {
+        let Some(timer) = self.sleep_timer else { return };
+        let app = ui.global::<App>();
+        let active = matches!(self.desktop.player.status, Status::Playing | Status::Loading);
+        if self.mirror.is_none() {
+            match timer {
+                SleepTimer::Deadline(end) if now < end => {
+                    let seconds = (end - now).as_secs_f64().ceil() as u64;
+                    let text = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+                    if app.get_sleep_remaining().as_str() != text { app.set_sleep_remaining(text.into()); }
+                    return;
+                }
+                SleepTimer::Deadline(_) if active => {
+                    self.desktop.toggle();
+                    publish_player(ui, self);
+                }
+                SleepTimer::Track(id) if active && id == self.desktop.player.queue().session() => {
+                    app.set_sleep_remaining("End of track".into());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.sleep_timer = None;
+        app.set_sleep_remaining("".into());
+    }
+
     fn cover_image(&mut self, key: CoverKey) -> slint::Image {
         if let Some(files) = self.library.covers.get(key.cover) {
             self.covers.get_or_request(key, || CoverSource::File(files.path(key.size).to_path_buf()))
@@ -408,6 +442,8 @@ impl State {
     }
 
     fn clear_account(&mut self, ui: &MainWindow) {
+        self.sleep_timer = None;
+        ui.global::<App>().set_sleep_remaining("".into());
         ui.global::<App>().invoke_clear_navigation();
         #[cfg(target_os = "android")]
         {
@@ -1750,6 +1786,7 @@ fn run_ui(
         desktop.library.visible().iter().map(|track| track.id.clone()).collect()
     };
     let state = Rc::new(RefCell::new(State {
+        sleep_timer: None,
         startup: None,
         session_restore_error: false,
         desktop,
@@ -2979,6 +3016,22 @@ fn install_window_callbacks(ui: &MainWindow, _state: &Rc<RefCell<State>>) {
 }
 
 fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: Rc<VecModel<i32>>) {
+    ui.global::<App>().on_sleep_timer({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |minutes| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let now = Instant::now();
+            state.sleep_timer = match minutes {
+                -1 => Some(SleepTimer::Track(state.desktop.player.queue().session())),
+                1..=1439 => Some(SleepTimer::Deadline(now + Duration::from_secs(minutes as u64 * 60))),
+                _ => None,
+            };
+            ui.global::<App>().set_sleep_remaining("".into());
+            state.update_sleep_timer(&ui, now);
+        }
+    });
     ui.global::<App>().on_release_palette(vibe::release_palette);
     ui.global::<App>().on_cover_pending({
         let state = state.clone();
@@ -4299,9 +4352,11 @@ fn install_timers(
                 let app = ui.global::<App>();
                 app.set_cover_retry_epoch(app.get_cover_retry_epoch().wrapping_add(1));
             }
+            state.update_sleep_timer(&ui, Instant::now());
             // A cancelled load can still be releasing the network worker.
             if state.desktop.needs_tick() {
-                state.desktop.tick(advance);
+                let stop_at_end = matches!(state.sleep_timer, Some(SleepTimer::Track(_)));
+                state.desktop.tick(advance && !stop_at_end);
                 let local = state.mirror.is_none();
                 if state.desktop.take_failed_load() && local {
                     if state.desktop.skip_unavailable_element() {
