@@ -30,6 +30,8 @@ def stable_windows(stage, output, stem):
     # Keep 1.8.21's NSIS upgrade key, install scope, shortcuts and executable.
     app = stage / "Oryva Native"
     (app / "oryva-native.exe").rename(app / "Lane.exe")
+    # NSIS copies elevate.exe here even for a prepackaged native application.
+    (app / "resources").mkdir(exist_ok=True)
     config = {
         "appId": "com.therikky.lane", "productName": "Oryva", "electronVersion": "44.12.1",
         "win": {"executableName": "Lane", "icon": "oryva.ico"},

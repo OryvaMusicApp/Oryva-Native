@@ -2512,6 +2512,7 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
                     "The Oryva server refused the request." => "denied",
                     "Too many requests. Wait a bit and try again." => "rate-limit",
                     "The Oryva server returned an unexpected response." => "response",
+                    message if message.contains("Older accounts need browser verification") => "legacy-browser-verification",
                     message if message.contains("browser verification") => "browser-verification",
                     _ => "other",
                 };
