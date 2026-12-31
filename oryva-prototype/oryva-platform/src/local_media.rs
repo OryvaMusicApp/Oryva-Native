@@ -3,7 +3,7 @@
 use std::{fs::{self, File}, io::{self, Read, Write}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 use oryva_core::{catalog::AlbumCredit, client_track::{ArtistCredit, Track}};
 use serde::{Deserialize, Serialize};
-use symphonia::core::{codecs::{CODEC_TYPE_NULL, DecoderOptions}, formats::FormatOptions, io::MediaSourceStream,
+use symphonia::core::{codecs::CODEC_TYPE_NULL, formats::FormatOptions, io::MediaSourceStream,
     meta::{Limit, MetadataOptions, MetadataRevision, StandardTagKey}, probe::Hint};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -191,12 +191,15 @@ fn probe(path: &Path, extension: &str) -> Result<(Tags, f64), String> {
     let mut probed = symphonia::default::get_probe().format(&hint,
         MediaSourceStream::new(Box::new(file), Default::default()), &FormatOptions::default(), &options)
         .map_err(|_| "Unsupported or damaged audio file".to_owned())?;
-    let track = probed.format.tracks().iter().find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or("No audio track in this file")?;
+    let tracks = probed.format.tracks();
+    let (track, _) = crate::streaming::decodable_track(tracks).ok_or_else(|| {
+        if tracks.iter().all(|t| t.codec_params.codec == CODEC_TYPE_NULL) {
+            "No audio track in this file"
+        } else {
+            "Unsupported audio codec"
+        }
+    })?;
     let params = &track.codec_params;
-    // Do not import a container that cannot be played by the native decoder.
-    symphonia::default::get_codecs().make(params, &DecoderOptions::default())
-        .map_err(|_| "Unsupported audio codec".to_owned())?;
     let duration = params.n_frames.zip(params.sample_rate).filter(|(_, rate)| *rate > 0)
         .map_or(0.0, |(frames, rate)| frames as f64 * 1000.0 / rate as f64);
     let mut tags = Tags::default();
