@@ -117,6 +117,8 @@ fn expiry_ms(value: &Value) -> Option<i64> {
 struct Session {
     backend: Backend,
     tokens: Tokens,
+    // Desktop queues can exceed the Windows credential size limit.
+    #[cfg_attr(not(target_os = "android"), serde(skip_serializing))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_player: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,6 +359,10 @@ impl AccountClient {
 
     fn restore_saved(&mut self, saved: &str, wall_ms: i64, now: Instant) -> Result<(), Error> {
         let session: Session = serde_json::from_str(saved).map_err(|_| Error::InvalidResponse)?;
+        #[cfg(not(target_os = "android"))]
+        if session.legacy_player.is_some() {
+            self.session_dirty = true;
+        }
         // A restart must not grant a fresh window. Keep even a spent marker
         // so another timeout for the same token cannot start the timer again.
         self.recovery_until = session.recovery_deadline_ms.map(|deadline| {
@@ -1911,6 +1917,21 @@ mod tests {
         client.session_dirty = true;
         client.save_session().unwrap();
         client
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn desktop_import_persists_login_without_storing_queue_in_keyring() {
+        let mut client = fixture_client();
+        let legacy = r#"{"backend":"liner","tokens":{"accessToken":"new","refreshToken":"r"},"legacy_player":["liner:42","{}"]}"#;
+        client.restore_saved(legacy, now_ms(), Instant::now()).unwrap();
+        client.save_session().unwrap();
+        let saved = client.vault.get_password("", "").unwrap().unwrap();
+        let session: Session = serde_json::from_str(&saved).unwrap();
+        assert_eq!(session.tokens.access_token, "new");
+        assert!(session.legacy_player.is_none());
+        assert_eq!(client.legacy_player("liner:42"), Some(&b"{}"[..]));
+        assert!(client.legacy_player("hyprr:42").is_none());
     }
 
     #[test]

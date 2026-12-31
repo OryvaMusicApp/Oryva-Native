@@ -20,6 +20,10 @@ on:
         description: Build Oryva Native release installers and archives
         type: boolean
         default: true
+      desktop_stable:
+        description: Build in-place 1.8.21 upgrade candidates (requires desktop_release)
+        type: boolean
+        default: false
       android_release:
         description: Build optimized Android APK for ARM64 and ARMv7
         type: boolean
@@ -254,6 +258,7 @@ jobs:
           retention-days: 7
   rust:
     env:
+      ORYVA_DESKTOP_STABLE: ${{ inputs.desktop_release && inputs.desktop_stable && !inputs.authenticated_smoke }}
       # Use the packaged entry point in both modes. Keep test and release targets disjoint.
       CLIENT: ${{ github.event_name == 'workflow_dispatch' && './target/release/oryva-native' || './ci/target/debug/oryva-native' }}
     strategy:
@@ -305,7 +310,7 @@ jobs:
         run: |
           sudo apt-get update
           packages=(libwebkit2gtk-4.1-dev desktop-file-utils pkg-config libssl-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libsqlite3-dev libasound2-dev ffmpeg xvfb xauth xdotool x11-utils dbus-x11)
-          if [[ "$ACCOUNT_SMOKE" == true ]]; then packages+=(gnome-keyring); fi
+          if [[ "$ACCOUNT_SMOKE" == true || "$ORYVA_DESKTOP_STABLE" == true ]]; then packages+=(gnome-keyring); fi
           sudo apt-get install -y "${packages[@]}"
           desktop-file-validate oryva-prototype/scripts/oryva-native.desktop
         env:
@@ -794,6 +799,22 @@ jobs:
           if (!(Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) {
             choco install nsis -y --no-progress
           }
+      - if: inputs.desktop_release && inputs.desktop_stable && !inputs.authenticated_smoke
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - if: inputs.desktop_release && inputs.desktop_stable && !inputs.authenticated_smoke
+        name: Install pinned 1.8.21 migration runtime and Windows packager
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/upgrade" --no-audit --no-fund electron@44.12.1
+          node "$RUNNER_TEMP/upgrade/node_modules/electron/install.js"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            npm install --prefix "$RUNNER_TEMP/upgrade" --no-audit --no-fund electron-builder@26.15.3
+          elif [[ "$RUNNER_OS" == Linux ]]; then
+            cd oryva-prototype
+            xvfb-run -a dbus-run-session -- bash scripts/test-migration.sh
+          fi
       - if: inputs.desktop_release && !inputs.authenticated_smoke
         name: Package tested Oryva Native release binaries
         working-directory: oryva-prototype

@@ -147,6 +147,8 @@ fn vault_entry(service: &str, user: &str) -> keyring::Result<keyring::Entry> {
 
 #[cfg(target_os = "android")]
 mod android_vault;
+#[cfg(not(target_os = "android"))]
+mod desktop_migration;
 
 #[cfg(not(target_os = "android"))]
 impl KeyringAdapter for KeyringImpl {
@@ -158,11 +160,18 @@ impl KeyringAdapter for KeyringImpl {
     fn get_password(&self, service: &str, user: &str) -> Result<Option<String>, String> {
         match vault_entry(service, user).and_then(|entry| entry.get_password()) {
             Ok(password) => Ok(Some(password)),
+            Err(keyring::Error::NoEntry) if desktop_migration::enabled(service, user) => {
+                desktop_migration::restore()
+            }
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
     fn delete_password(&self, service: &str, user: &str) -> Result<(), String> {
+        // A logout or revocation must never resurrect the Electron session.
+        if desktop_migration::enabled(service, user) {
+            desktop_migration::disable()?;
+        }
         match vault_entry(service, user).and_then(|entry| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.to_string()),

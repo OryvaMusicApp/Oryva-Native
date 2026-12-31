@@ -55,7 +55,7 @@ elif [[ ${1:-} == --package-only ]]; then
     # stable across runs and fail closed if local numbering overtakes CI again.
     version_code=$((GITHUB_RUN_NUMBER + 50))
     local_code=$(sed -nE 's/.*android:versionCode="([0-9]+)".*/\1/p' android/AndroidManifest.xml)
-    if [[ ! $local_code =~ ^[0-9]+$ ]] || (( version_code <= local_code )); then
+    if [[ $stable != 1 ]] && { [[ ! $local_code =~ ^[0-9]+$ ]] || (( version_code <= local_code )); }; then
         echo "CI version $version_code must exceed local version $local_code" >&2
         exit 1
     fi
@@ -64,7 +64,7 @@ fi
 version_name="2.0.0.${version_code:-local}"
 if [[ $stable == 1 ]]; then
     package=com.therikky.lane
-    version_code=20003
+    version_code=20004
     version_name=2.0.0
     name=Oryva-latest
 fi

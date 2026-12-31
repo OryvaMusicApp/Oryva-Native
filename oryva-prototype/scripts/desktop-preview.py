@@ -12,6 +12,39 @@ import sys
 import tempfile
 import zipfile
 
+STABLE = os.environ.get("ORYVA_DESKTOP_STABLE") == "true"
+
+
+def migration_runtime(app, mac):
+    dist = Path(os.environ["RUNNER_TEMP"]) / "upgrade/node_modules/electron/dist"
+    if (dist / "version").read_text().strip() != "44.12.1":
+        raise SystemExit("Unexpected migration runtime")
+    target = app / ("Contents/Helpers/Electron.app" if mac else "migration")
+    shutil.copytree(dist / "Electron.app" if mac else dist, target, symlinks=True)
+    resources = target / ("Contents/Resources" if mac else "resources")
+    (resources / "default_app.asar").unlink()
+    shutil.copytree(Path(__file__).with_name("migration"), resources / "app")
+
+
+def stable_windows(stage, output, stem):
+    # Keep 1.8.21's NSIS upgrade key, install scope, shortcuts and executable.
+    app = stage / "Oryva Native"
+    (app / "oryva-native.exe").rename(app / "Lane.exe")
+    config = {
+        "appId": "com.therikky.lane", "productName": "Oryva", "electronVersion": "44.12.1",
+        "win": {"executableName": "Lane", "icon": "oryva.ico"},
+        "nsis": {"oneClick": False, "allowToChangeInstallationDirectory": True,
+                 "perMachine": False, "shortcutName": "Oryva", "uninstallDisplayName": "Oryva",
+                 "artifactName": "Oryva-Setup-2.0.0.exe"},
+    }
+    (stage / "package.json").write_text(json.dumps({
+        "name": "lane", "version": "2.0.0", "build": config,
+    }))
+    builder = Path(os.environ["RUNNER_TEMP"]) / "upgrade/node_modules/electron-builder/cli.js"
+    subprocess.run(["node", builder, "--win", "nsis", "--x64", "--prepackaged", app,
+                    "--publish", "never"], cwd=stage, check=True)
+    shutil.copyfile(stage / "dist/Oryva-Setup-2.0.0.exe", output / f"{stem}-setup.exe")
+
 
 def electron_manifest(output, name, installers):
     files = []
@@ -32,32 +65,36 @@ def linux_packages(stage, output, stem):
     app = stage / "Oryva Native"
     subprocess.run(["tar", "czf", output / f"{stem}.tar.gz", "-C", stage, app.name], check=True)
     tree = stage / "AppDir"
-    dest = tree / "opt/oryva-native-preview"
+    name = "lane" if STABLE else "oryva-native-preview"
+    dest = tree / "opt" / name
     dest.parent.mkdir(parents=True)
     app.rename(dest)
-    desktop = tree / "usr/share/applications/oryva-native.desktop"
+    desktop = tree / "usr/share/applications" / ("lane.desktop" if STABLE else "oryva-native.desktop")
     desktop.parent.mkdir(parents=True)
-    desktop.write_text("""[Desktop Entry]
+    desktop.write_text(f"""[Desktop Entry]
 Type=Application
-Name=Oryva Native
-Exec=/opt/oryva-native-preview/oryva-native
-Icon=oryva-native-preview
+Name={"Oryva" if STABLE else "Oryva Native"}
+Exec=/opt/{name}/oryva-native
+Icon={name}
 StartupWMClass=oryva-native
 Categories=AudioVideo;Audio;Player;
 """)
-    icon = tree / "usr/share/pixmaps/oryva-native-preview.png"
+    icon = tree / f"usr/share/pixmaps/{name}.png"
     icon.parent.mkdir(parents=True)
     shutil.copyfile("oryva-ui/ui/icons/oryva.png", icon)
-    config = Path(__file__).resolve().with_name("nfpm.yaml")
+    config = stage / "nfpm.yaml"
+    template = Path(__file__).with_name("nfpm.yaml").read_text()
+    config.write_text(template.replace("${ORYVA_PACKAGE_NAME}", name)
+                      .replace("${ORYVA_DESKTOP_FILE}", desktop.name))
     for kind in ("deb", "rpm"):
         subprocess.run([
             tools / "nfpm", "package", "--config", config, "--packager", kind,
             "--target", output / f"{stem}.{kind}",
         ], cwd=tree, check=True)
-    (tree / desktop.name).write_text(desktop.read_text().replace("/opt/oryva-native-preview/", ""))
+    (tree / desktop.name).write_text(desktop.read_text().replace(f"/opt/{name}/", ""))
     shutil.copyfile(icon, tree / icon.name)
     launcher = tree / "AppRun"
-    launcher.write_text('#!/bin/sh\nexec "$APPDIR/opt/oryva-native-preview/oryva-native" "$@"\n')
+    launcher.write_text(f'#!/bin/sh\nexec "$APPDIR/opt/{name}/oryva-native" "$@"\n')
     launcher.chmod(0o755)
     image = output / f"{stem}.AppImage"
     subprocess.run([tools / "appimagetool", "--appimage-extract-and-run",
@@ -109,6 +146,12 @@ def main():
         stage = Path(tmp)
         package.extractall(stage)
         (stage / base / binary.name).chmod(0o755)
+        if STABLE:
+            migration_runtime(stage / "Oryva.app" if mac else stage / base, mac)
+            if mac:
+                subprocess.run(["codesign", "--force", "--deep", "--sign", "-", stage / "Oryva.app"], check=True)
+                archive.unlink()
+                subprocess.run(["ditto", "-c", "-k", "--keepParent", stage / "Oryva.app", archive], check=True)
         if mac:
             (stage / "Applications").symlink_to("/Applications")
             dmg = output / f"{stem}.dmg"
@@ -124,9 +167,13 @@ def main():
                 ('RMDir' if path.is_dir() else 'Delete') +
                 f' "$INSTDIR\\{path.relative_to(stage / base)}"\n' for path in files
             ) + 'RMDir "$INSTDIR\\assets"\n', encoding="utf-8-sig")
-            subprocess.run([nsis, "/NOCD", f"/DOUTPUT={output / stem}-setup.exe",
-                            f"/DBUILD_NUMBER={os.environ['GITHUB_RUN_NUMBER']}",
-                            root / "scripts/preview.nsi"], cwd=stage, check=True)
+            if STABLE:
+                stable_windows(stage, output, stem)
+                (stage / base / "Lane.exe").rename(stage / base / binary.name)
+            else:
+                subprocess.run([nsis, "/NOCD", f"/DOUTPUT={output / stem}-setup.exe",
+                                f"/DBUILD_NUMBER={os.environ['GITHUB_RUN_NUMBER']}",
+                                root / "scripts/preview.nsi"], cwd=stage, check=True)
             portable = output / f"{stem}-portable.zip"
             prefix = portable.stem + "/"
             with zipfile.ZipFile(portable, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
