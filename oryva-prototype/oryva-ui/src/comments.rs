@@ -1,13 +1,29 @@
 use crate::{App, CommentRow, Comments, MainWindow, State, account::Command};
 
-fn comment_time(value: &serde_json::Value) -> String {
+fn comment_time(value: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
     let text = value.as_str().unwrap_or_default();
-    let date = chrono::DateTime::parse_from_rfc3339(text).ok().map(|t| t.to_utc()).or_else(|| {
+    chrono::DateTime::parse_from_rfc3339(text).ok().map(|t| t.to_utc()).or_else(|| {
         let n = value.as_i64().or_else(|| text.parse().ok())?;
         if n >= 1_000_000_000_000 { chrono::DateTime::from_timestamp_millis(n) }
         else { chrono::DateTime::from_timestamp(n, 0) }
-    });
-    date.map(|t| t.with_timezone(&chrono::Local).format("%d. %m. %Y. %H:%M").to_string()).unwrap_or_default()
+    })
+}
+
+fn relative_time(seconds: i64, language: usize) -> String {
+    let (unit, count) = match seconds {
+        ..60 => return crate::locale::lookup(language, "Just now").into(),
+        ..3600 => ("{count} min ago", seconds / 60),
+        ..86400 => ("{count} h ago", seconds / 3600),
+        ..604800 => ("{count} d ago", seconds / 86400),
+        ..2592000 => ("{count} wk ago", seconds / 604800),
+        ..31536000 => ("{count} mo ago", (seconds / 2592000).min(11)),
+        _ => ("{count} yr ago", seconds / 31536000),
+    };
+    if unit == "{count} yr ago" && matches!(crate::locale::code(language), Some("ru" | "ru-x-flip")) {
+        let suffix = if matches!(count % 100, 11..=14) || !matches!(count % 10, 1..=4) { "л" } else { "г" };
+        return format!("{count} {suffix} назад");
+    }
+    crate::locale::lookup(language, unit).replace("{count}", &count.to_string())
 }
 use oryva_platform::account::comments::{Action, Comment, Update, supported};
 use slint::{ComponentHandle, Model, VecModel};
@@ -36,10 +52,14 @@ fn comment_row(c: &Comment, ui: &MainWindow, state: &mut State) -> CommentRow {
             }
         }).map_or(0, |url| state.register_cover(&url))
     };
+    let date = comment_time(&c.created_at);
+    let language = ui.global::<crate::Language>().get_selected() as usize;
     CommentRow {
         id: c.id.to_string().into(), author: author.into(), avatar,
         initial: author.trim().chars().next().unwrap_or('?').to_uppercase().to_string().into(),
-        date: comment_time(&c.created_at).into(), body: c.text.as_str().into(),
+        date: date.map(|t| t.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string()).unwrap_or_default().into(),
+        relative: date.map(|t| relative_time(chrono::Utc::now().timestamp() - t.timestamp(), language)).unwrap_or_default().into(),
+        body: c.text.as_str().into(),
         mine: c.mine, photo: c.has_photo,
     }
 }
@@ -121,6 +141,8 @@ impl Discussion {
                 ..Default::default()
             };
             panel.set_rows(Default::default());
+            panel.set_exact_dates(false);
+            panel.set_preview_open(false);
             panel.set_preview(Default::default());
             panel.set_attached(false);
             panel.set_viewer(Default::default());
@@ -282,6 +304,25 @@ impl Discussion {
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let panel = ui.global::<Comments>();
     let discussion = Rc::new(RefCell::new(Discussion::default()));
+    panel.on_update_dates({
+        let weak = ui.as_weak();
+        let discussion = discussion.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let rows = ui.global::<Comments>().get_rows();
+            let language = ui.global::<crate::Language>().get_selected() as usize;
+            let now = chrono::Utc::now().timestamp();
+            for (i, c) in discussion.borrow().items.iter().enumerate() {
+                let Some(t) = comment_time(&c.created_at) else { continue };
+                let Some(mut row) = rows.row_data(i) else { continue };
+                let relative = relative_time(now - t.timestamp(), language);
+                if row.relative.as_str() != relative {
+                    row.relative = relative.into();
+                    rows.set_row_data(i, row);
+                }
+            }
+        }
+    });
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     panel.on_attach({
         let discussion = discussion.clone();
@@ -377,6 +418,21 @@ fn current_comment_name_precedes_saved_snapshot() {
     assert_eq!(author_name(" Новое ", "handle", "old"), "Новое");
     assert_eq!(author_name(" ", "handle", "old"), "handle");
     assert_eq!(author_name("", "", "old"), "old");
+}
+
+#[test]
+fn comment_age_and_timestamp_formats() {
+    let ru = crate::locale::index("ru").unwrap();
+    for (seconds, expected) in [(0, "Только что"), (60, "1 мин назад"), (7200, "2 ч назад"),
+        (86400, "1 д назад"), (604800, "1 нед назад"), (2592000, "1 мес назад"),
+        (31536000, "1 г назад"), (157680000, "5 л назад"), (347896800, "11 л назад")] {
+        assert_eq!(relative_time(seconds, ru), expected);
+    }
+    let instant = comment_time(&serde_json::json!("2023-11-14T22:13:20Z")).unwrap();
+    for n in [1700000000_i64, 1700000000000] {
+        assert_eq!(comment_time(&serde_json::json!(n)), Some(instant));
+    }
+    assert!(comment_time(&serde_json::Value::Null).is_none());
 }
 
 #[test]

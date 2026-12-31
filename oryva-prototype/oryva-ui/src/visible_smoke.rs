@@ -4512,11 +4512,28 @@ mod menu_tests {
         let panel = ui.global::<crate::Comments>();
         assert_eq!(panel.get_draft(), "Привет");
         panel.set_available(true);
+        panel.set_preview(slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(80, 160)));
         panel.set_attached(true);
-        clock.settled_frame(&ui);
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join("comment-preview.png"),
+                frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
         assert_eq!(panel.get_draft(), "Привет");
         panel.set_attached(false);
+        panel.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![crate::CommentRow {
+            id: "1".into(), author: "Test".into(), relative: "2 ч назад".into(),
+            date: "31.12.2026 04:11".into(), body: "Комментарий".into(), ..Default::default()
+        }])));
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join("comment-date.png"),
+                frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
+        assert!(!panel.get_exact_dates());
+        panel.set_exact_dates(true);
         clock.settled_frame(&ui);
+        assert_eq!(panel.get_draft(), "Привет");
         click(window, 140., 145.);
         clock.settled_frame(&ui);
         assert!(app.get_fullscreen_queue_open() && !app.get_open_comments());

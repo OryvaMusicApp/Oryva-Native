@@ -3164,7 +3164,7 @@ component LyricsEditor inherits Rectangle {
     }
 }
 
-export struct CommentRow { id: string, author: string, initial: string, date: string, avatar: int, body: string, mine: bool, photo: bool }
+export struct CommentRow { id: string, author: string, initial: string, date: string, relative: string, avatar: int, body: string, mine: bool, photo: bool }
 export global Comments {
     in property <bool> refreshing-authors;
     in property <bool> supported;
@@ -3181,6 +3181,9 @@ export global Comments {
     callback post(string);
     callback remove(string);
     in property <image> preview;
+    in-out property <bool> preview-open;
+    in-out property <bool> exact-dates;
+    callback update-dates();
     in-out property <image> viewer;
     in property <bool> attached;
     callback attach();
@@ -3233,6 +3236,7 @@ component FormInput inherits Rectangle {
 
 component DiscussionPanel inherits VerticalLayout {
     in property <bool> embedded;
+    Timer { running: Comments.active && Comments.rows.length > 0; interval: 60s; triggered => { Comments.update-dates(); } }
     spacing: 8px;
     if !root.embedded: Text { text: Language.t("Comments"); font-size: 18px; font-weight: 600; color: Theme.foreground; height: 36px; }
     if !root.embedded: Rectangle {
@@ -3283,15 +3287,23 @@ component DiscussionPanel inherits VerticalLayout {
                     Rectangle {
                         height: 18px;
                         author := Text {
-                            x: 0px; width: min(self.preferred-width, parent.width);
+                            x: 0px; width: min(self.preferred-width, max(0px, parent.width - timestamp.preferred-width - 8px));
                             text: item.author; font-size: 14px; font-weight: 600; color: Theme.foreground; overflow: elide;
                             TouchArea { enabled: !Comments.busy; mouse-cursor: pointer;
                                 accessible-role: button; accessible-label: item.author;
                                 clicked => { Comments.profile(item.id); } }
                         }
-                        Text {
+                        timestamp := Text {
                             x: author.width + 8px; width: max(0px, parent.width - self.x);
-                            text: item.date; font-size: 12px; color: Theme.secondary; overflow: elide;
+                            text: Comments.exact-dates ? item.date : item.relative;
+                            font-size: 12px; color: Theme.secondary; overflow: elide;
+                            TouchArea {
+                                width: min(parent.width, parent.preferred-width + 8px); x: 0px;
+                                enabled: item.date != ""; mouse-cursor: pointer;
+                                accessible-role: button; accessible-label: parent.text;
+                                accessible-action-default => { Comments.exact-dates = !Comments.exact-dates; }
+                                clicked => { Comments.exact-dates = !Comments.exact-dates; }
+                            }
                         }
                     }
                     Text { text: item.body; wrap: word-wrap; font-size: 14px; color: Theme.foreground; }
@@ -3327,18 +3339,36 @@ component DiscussionPanel inherits VerticalLayout {
         Image { source: Comments.viewer; image-fit: contain; }
         TouchArea { clicked => { Comments.viewer = @image-url(""); } }
     }
-    if Comments.attached: Image { height: 80px; source: Comments.preview; image-fit: contain; }
+    if Comments.attached && !root.embedded: Image { height: 80px; source: Comments.preview; image-fit: contain; }
+    if Comments.attached && root.embedded: Rectangle {
+        height: 96px;
+        Rectangle {
+            x: 0px; width: 96px; border-radius: 12px; clip: true;
+            Image { source: Comments.preview; image-fit: cover; }
+            TouchArea {
+                accessible-role: button; accessible-label: Language.t("Open photo");
+                accessible-action-default => { Comments.preview-open = true; }
+                clicked => { Comments.preview-open = true; }
+            }
+        }
+        ChromeButton {
+            x: 60px; y: 0px; width: 40px; height: 40px; plate-inset: 6px; radius: 14px;
+            icon: @image-url("icons/close.svg"); icon-size: 15px; tint: #fff; idle-icon-opacity: 1;
+            rest: #000a; hover-background: #000c; label: Language.t("Cancel");
+            enabled: Comments.available && !Comments.busy; clicked => { Comments.attach(); }
+        }
+    }
     if Comments.available || (root.embedded && Comments.supported && Comments.active): Rectangle {
         height: 52px;
         FormInput {
             compact: true; limit: 500; border-radius: 18px; border-width: 0px;
-            leading: 36px; trailing: 40px; text <=> Comments.draft;
+            leading: root.embedded && Comments.attached ? 0px : 36px; trailing: 40px; text <=> Comments.draft;
             enabled: !Comments.busy || (root.embedded && !Comments.available);
             init => { if root.embedded && App.open-comments && self.enabled { self.focus(); } }
             placeholder-text: Language.t("Write a comment…");
             accepted => { if Comments.available && !Comments.busy && Comments.valid(self.text, Comments.attached) { Comments.post(self.text); } }
         }
-        ChromeButton {
+        if !root.embedded || !Comments.attached: ChromeButton {
             x: 2px; width: 44px; height: 44px; radius: 12px; plate-inset: 4px; icon-size: 21px;
             tint: Comments.attached ? Theme.foreground : Theme.secondary;
             icon: Comments.attached ? @image-url("icons/close.svg") : @image-url("icons/photo-add.svg");
@@ -3970,12 +4000,10 @@ component PlayingSummary inherits Rectangle {
         Text { text: App.now-title; color: Theme.foreground; font-weight: 650; font-size: 19px; overflow: elide; }
         Text { text: App.now-artists; color: Theme.secondary; font-size: 16px; overflow: elide; }
     }
-    if root.transport: ChromeButton {
-        x: parent.width - 36px; width: 44px; height: 44px; tint: Theme.foreground;
-        icon-size: 13px; idle-icon-opacity: 1;
-        Rectangle { width: 21px; height: 21px; border-radius: 11px; border-width: 2px; border-color: Theme.foreground; }
-        label: Language.t(App.playing ? "Pause" : "Play");
-        icon: App.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+    if root.transport: TransportButton {
+        x: parent.width - self.width; width: 44px; dock: true;
+        playing: App.playing; loading: App.player-loading;
+        animate-loading: App.window-focused && !App.reduced-motion;
         clicked => { App.play-pause(); }
     }
 }
@@ -4436,9 +4464,10 @@ component PlayerDetails inherits Rectangle {
     private property <float> comments-progress: self.show-comments ? 1 : 0;
     animate queue-progress, comments-progress { duration: App.reduced-motion ? 0ms : 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     // Bring the composer into view as its card grows, including on IME resize.
-    private property <length> overflow-height: max(0px, cards.height + 12px - scroll.height);
+    private property <length> usable: max(0px, scroll.height - self.bottom-inset);
+    private property <length> overflow-height: max(0px, cards.height + 12px - self.usable);
     private property <length> composer-offset: self.show-comments
-        ? min(0px, scroll.height - discussion.y - discussion.height - 12px) : 0px;
+        ? min(0px, self.usable - discussion.y - discussion.height - 12px) : 0px;
     changed composer-offset => { if self.show-comments { scroll.content-y = self.composer-offset; } }
     changed show-comments => { if self.show-comments { scroll.content-y = self.composer-offset; } }
     changed overflow-height => { if !self.show-comments { scroll.content-y = max(scroll.content-y, -self.overflow-height); } }
@@ -4447,18 +4476,21 @@ component PlayerDetails inherits Rectangle {
     background: Theme.light ? Theme.canvas : transparent;
     TouchArea {}
     PlayingSummary { x: 16px; y: 8px; width: parent.width - 32px; height: 52px; transport: true; }
+    viewport := Rectangle {
+        x: 16px; width: parent.width - 32px; y: 76px; height: max(0px, parent.height - self.y);
+        clip: true; border-top-left-radius: 14px; border-top-right-radius: 14px;
     scroll := Flickable {
-        y: 76px; height: max(0px, parent.height - self.y - root.bottom-inset); content-width: self.width;
+        content-width: self.width;
         interactive: self.content-height > self.height;
         changed content-y => { root.scroll-top(self.content-y >= -1px); }
-        content-height: max(self.height, cards.height + 12px);
+        content-height: max(self.height, cards.height + 12px + root.bottom-inset);
         cards := VerticalLayout {
-            x: 16px; y: 0px; width: parent.width - 32px; height: self.preferred-height; spacing: 12px;
+            x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 12px;
             queue-card := DetailCard {
                 property <int> remaining: max(0, root.queue.length - App.queue-position - 1);
                 property <int> count: min(self.remaining, 2);
                 property <length> preview: max(1, self.count) * 56px;
-                property <length> full: min(max(1, self.remaining) * 56px, max(168px, scroll.height - artist-card.height - 164px));
+                property <length> full: min(max(1, self.remaining) * 56px, max(168px, root.usable - artist-card.height - 164px));
                 title: "Up next"; expanded: root.show-queue; show-icon: self.count > 0;
                 height: 44px + self.preview + (self.full - self.preview) * root.queue-progress;
                 clip: true;
@@ -4498,8 +4530,9 @@ component PlayerDetails inherits Rectangle {
                 property <bool> has-preview: Comments.supported && Comments.rows.length > 0;
                 property <length> collapsed: self.has-preview ? 98px : 72px;
                 title: "Comments"; expanded: root.show-comments; show-icon: Comments.supported;
-                height: self.collapsed + root.comments-progress * (84px - self.collapsed + clamp(scroll.height - 164px - queue-card.preview - artist-card.height, 176px, 360px)
-                    + (Comments.attached ? 88px : 0px) + (Comments.viewer.width > 0 ? 188px : 0px));
+                property <length> media-height: (Comments.attached ? 104px : 0px) + (Comments.viewer.width > 0 ? 188px : 0px);
+                height: self.collapsed + root.comments-progress * (84px - self.collapsed + self.media-height
+                    + clamp(root.usable - 164px - queue-card.preview - artist-card.height - self.media-height, 176px, 360px));
                 clip: true;
                 if root.comments-progress == 0 && self.has-preview: Rectangle {
                     property <CommentRow> latest: Comments.rows[0];
@@ -4541,6 +4574,7 @@ component PlayerDetails inherits Rectangle {
             x: 0px; y: scroll.content-y + queue-card.y + 42px;
             width: parent.width; height: queue-card.height - 44px;
         }
+    }
     }
 }
 
@@ -9938,6 +9972,8 @@ export component MainWindow inherits Window {
     changed preview-comments => { if self.preview-comments { Comments.active = true; } }
     changed discussion-expanded => { if self.discussion-expanded && Comments.active { Comments.refresh(); } }
     property <bool> discussion-expanded: App.open-comments && self.preview-comments;
+    property <bool> can-preview-photo: self.discussion-expanded && Comments.attached;
+    changed can-preview-photo => { if !self.can-preview-photo { Comments.preview-open = false; } }
     Timer { running: root.preview-comments && (Comments.busy || Comments.refreshing-authors); interval: 100ms; triggered => { Comments.refresh(); } }
     property <bool> discussion-visible: self.preview-comments || ((App.fullscreen-player ? !self.mobile && App.fullscreen-queue-open : Shell.queue-open) && !Auth.locked);
     changed discussion-visible => { if !self.discussion-visible { Comments.active = false; } }
@@ -10333,7 +10369,8 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape || (root.mobile && event.text == Key.Back) {
-                if App.sheet-artists.length > 0 { App.sheet-artists = []; }
+                if Comments.preview-open { Comments.preview-open = false; }
+                else if App.sheet-artists.length > 0 { App.sheet-artists = []; }
                 else if App.favorite-open { App.favorite-open = false; App.find-favorite("", false); }
                 else if FollowList.open { FollowList.close(); }
                 else if App.queue-context-position >= 0 { App.queue-context-position = -1; }
@@ -11822,6 +11859,11 @@ export component MainWindow inherits Window {
                     AccountButton { label: Language.t(Settings.import-retry ? "Retry" : Settings.import-single ? "Add to Liked Songs" : draft.reviewing ? "Import selected" : "Import"); primary: true; enabled: Settings.import-ready && !Settings.import-saving && Settings.import-selected > 0; clicked => { Settings.confirm-import(); } }
                 }
             }
+        }
+        if root.can-preview-photo && Comments.preview-open: Rectangle {
+            z: 6; background: #000e;
+            Image { source: Comments.preview; image-fit: contain; }
+            TouchArea { clicked => { Comments.preview-open = false; } }
         }
         if App.lyrics-editor-open && !Auth.locked: Rectangle {
             z: 6; background: #00000057; backdrop-blur: 12px;

@@ -40,8 +40,8 @@ export component TransportButton inherits Rectangle {
     private property <float> p: playing ? 1 : 0;
     animate p { duration: 230ms; easing: ease-in-out; }
     animate scale { duration: 150ms; easing: ease-out; }
-    private property <length> icon-size: (dock ? 22px : mini ? 16px : 38.5px) * scale;
-    private property <length> icon-left: (self.width - icon-size) / 2 + (mini ? 0.5px : dock ? 1px : 1.75px) * (1 - p);
+    private property <length> icon-size: (mini ? 16px : self.width * 0.6875) * scale;
+    private property <length> icon-left: (self.width - icon-size) / 2 + (mini ? 0.5px : self.width / 32) * (1 - p);
     // At rest use the single solid triangle and the two identical pause bars.
     // Only the transition needs split contours; their shared edge can show
     // through antialiasing at fractional device scales.
