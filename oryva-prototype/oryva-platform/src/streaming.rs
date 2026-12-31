@@ -1022,6 +1022,10 @@ struct PcmEffectsConfig {
     normalization: Option<u8>,
 }
 
+impl PcmEffectsConfig {
+    fn reverb_active(self) -> bool { self.wet > 0.01 }
+}
+
 /// Per-decoder effect state, never shared across tracks or stereo channels.
 /// An entirely flat, dry signal follows the old PCM path unchanged.
 struct PcmEffects {
@@ -1061,6 +1065,9 @@ impl PcmEffects {
         self.eq.set_enabled(config.gains.iter().any(|gain| *gain != 0.0));
         self.eq.set_gains(config.gains);
         self.boost = config.gains.iter().any(|gain| *gain > 0.0);
+        if self.config.reverb_active() && !config.reverb_active() {
+            self.reverb.clear_history();
+        }
         self.reverb.set_mix(config.wet);
         self.config = config;
     }
@@ -1068,7 +1075,7 @@ impl PcmEffects {
     fn process(&mut self, samples: &mut [f32], channels: usize) {
         let mix = self.config;
         if !(channels == 1 || channels == 2) ||
-            (!self.eq.is_active() && mix.wet <= 0.01 && mix.normalization.is_none() && !mix.mono && mix.balance == 0.) { return; }
+            (!self.eq.is_active() && !mix.reverb_active() && mix.normalization.is_none() && !mix.mono && mix.balance == 0.) { return; }
         let mut step = 0.;
         if let Some(level) = mix.normalization && !samples.is_empty() {
             // Running track RMS, gated below -60 dBFS. Never scan ahead or amplify silence.
@@ -1102,7 +1109,7 @@ impl PcmEffects {
             } else {
                 l = self.eq.process_mono(l); r = l;
             }
-            if self.config.wet > 0.01 {
+            if mix.reverb_active() {
                 let (wet_l, wet_r) = self.reverb.process_frame(l, r);
                 l += wet_l; r += wet_r;
             }
@@ -1847,6 +1854,22 @@ mod tests {
                 if level == 2 { assert!((f32::from(output) / f32::from(previous) - 1.4125).abs() < 0.01); }
                 previous = output;
             }
+        }
+    }
+
+    #[test]
+    fn bypass_discards_the_reverb_tail_but_adjusting_the_mix_keeps_it() {
+        for wet in [0., 0.01, 0.3] {
+            let mut effects = PcmEffects::new(48000.);
+            let active = PcmEffectsConfig { wet: 0.6, ..Default::default() };
+            effects.configure(active);
+            effects.process(&mut [0.8, 0.8], 2);
+            effects.configure(PcmEffectsConfig { wet, ..active });
+            effects.process(&mut [0.; 256], 2);
+            effects.configure(active);
+            let mut silence = vec![0.; 8192];
+            effects.process(&mut silence, 2);
+            assert_eq!(silence.iter().any(|s| s.abs() > 0.00001), wet > 0.01);
         }
     }
 

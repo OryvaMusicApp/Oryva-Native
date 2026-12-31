@@ -85,6 +85,24 @@ impl Reverb {
         self.mix_level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.35 };
     }
 
+    /// Discard delayed audio on bypass without reallocating the delay lines.
+    pub fn clear_history(&mut self) {
+        self.delay_l.fill(0.);
+        self.delay_r.fill(0.);
+        self.write_pos_l = 0;
+        self.write_pos_r = 0;
+        for delay in &mut self.comb_delays {
+            delay.fill(0.);
+        }
+        self.comb_write_pos.fill(0);
+        self.damp_l = 0.;
+        self.damp_r = 0.;
+        self.hp_x1_l = 0.;
+        self.hp_x1_r = 0.;
+        self.hp_y1_l = 0.;
+        self.hp_y1_r = 0.;
+    }
+
     fn highpass(input: f32, x1: &mut f32, y1: &mut f32, a: f32) -> f32 {
         // Simple one-pole highpass: y[n] = a * (y[n-1] + x[n] - x[n-1])
         let output = a * (*y1 + input - *x1);
