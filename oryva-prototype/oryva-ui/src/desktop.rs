@@ -7,7 +7,7 @@ use oryva_core::{
     client_track::Track,
     library::{LikedLibrary, LikedSnapshot},
     models::RepeatMode,
-    playback_queue::{ContextUpdate, PlayOptions, PlaybackAction, RefillRequest},
+    playback_queue::{ContextUpdate, PlayOptions, PlaybackAction, RefillRequest, ShuffleOrder},
     player_state::{PlayerEffect, PlayerState, SavedPlayer, Status},
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
 };
@@ -397,6 +397,59 @@ mod synthetic_fixture_tests {
     }
 
     #[test]
+    fn resuming_shuffled_keeps_the_original_order_and_selected_duplicate() {
+        use oryva_core::player_state::DefaultPlaybackContext;
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        desktop.player.preferences.default_playback_context = DefaultPlaybackContext::Resume;
+        let mut first = vibe_song("a", "Artist");
+        first.playlist_item_id = Some("first".into());
+        let mut second = first.clone();
+        second.playlist_item_id = Some("second".into());
+        desktop.play_tracks_at(vec![first.clone(), vibe_song("b", "Artist"), second.clone()], 2, "likes", 5432.);
+        desktop.toggle_shuffle();
+        let bytes = serde_json::to_vec(&desktop.session_snapshot(false)).unwrap();
+        let saved: NativeSession = serde_json::from_slice(&bytes).unwrap();
+        desktop.player = restore_player(saved.player, saved.shuffle_order);
+        assert_eq!(desktop.player.queue().entries().len(), 2);
+        assert_eq!(desktop.player.status, Status::Paused);
+        desktop.toggle_shuffle();
+        let queue = desktop.player.queue();
+        assert_eq!(queue.entries().len(), 3);
+        assert_eq!(queue.entries()[0].as_ref(), &first);
+        assert_eq!(queue.current(), Some(&second));
+        assert_eq!(queue.cursor(), 2);
+        assert_eq!(desktop.player.position_ms, 5432.);
+
+        desktop.toggle_shuffle();
+        desktop.player.preferences.default_playback_context = DefaultPlaybackContext::Empty;
+        let empty = serde_json::to_value(desktop.session_snapshot(false)).unwrap();
+        assert!(empty.get("shuffleOrder").is_none());
+        assert!(empty["queue"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn muted_session_restores_its_own_gain_and_legacy_sessions_keep_the_fallback() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let quiet = 0.1_f32.powi(2);
+        desktop.set_volume(quiet);
+        desktop.toggle_mute();
+        desktop.set_volume(0.);
+        let saved = serde_json::to_vec(&desktop.session_snapshot(false)).unwrap();
+        let muted: NativeSession = serde_json::from_slice(&saved).unwrap();
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        desktop.player = PlayerState::restore(muted.player);
+        assert_eq!(desktop.player.preferences.volume, 0.);
+        desktop.toggle_mute();
+        assert_eq!(desktop.player.preferences.volume, f64::from(quiet));
+        assert!(desktop.player.preferences.last_unmuted_volume.is_none());
+
+        let legacy: NativeSession = serde_json::from_str(r#"{"volume":0}"#).unwrap();
+        desktop.player = PlayerState::restore(legacy.player);
+        desktop.toggle_mute();
+        assert_eq!(desktop.player.preferences.volume, f64::from(0.7_f32 * 0.7));
+    }
+
+    #[test]
     fn background_session_writer_preserves_account_and_order() {
         let directory = std::env::temp_dir().join(format!("oryva-session-test-{:016x}", fastrand::u64(..)));
         std::fs::create_dir_all(&directory).unwrap();
@@ -605,7 +658,6 @@ pub struct Desktop {
     failed_load: Option<u64>,
     range_recovery: Option<RangeRecovery>,
     pub(crate) playback_diagnostics: PlaybackDiagnostics,
-    last_unmuted_volume: Option<f32>,
     pub sidebar_expanded: bool,
     pub liked_view: i32,
     indices: HashMap<String, usize>,
@@ -645,6 +697,8 @@ struct SessionSnapshot {
     playback_context_cover: Option<String>,
     repeat: RepeatMode,
     shuffle: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shuffle_order: Option<ShuffleOrder>,
     sidebar_expanded: bool,
     liked_view: i32,
     vibe_memory: Arc<crate::vibe_session::Memory>,
@@ -856,9 +910,7 @@ impl AccountPlayer {
         let saved = storage.load(SnapshotKey::AccountPlayer { owner })?;
         let (player, sidebar_expanded, liked_view, vibe_memory) = if let Some(snapshot) = &saved {
             let stored: NativeSession = serde_json::from_slice(&snapshot.bytes)?;
-            let mut player = PlayerState::restore(stored.player);
-            crate::local_media::discard_missing(&mut player);
-            Desktop::prune_recommendations(&mut player, true);
+            let player = restore_player(stored.player, stored.shuffle_order);
             (player, stored.sidebar_expanded, stored.liked_view.clamp(0, 1),
                 Arc::new(crate::vibe_session::Memory::restore(stored.vibe_memory)))
         } else {
@@ -877,7 +929,7 @@ impl Desktop {
     ) -> Result<Self, Box<dyn Error>> {
         if !fixture {
             return Ok(Self {
-                last_unmuted_volume: None, output_monitor: Default::default(), reopen_output: false,
+                output_monitor: Default::default(), reopen_output: false,
                 output_retried: false,
                 source_retry_new_history: None,
                 switching_stream: false, switch_backup: None, queued_variant: None,
@@ -926,9 +978,7 @@ impl Desktop {
             sidebar_expanded = stored.sidebar_expanded;
             liked_view = stored.liked_view.clamp(0, 1);
             vibe_memory = Arc::new(crate::vibe_session::Memory::restore(stored.vibe_memory));
-            player = PlayerState::restore(stored.player);
-            crate::local_media::discard_missing(&mut player);
-            Self::prune_recommendations(&mut player, true);
+            player = restore_player(stored.player, stored.shuffle_order);
             if catalog.is_none() && player.queue().current().is_some_and(|track| !track.id.starts_with("local:") && !indices.contains_key(&track.id)) {
                 let _ = player.stop_and_clear();
             }
@@ -951,7 +1001,6 @@ impl Desktop {
             failed_load: None,
             range_recovery: None,
             playback_diagnostics: Default::default(),
-            last_unmuted_volume: None,
             player,
             catalog,
             audio_cache: None,
@@ -1008,6 +1057,7 @@ impl Desktop {
             playback_context_cover: queue.playback_context_cover.map(str::to_owned),
             repeat: queue.repeat,
             shuffle: queue.shuffle,
+            shuffle_order: if resume { self.player.queue().shuffle_order() } else { None },
             sidebar_expanded: expanded,
             liked_view: self.liked_view,
             vibe_memory: self.vibe_memory.clone(),
@@ -1046,7 +1096,6 @@ impl Desktop {
         self.session_storage = Some(prepared.writer);
         self.player_owner = Some(owner);
         self.playback_diagnostics = Default::default();
-        self.last_unmuted_volume = None;
         Ok(true)
     }
 
@@ -1065,7 +1114,6 @@ impl Desktop {
         self.clear_playback();
         self.vibe_memory = Arc::default();
         self.player = PlayerState::default();
-        self.last_unmuted_volume = None;
         self.sidebar_expanded = false;
         self.liked_view = 1;
         saved
@@ -1401,10 +1449,14 @@ impl Desktop {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        self.player.preferences.volume = f64::from(volume.clamp(0.0, 1.0));
-        if self.player.preferences.volume > 0.0 {
-            self.last_unmuted_volume = Some(self.player.preferences.volume as f32);
+        let volume = volume.clamp(0.0, 1.0);
+        let prefs = &mut self.player.preferences;
+        if volume > 0.0 {
+            prefs.last_unmuted_volume = None;
+        } else if prefs.volume > 0.0 {
+            prefs.last_unmuted_volume = Some(prefs.volume as f32);
         }
+        prefs.volume = f64::from(volume);
         if let Some(audio) = &self.audio {
             audio.set_volume(volume);
         }
@@ -1413,12 +1465,12 @@ impl Desktop {
     }
 
     pub fn toggle_mute(&mut self) {
-        let current = self.player.preferences.volume as f32;
-        if current > 0.0 {
-            self.last_unmuted_volume = Some(current);
+        if self.player.preferences.volume > 0.0 {
             self.set_volume(0.0);
         } else {
-            self.set_volume(self.last_unmuted_volume.unwrap_or(0.7 * 0.7));
+            let gain = self.player.preferences.last_unmuted_volume
+                .filter(|&v| v > 0.0 && v <= 1.0).unwrap_or(0.7 * 0.7);
+            self.set_volume(gain);
         }
     }
 
@@ -2967,10 +3019,26 @@ pub(crate) fn profile_dir() -> Result<PathBuf, Box<dyn Error>> {
 struct NativeSession {
     #[serde(flatten)]
     player: SavedPlayer,
+    shuffle_order: Option<ShuffleOrder>,
     #[serde(default)]
     sidebar_expanded: bool,
     #[serde(default)]
     liked_view: i32,
     #[serde(default)]
     vibe_memory: crate::vibe_session::SavedMemory,
+}
+
+fn restore_player(saved: SavedPlayer, order: Option<ShuffleOrder>) -> PlayerState {
+    let mut player = PlayerState::restore(saved);
+    if player.preferences.default_playback_context == oryva_core::player_state::DefaultPlaybackContext::Resume
+        && let Some(order) = order
+    {
+        let _ = player.edit_queue(0., |queue| {
+            queue.restore_shuffle_order(order);
+            PlaybackAction::Unchanged
+        });
+    }
+    crate::local_media::discard_missing(&mut player);
+    Desktop::prune_recommendations(&mut player, true);
+    player
 }

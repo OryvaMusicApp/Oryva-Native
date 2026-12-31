@@ -28,7 +28,7 @@ pub struct Lyrics { pub lines: Vec<LyricLine>, pub synced: bool }
 impl Lyrics {
     /// Parse custom or embedded text without contacting a provider.
     pub fn from_text(content: &str) -> Self {
-        let lines = parse_lrc(content);
+        let lines = if looks_like_lrc(content) { parse_lrc(content) } else { Vec::new() };
         if lines.is_empty() {
             Self { lines: plain(content), synced: false }
         } else {
@@ -81,13 +81,27 @@ fn line_cue(line: &str) -> Option<(u64, &str)> {
     Some((cue_ms(tag)?, tail.trim_start()))
 }
 
-/// Format indicator used by the editor. Metadata is counted like other untimed lines.
+/// Use the same format decision in the editor and player. A short LRC file
+/// can have more metadata headers than timed lines.
 pub fn looks_like_lrc(content: &str) -> bool {
     let (mut timed, mut untimed) = (0, 0);
+    let mut has_text = false;
     for line in content.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if line_cue(line).is_some() { timed += 1; } else { untimed += 1; }
+        if let Some((first, mut rest)) = line_cue(line) {
+            timed += 1;
+            if !has_text {
+                while let Some((_, tail)) = line_cue(rest) { rest = tail; }
+                has_text = !rest.is_empty() && (!rest.contains('>') || !strip_word_cues(rest, first).0.is_empty());
+            }
+            continue;
+        }
+        // Editors can add their own [key:value] headers, e.g. [tool:...].
+        let header = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.split_once(':'))
+            .is_some_and(|(key, _)| !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphabetic()));
+        if !header { untimed += 1; }
     }
-    timed >= untimed.max(1)
+    has_text && timed >= untimed && (timed > 1 || untimed == 0)
 }
 
 pub fn parse_lrc(content: &str) -> Vec<LyricLine> {
@@ -324,6 +338,24 @@ mod tests {
         let lines = parse_lrc("[ar:Artist]\n[offset:-250]\n[00:02.5][00:01.50] line\n[00:99.1]bad\n[00:00.01] first");
         assert_eq!(lines.iter().map(|l| l.at_ms).collect::<Vec<_>>(), [Some(0),Some(1250),Some(2250)]);
         assert_eq!(lines[0].text, "first");
+    }
+
+    #[test]
+    fn custom_plain_text_keeps_isolated_timestamp_lines() {
+        let short = "Heading\n[00:01] Cue";
+        assert_eq!(Lyrics::from_text(short).lines, plain(short));
+        let text = "Heading\n[00:01] Cue\nNote";
+        assert!(!looks_like_lrc(text));
+        let lyrics = Lyrics::from_text(text);
+        assert!(!lyrics.synced);
+        assert_eq!(lyrics.lines, plain(text));
+        assert!(!looks_like_lrc("[00:01][00:02]\n[00:03]<00:04>\nNote"));
+
+        let lrc = "[id:123]\n[tool:Editor]\n[OFFSET:100]\n[00:01] Cue";
+        assert!(looks_like_lrc(lrc));
+        let lyrics = Lyrics::from_text(lrc);
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].at_ms, Some(1100));
     }
 
     #[test]

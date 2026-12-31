@@ -27,7 +27,7 @@ use oryva_audio::{Equalizer, Limiter, Reverb, normalize_eq_gains, RateConfig, Ra
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track as AudioTrack};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -183,6 +183,15 @@ fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
     })
 }
 
+/// Import and playback must agree on both the codec registry and the track.
+pub(crate) fn decodable_track(tracks: &[AudioTrack]) -> Option<(&AudioTrack, Box<dyn Decoder>)> {
+    tracks.iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .find_map(|track| {
+            codecs().make(&track.codec_params, &DecoderOptions::default())
+                .ok().map(|decoder| (track, decoder))
+        })
+}
+
 // Symphonia 0.5 can panic on a truncated WebM seek table. Discard the
 // parser on unwind; never continue reading from its partially updated state.
 fn guard_audio_reader<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -215,11 +224,7 @@ fn probe_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> 
     let format = symphonia::default::get_probe()
         .format(&hint, stream, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
         .map_err(|error| format!("probe audio: {error}"))?.format;
-    let (track, decoder) = format.tracks().iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-        .find_map(|track| {
-            codecs().make(&track.codec_params, &DecoderOptions::default())
-                .ok().map(|decoder| (track, decoder))
-        }).ok_or("no supported audio track")?;
+    let (track, decoder) = decodable_track(format.tracks()).ok_or("no supported audio track")?;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
     if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
     let channels = channel_count(&track.codec_params).unwrap_or(2) as usize;
@@ -1017,6 +1022,10 @@ struct PcmEffectsConfig {
     normalization: Option<u8>,
 }
 
+impl PcmEffectsConfig {
+    fn reverb_active(self) -> bool { self.wet > 0.01 }
+}
+
 /// Per-decoder effect state, never shared across tracks or stereo channels.
 /// An entirely flat, dry signal follows the old PCM path unchanged.
 struct PcmEffects {
@@ -1056,6 +1065,9 @@ impl PcmEffects {
         self.eq.set_enabled(config.gains.iter().any(|gain| *gain != 0.0));
         self.eq.set_gains(config.gains);
         self.boost = config.gains.iter().any(|gain| *gain > 0.0);
+        if self.config.reverb_active() && !config.reverb_active() {
+            self.reverb.clear_history();
+        }
         self.reverb.set_mix(config.wet);
         self.config = config;
     }
@@ -1063,7 +1075,7 @@ impl PcmEffects {
     fn process(&mut self, samples: &mut [f32], channels: usize) {
         let mix = self.config;
         if !(channels == 1 || channels == 2) ||
-            (!self.eq.is_active() && mix.wet <= 0.01 && mix.normalization.is_none() && !mix.mono && mix.balance == 0.) { return; }
+            (!self.eq.is_active() && !mix.reverb_active() && mix.normalization.is_none() && !mix.mono && mix.balance == 0.) { return; }
         let mut step = 0.;
         if let Some(level) = mix.normalization && !samples.is_empty() {
             // Running track RMS, gated below -60 dBFS. Never scan ahead or amplify silence.
@@ -1097,7 +1109,7 @@ impl PcmEffects {
             } else {
                 l = self.eq.process_mono(l); r = l;
             }
-            if self.config.wet > 0.01 {
+            if mix.reverb_active() {
                 let (wet_l, wet_r) = self.reverb.process_frame(l, r);
                 l += wet_l; r += wet_r;
             }
@@ -1595,13 +1607,31 @@ mod tests {
     }
 
     #[test]
+    fn track_selection_skips_a_stream_the_decoder_cannot_open() {
+        use symphonia::core::{audio::Channels, codecs::{CodecParameters, CODEC_TYPE_PCM_S16LE}};
+        let mut params = CodecParameters::new();
+        params.for_codec(CODEC_TYPE_PCM_S16LE);
+        let first = AudioTrack::new(1, params.clone());
+        params.with_sample_rate(48000).with_channels(Channels::FRONT_LEFT)
+            .with_bits_per_sample(16).with_max_frames_per_packet(1024);
+        let tracks = [first, AudioTrack::new(2, params)];
+        assert_eq!(decodable_track(&tracks).unwrap().0.id, 2);
+    }
+
+    #[test]
     fn native_decoder_accepts_synthetic_ogg_opus() {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode("T2dnUwACAAAAAAAAAAA0F4I/AAAAAIvomloBE09wdXNIZWFkAQI4AYC7AAAAAABPZ2dTAAAAAAAAAAAAADQXgj8BAAAAO2D4bQE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MABPgTAAAAAAAANBeCPwIAAADuSsr3BgMDAwMDA/z//vz//vz//vz//vz//vz//g==").unwrap();
-        let mut file = tempfile::Builder::new().suffix(".ogg").tempfile().unwrap();
-        file.write_all(&bytes).unwrap();
-        file.flush().unwrap();
-        validate_audio_file(file.path()).unwrap();
+        for suffix in [".ogg", ".oga"] {
+            let mut file = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
+            file.write_all(&bytes).unwrap();
+            file.flush().unwrap();
+            validate_audio_file(file.path()).unwrap();
+            let library = tempfile::tempdir().unwrap();
+            let record = crate::local_media::import(library.path(), file.path()).unwrap();
+            let stored = crate::local_media::audio_path(library.path(), &record.track.id).unwrap();
+            validate_audio_file(&stored).unwrap();
+        }
     }
 
 
@@ -1826,6 +1856,22 @@ mod tests {
                 if level == 2 { assert!((f32::from(output) / f32::from(previous) - 1.4125).abs() < 0.01); }
                 previous = output;
             }
+        }
+    }
+
+    #[test]
+    fn bypass_discards_the_reverb_tail_but_adjusting_the_mix_keeps_it() {
+        for wet in [0., 0.01, 0.3] {
+            let mut effects = PcmEffects::new(48000.);
+            let active = PcmEffectsConfig { wet: 0.6, ..Default::default() };
+            effects.configure(active);
+            effects.process(&mut [0.8, 0.8], 2);
+            effects.configure(PcmEffectsConfig { wet, ..active });
+            effects.process(&mut [0.; 256], 2);
+            effects.configure(active);
+            let mut silence = vec![0.; 8192];
+            effects.process(&mut silence, 2);
+            assert_eq!(silence.iter().any(|s| s.abs() > 0.00001), wet > 0.01);
         }
     }
 

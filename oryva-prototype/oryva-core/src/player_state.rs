@@ -135,6 +135,8 @@ pub struct Preferences {
     pub download_likes: bool,
     pub download_limit_gb: u8,
     pub volume: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_unmuted_volume: Option<f32>,
     pub volume_shortcut_step: u8,
     pub volume_shortcut_repeats: bool,
     pub main_shortcuts: std::collections::BTreeMap<String, ShortcutBinding>,
@@ -211,6 +213,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             volume: 1.0,
+            last_unmuted_volume: None,
             volume_shortcut_step: 5,
             volume_shortcut_repeats: true,
             main_shortcuts: Default::default(),
