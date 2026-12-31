@@ -820,6 +820,40 @@ component CoverArt inherits Rectangle {
     }
 }
 
+component PlayerCover inherits CoverArt {
+    in property <bool> sliding;
+    in property <bool> skip-fade;
+    private property <bool> manual;
+    private property <float> mix: App.crossfade-progress;
+    animate mix { duration: App.crossfade-progress == 0 ? 0ms : 250ms; easing: linear; }
+    private property <float> previous: manual ? 1 : 0;
+    animate previous { duration: root.manual ? 0ms : 340ms; easing: ease-in-out; }
+    cover-slot: root.track-index < 0 ? 0 : App.upcoming-cover > 0 && !App.reduced-motion && !root.sliding
+        ? App.upcoming-cover : App.track-cover-slots[root.track-index];
+    out property <bool> showing-previous: !App.reduced-motion && !self.sliding && !self.skip-fade
+        && self.track-index >= 0 && App.outgoing-cover > 0 && App.outgoing-cover != self.cover-slot
+        && (self.previous > 0 || self.mix < 1);
+    changed track-index => {
+        self.manual = self.track-index >= 0 && !self.sliding && !self.skip-fade && !App.reduced-motion
+            && App.outgoing-cover > 0 && App.outgoing-cover != self.cover-slot && App.crossfade-progress == 1;
+        release-art.frames = 0;
+    }
+    release-art := Timer {
+        running: root.manual; interval: 16ms;
+        property <int> frames;
+        triggered => {
+            if root.missing && root.cover-slot > 0 && self.frames < 45 { self.frames += 1; }
+            else { root.manual = false; }
+        }
+    }
+    if root.showing-previous: Image {
+        width: root.width; height: root.height; image-fit: cover;
+        source: App.cover-for(App.outgoing-cover, root.decode-size, root.decode-radius, false,
+            App.cover-epochs[App.outgoing-cover], App.cover-retry-epoch);
+        opacity: max(root.previous, 1 - root.mix);
+    }
+}
+
 component CoverScrollBlur inherits Rectangle {
     in property <float> progress;
     visible: Shell.mobile && !App.reduced-motion && self.progress > 0;
@@ -4725,9 +4759,8 @@ component FullscreenPlayer inherits Rectangle {
     private property <QueueRow> swipe-row;
     private property <int> swipe-from: -1;
     private property <bool> previewing: self.slide-side != 0;
-    out property <bool> show-outgoing: !art.missing && App.outgoing-cover > 0
-        && art.cover-slot == App.outgoing-cover && App.now-index >= 0
-        && art.cover-slot != App.track-cover-slots[App.now-index];
+    private property <bool> swiped;
+    out property <bool> show-outgoing: art.showing-previous;
     private property <length> drag-x: self.slide-side == 0 ? self.finger-x : -self.slide-side * self.cover-step;
     animate drag-x { duration: App.reduced-motion || (root.slide-side == 0 && !root.returning) ? 0ms : 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     private property <bool> returning;
@@ -4747,6 +4780,7 @@ component FullscreenPlayer inherits Rectangle {
     changed playing-index => {
         if player-actions.is-open { player-actions.close(); }
         self.lyrics-mounted = self.reading;
+        self.swiped = self.previewing && self.playing-index == self.swipe-row.index;
         self.reset-art();
     }
     changed cursor => {
@@ -4974,7 +5008,9 @@ component FullscreenPlayer inherits Rectangle {
                 radius: neighbor.wide-swipe ? 0px : 16px; background: #0003; show-missing-icon: true;
             }
         }
-        art := CoverArt {
+        art := PlayerCover {
+            sliding: root.previewing || root.drag-x != 0px;
+            skip-fade: root.swiped && App.crossfade-progress == 1;
             x: root.wide-art ? 0px : root.drag-x + (root.cover-size - self.width) / 2;
             property <int> target: App.queue-position + (root.drag-x < 0px ? 1 : -1);
             opacity: root.wide-art && !App.reduced-motion && App.queue-position >= 0
@@ -9596,8 +9632,9 @@ component MobileMiniPlayer inherits Rectangle {
             property <bool> valid: self.pos >= 0 && self.pos < root.queue-model.length;
             visible: side == 0 || (self.valid && info.shift * side < 0px);
             x: info.shift + side * info.stride; width: info.width; clip: true;
-            CoverArt {
+            PlayerCover {
                 x: 0px; width: 40px; height: 40px; radius: 6px;
+                sliding: side != 0 || info.shift != 0px || reset-frame.running;
                 track-index: side == 0 ? App.now-index : line.valid ? root.queue-model[line.pos].index : -1;
             }
             VerticalLayout {
@@ -9704,7 +9741,7 @@ component OryvaMiniPlayer inherits Rectangle {
             }
         }
     }
-    CoverArt {
+    PlayerCover {
         x: 18px; y: 13.5px; width: 38px; height: 38px;
         radius: 8px; track-index: App.now-index;
         MiniButton {
@@ -10268,7 +10305,7 @@ export component MainWindow inherits Window {
     }
     animate queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     callback drag-window(bool);
-    out property <float> theme-progress: reveal.progress;
+    out property <bool> theme-intermediate-frame;
     function finish-theme() {
         Settings.revealing = false;
         Settings.next-theme = @image-url("");
@@ -12599,6 +12636,9 @@ export component MainWindow inherits Window {
         property <float> dx: max(cx, self.width - cx) / 1px;
         property <float> dy: max(cy, self.height - cy) / 1px;
         property <float> progress: 0;
+        changed progress => {
+            if self.progress > 0 && self.progress < 1 { root.theme-intermediate-frame = true; }
+        }
         property <length> radius: progress * sqrt(dx * dx + dy * dy) * 1px;
         states [
             expanding when self.started: {
@@ -12609,7 +12649,7 @@ export component MainWindow inherits Window {
         property <bool> started: false;
         Timer {
             running: reveal.visible && !reveal.started; interval: 16ms;
-            triggered => { reveal.started = true; }
+            triggered => { root.theme-intermediate-frame = false; reveal.started = true; }
         }
         Timer {
             running: reveal.started; interval: 650ms;

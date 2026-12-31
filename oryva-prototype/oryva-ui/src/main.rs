@@ -2340,7 +2340,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
     if upcoming.is_some() {
         app.set_outgoing_cover(index.and_then(|i| state.track_cover_slots.row_data(i)).unwrap_or(0));
     } else if artwork_changed {
-        let slot = state.shown_index.filter(|_| index.is_some() && (player.fullscreen || fade.is_some()))
+        let slot = state.shown_index.filter(|_| index.is_some() && !app.get_reduced_motion())
             .and_then(|i| state.track_cover_slots.row_data(i));
         app.set_outgoing_cover(slot.unwrap_or(0));
     }

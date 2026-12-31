@@ -85,7 +85,6 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let mut global_wait = None;
     let mut entrance_frame = None;
     let mut reveal_wait = None;
-    let mut intermediate_frame = false;
     let mut popup_phase = 0;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
@@ -93,8 +92,6 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<crate::Settings>();
         if settings.get_revealing() {
-            let progress = ui.get_theme_progress();
-            intermediate_frame |= progress > 0. && progress < 1.;
             let started = reveal_wait.get_or_insert_with(Instant::now);
             assert!(started.elapsed() < Duration::from_secs(5), "theme reveal stuck at step {step}");
             return;
@@ -164,7 +161,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             }
             5 => {
                 if !app.get_reduced_motion() {
-                    assert!(intermediate_frame, "theme switched without a circular transition");
+                    assert!(ui.get_theme_intermediate_frame(), "theme switched without a circular transition");
                 }
                 #[cfg(any(target_os = "linux", windows))]
                 {
@@ -4026,6 +4023,21 @@ mod menu_tests {
         settings.set_classic_cover(false);
         sample(0);
         assert_eq!(sample(480), before);
+        // A ready replacement must blend even when no audio crossfade is active.
+        app.set_outgoing_cover(1);
+        app.set_now_index(2);
+        sample(0);
+        sample(20);
+        let middle = sample(170);
+        let end = sample(200);
+        assert!(before[0] < middle[0] && middle[0] < end[0], "{before:?} {middle:?} {end:?}");
+        assert!(!ui.get_fullscreen_outgoing());
+        app.set_outgoing_cover(2);
+        app.set_upcoming_cover(1);
+        app.set_crossfade_progress(0.5);
+        sample(0);
+        let mixed = sample(280);
+        assert!(before[0] < mixed[0] && mixed[0] < end[0], "{mixed:?}");
         ui.hide().unwrap();
     }
 
