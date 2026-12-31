@@ -232,7 +232,6 @@ export component LibraryPopup inherits PopupWindow {
             opacity: panel.opacity;
         }
         panel := MenuSurface {
-            visible: !root.hide-for-snapshot;
             property <bool> entered;
             property <bool> closing;
             property <duration> close-duration: root.dropdown ? 130ms : 200ms;
@@ -256,7 +255,7 @@ export component LibraryPopup inherits PopupWindow {
             border-width: root.borderless || root.player-menu ? 0px : 1px;
             background: root.borderless || root.player-menu ? transparent : root.dropdown ? Theme.elevated.with-alpha(0.94) : Theme.canvas.with-alpha(0.52);
             backdrop-blur: root.borderless || root.player-menu ? 0px : 12px;
-            opacity: clamp(self.progress * 6, 0, 1);
+            opacity: root.hide-for-snapshot ? 0 : clamp(self.progress * 6, 0, 1);
             if root.borderless: Rectangle {
                 border-radius: panel.border-radius;
                 background: Theme.elevated.with-alpha(0.68);

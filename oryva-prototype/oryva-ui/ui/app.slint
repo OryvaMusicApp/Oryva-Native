@@ -12636,9 +12636,6 @@ export component MainWindow inherits Window {
         property <float> dx: max(cx, self.width - cx) / 1px;
         property <float> dy: max(cy, self.height - cy) / 1px;
         property <float> progress: 0;
-        changed progress => {
-            if self.progress > 0 && self.progress < 1 { root.theme-intermediate-frame = true; }
-        }
         property <length> radius: progress * sqrt(dx * dx + dy * dy) * 1px;
         states [
             expanding when self.started: {
@@ -12650,6 +12647,14 @@ export component MainWindow inherits Window {
         Timer {
             running: reveal.visible && !reveal.started; interval: 16ms;
             triggered => { root.theme-intermediate-frame = false; reveal.started = true; }
+        }
+        Timer {
+            running: reveal.started && !root.theme-intermediate-frame; interval: 16ms;
+            triggered => {
+                if reveal.progress > 0 && reveal.progress < 1 {
+                    root.theme-intermediate-frame = true;
+                }
+            }
         }
         Timer {
             running: reveal.started; interval: 650ms;

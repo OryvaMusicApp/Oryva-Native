@@ -178,6 +178,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 }
                 if popup_phase == 2 {
                     window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                    assert!(shell.get_settings_open(), "Escape should close only the theme menu");
                     popup_phase = 3;
                     return;
                 }
@@ -185,6 +186,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 #[cfg(any(target_os = "linux", windows))]
                 {
                     click(window, left + 222.0, top + 34.0);
+                    assert!(settings.get_query().is_empty(), "theme menu blocked the search clear button");
                     window.dispatch_event(WindowEvent::KeyPressed { text: "Minimize to tray".into() });
                     assert_eq!(settings.get_page(), crate::SettingsPage::Playback);
                     assert!(!settings.get_tray_available());
