@@ -2413,7 +2413,7 @@ component HistoryPage inherits Rectangle {
             }
             if App.history-error != "": Text {
                 height: 42px; horizontal-alignment: center; vertical-alignment: bottom;
-                text: App.history-error; color: Theme.tertiary; font-size: 13px; wrap: word-wrap;
+                text: Language.t(App.history-error); color: Theme.tertiary; font-size: 13px; wrap: word-wrap;
             }
             if App.history-more || App.history-error != "": HorizontalLayout {
                 padding-top: 18px; alignment: center;
@@ -2721,7 +2721,7 @@ component LibraryPage inherits Rectangle {
         if !root.empty && (App.likes-error != "" || (App.likes-ready && App.visible-liked-count == 0)): HorizontalLayout {
             height: 34px; alignment: center; spacing: 8px;
             Text {
-                text: App.likes-error != "" ? App.likes-error
+                text: App.likes-error != "" ? Language.t(App.likes-error)
                     : App.liked-query != "" ? Language.format("No tracks match “{query}”", App.liked-query) : Language.t("No results found");
                 overflow: elide;
                 color: Theme.secondary; vertical-alignment: center;
@@ -2949,7 +2949,7 @@ component LyricsTiming inherits Rectangle {
     timing-slider := Slider {
         x: 6px; y: 22px; width: parent.width - 12px; height: 37px;
         opacity: 0; minimum: -2000; maximum: 2000; step: 50; value: root.offset;
-        accessible-label: "Lyrics offset";
+        accessible-label: Language.t("Lyrics offset");
         released(value) => {
             App.set-lyrics-offset-value(round(value / 50) * 50);
             self.value = App.lyrics-offset;
@@ -3015,7 +3015,8 @@ component LyricsPanel inherits Rectangle {
     property <length> lines-top: drawer ? 0px : root.header-height + (App.lyrics-synced ? 96px : 0px) + (App.lyrics-timing-error == "" ? 0px : 22px);
     if !root.drawer && App.lyrics-lines.length > 0: Text {
         x: 6px; y: 0px; width: parent.width - (App.lyrics-can-edit ? 116px : 12px); height: 28px;
-        text: App.lyrics-source; overflow: elide; vertical-alignment: center;
+        text: App.lyrics-provider == "" ? "" : (App.lyrics-provider == "My lyrics" ? Language.t("Your lyrics") : App.lyrics-provider)
+            + " · " + Language.t(App.lyrics-synced ? "Synced lyrics" : "Plain lyrics"); overflow: elide; vertical-alignment: center;
         color: Theme.secondary; font-size: 11px;
     }
     if !root.drawer && App.lyrics-can-edit: AccountButton {
@@ -3027,7 +3028,7 @@ component LyricsPanel inherits Rectangle {
     }
     if !root.drawer && App.lyrics-timing-error != "": Text {
         x: 6px; y: root.lines-top - 22px; width: parent.width - 12px; height: 22px;
-        text: App.lyrics-timing-error; color: #f19d9d; font-size: 11px; overflow: elide;
+        text: Language.t(App.lyrics-timing-error); color: #f19d9d; font-size: 11px; overflow: elide;
     }
     lines := ListView {
         vertical-scrollbar-policy: Shell.scrollbars;
@@ -3057,7 +3058,7 @@ component LyricsPanel inherits Rectangle {
         }
     }
     if App.lyrics-lines.length == 0 && !App.lyrics-pending: Text {
-        x: 8px; y: root.header-height; width: parent.width - 16px; height: parent.height - self.y; text: App.lyrics-status;
+        x: 8px; y: root.header-height; width: parent.width - 16px; height: parent.height - self.y; text: Language.t(App.lyrics-status);
         color: Theme.tertiary; font-size: 13px; wrap: word-wrap;
         horizontal-alignment: center; vertical-alignment: center;
     }
@@ -3113,7 +3114,7 @@ component LyricsEditor inherits Rectangle {
                 selection-background-color: Theme.foreground.transparentize(0.75);
                 selection-foreground-color: Theme.foreground;
                 text <=> App.lyrics-editor-text; read-only: !App.lyrics-editor-ready;
-                accessible-label: "Your lyrics"; accessible-placeholder-text: root.sample;
+                accessible-label: Language.t("Your lyrics"); accessible-placeholder-text: root.sample;
                 key-pressed(event) => {
                     if event.text == Key.Escape { root.dismiss(); return accept; }
                     return reject;
@@ -3139,7 +3140,7 @@ component LyricsEditor inherits Rectangle {
     }
     if App.lyrics-editor-error != "": Text {
         x: 20px; y: editor-frame.y + editor-frame.height + 5px; width: parent.width - 40px; height: 18px;
-        text: App.lyrics-editor-error; color: #f19d9d; font-size: 12px; overflow: elide;
+        text: Language.t(App.lyrics-editor-error); color: #f19d9d; font-size: 12px; overflow: elide;
     }
     HorizontalLayout {
         x: 20px; y: editor-frame.y + editor-frame.height + 14px + (App.lyrics-editor-error != "" ? 22px : 0px);
@@ -3164,8 +3165,9 @@ component LyricsEditor inherits Rectangle {
     }
 }
 
-export struct CommentRow { id: string, author: string, initial: string, date: string, relative: string, avatar: int, body: string, mine: bool, photo: bool }
+export struct CommentRow { id: string, author: string, initial: string, date: string, relative: string, avatar: int, body: string, mine: bool, photo: bool, attachment: image, fetched: bool }
 export global Comments {
+    in property <bool> uploading;
     in property <bool> refreshing-authors;
     in property <bool> supported;
     in-out property <bool> active;
@@ -3181,7 +3183,6 @@ export global Comments {
     callback post(string);
     callback remove(string);
     in property <image> preview;
-    in-out property <bool> preview-open;
     in-out property <bool> exact-dates;
     callback update-dates();
     in-out property <image> viewer;
@@ -3306,10 +3307,27 @@ component DiscussionPanel inherits VerticalLayout {
                             }
                         }
                     }
-                    Text { text: item.body; wrap: word-wrap; font-size: 14px; color: Theme.foreground; }
-                    if item.photo: Button {
-                        text: Language.t("Open photo"); enabled: !Comments.busy;
-                        clicked => { Comments.photo(item.id); }
+                    if item.body != "": Text { text: item.body; wrap: word-wrap; font-size: 14px; color: Theme.foreground; }
+                    if item.photo: Rectangle {
+                        height: min(128px, self.width);
+                        Rectangle {
+                            x: 0px; width: parent.height; border-radius: 12px; clip: true;
+                            background: Theme.elevated;
+                            if item.attachment.width > 0: Image {
+                                source: item.attachment; image-fit: cover;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    accessible-role: button; accessible-label: Language.t("Open photo");
+                                    accessible-action-default => { Comments.viewer = item.attachment; }
+                                    clicked => { Comments.viewer = item.attachment; }
+                                }
+                            }
+                            if !item.fetched: OrbitDots { width: 26px; accessible-role: text; accessible-label: Language.t("Loading…"); }
+                            if item.fetched && item.attachment.width == 0: Button {
+                                text: Language.t("Retry"); enabled: !Comments.busy;
+                                clicked => { Comments.photo(item.id); }
+                            }
+                        }
                     }
                 }
                 if item.mine && Comments.confirm == item.id: ChromeButton {
@@ -3334,24 +3352,23 @@ component DiscussionPanel inherits VerticalLayout {
         text: Language.t(Comments.error != "" ? "Retry" : "Load older comments");
         clicked => { Comments.load(); }
     }
-    if Comments.viewer.width > 0: Rectangle {
-        height: 180px;
-        Image { source: Comments.viewer; image-fit: contain; }
-        TouchArea { clicked => { Comments.viewer = @image-url(""); } }
-    }
-    if Comments.attached && !root.embedded: Image { height: 80px; source: Comments.preview; image-fit: contain; }
-    if Comments.attached && root.embedded: Rectangle {
-        height: 96px;
+    if Comments.attached: Rectangle {
+        height: root.embedded ? 96px : 80px;
         Rectangle {
-            x: 0px; width: 96px; border-radius: 12px; clip: true;
+            x: root.embedded ? 0px : (parent.width - self.width) / 2;
+            width: parent.height; border-radius: 12px; clip: true;
             Image { source: Comments.preview; image-fit: cover; }
+            if Comments.uploading: Rectangle {
+                background: #0007;
+                OrbitDots { width: 30px; dot-color: white; accessible-role: text; accessible-label: Language.t("Loading…"); }
+            }
             TouchArea {
                 accessible-role: button; accessible-label: Language.t("Open photo");
-                accessible-action-default => { Comments.preview-open = true; }
-                clicked => { Comments.preview-open = true; }
+                accessible-action-default => { Comments.viewer = Comments.preview; }
+                clicked => { Comments.viewer = Comments.preview; }
             }
         }
-        ChromeButton {
+        if root.embedded && !Comments.uploading: ChromeButton {
             x: 60px; y: 0px; width: 40px; height: 40px; plate-inset: 6px; radius: 14px;
             icon: @image-url("icons/close.svg"); icon-size: 15px; tint: #fff; idle-icon-opacity: 1;
             rest: #000a; hover-background: #000c; label: Language.t("Cancel");
@@ -3738,7 +3755,7 @@ component FullscreenLyrics inherits Rectangle {
         }
     }
     resume := Timer {
-        interval: 6000ms; running: false;
+        interval: 5000ms; running: false;
         triggered => { root.manual = false; lines.content-y = -root.follow; self.stop(); }
     }
     lines := Flickable {
@@ -3749,7 +3766,7 @@ component FullscreenLyrics inherits Rectangle {
         animate top-fade, bottom-fade { duration: 300ms; easing: ease-out; }
         flicked => {
             root.manual = true;
-            if App.lyrics-synced || !Shell.mobile { resume.restart(); }
+            if App.lyrics-synced { resume.restart(); }
         }
         words := VerticalLayout {
             x: 24px; y: Shell.mobile ? 8px : 32px; width: root.width - 48px;
@@ -3770,8 +3787,8 @@ component FullscreenLyrics inherits Rectangle {
                 measure := KaraokeText {
                     visible: false; font-size: lyric.font-size; text: verse.flow ? line.text : "";
                 }
-                property <float> elapsed: flow && !App.player-loading && (current || i == root.active + 1)
-                    ? App.paint-progress * App.duration-seconds * 1000 + 150 - App.lyrics-sync-offset - line.timestamp-ms : -1;
+                property <float> elapsed: flow && !App.player-loading && current
+                    ? App.paint-progress * App.duration-seconds * 1000 + 115 - App.lyrics-sync-offset - line.timestamp-ms : -1;
                 property <bool> sweeping: flow && elapsed >= 0 && elapsed < line.words[line.words.length - 1].end;
                 property <bool> completed: flow && current && elapsed >= 0 && !sweeping;
                 property <FlowFrame> frame: sweeping ? App.flow-frame(line, elapsed)
@@ -3818,7 +3835,7 @@ component FullscreenLyrics inherits Rectangle {
                     line-height-factor: verse.flow ? 1.27 : 1.4; wrap: word-wrap;
                     color: verse.current && !App.player-loading && (!verse.flow || verse.completed)
                         ? white : App.lyrics-synced ? (Shell.mobile ? #ffffff70 : #ffffff4d) : #ffffffc7;
-                    animate color { duration: 450ms; easing: ease-out; }
+                    animate color { duration: verse.completed || App.reduced-motion ? 0ms : 450ms; easing: ease-out; }
                 }
                 // StyledText only supports regular/bold. For a single line, reveal
                 // the same SF Pro Display run through a clip to preserve weight and kerning.
@@ -3838,11 +3855,12 @@ component FullscreenLyrics inherits Rectangle {
                     text: @markdown("**\{frame.before}\{frame.sung}<font color='\{ink}'>\{frame.letter}</font><font color='#00000000'>\{frame.rest}</font>**");
                 }
                 if !Shell.mobile && App.lyrics-synced && root.active >= 0 && !verse.current && !root.manual
-                    && !jump.has-hover && App.visual-quality < 3 && verse.screen-y > -verse.height
+                    && App.visual-quality < 3 && verse.screen-y > -verse.height
                     && verse.screen-y < root.height + verse.height: Rectangle {
                     // Keep the blur boundary outside the first and last glyphs.
                     x: -16px; width: parent.width + 32px;
-                    backdrop-blur: min(4px, abs(i - root.active) * 1.4px);
+                    backdrop-blur: jump.has-hover ? 0px : min(4px, abs(i - root.active) * 1.4px);
+                    animate backdrop-blur { duration: App.reduced-motion ? 0ms : 180ms; easing: ease-out; }
                 }
                 jump := TouchArea {
                     mouse-cursor: pointer;
@@ -4530,20 +4548,27 @@ component PlayerDetails inherits Rectangle {
                 property <bool> has-preview: Comments.supported && Comments.rows.length > 0;
                 property <length> collapsed: self.has-preview ? 98px : 72px;
                 title: "Comments"; expanded: root.show-comments; show-icon: Comments.supported;
-                property <length> media-height: (Comments.attached ? 104px : 0px) + (Comments.viewer.width > 0 ? 188px : 0px);
+                property <length> media-height: Comments.attached ? 104px : 0px;
                 height: self.collapsed + root.comments-progress * (84px - self.collapsed + self.media-height
                     + clamp(root.usable - 164px - queue-card.preview - artist-card.height - self.media-height, 176px, 360px));
                 clip: true;
-                if root.comments-progress == 0 && self.has-preview: Rectangle {
+                if root.comments-progress == 0 && self.has-preview: comment-preview := Rectangle {
                     property <CommentRow> latest: Comments.rows[0];
+                    property <length> copy-width: max(0px, self.width - 44px - (self.latest.photo ? 50px : 0px));
                     x: 14px; y: 42px; height: 42px; width: parent.width - 28px;
                     CommentAvatar { x: 0px; y: 5px; item: parent.latest; }
+                    if self.latest.photo: Rectangle {
+                        x: parent.width - 42px; width: 42px; border-radius: 8px; clip: true;
+                        background: Theme.elevated;
+                        if comment-preview.latest.attachment.width > 0: Image { source: comment-preview.latest.attachment; image-fit: cover; }
+                        if !comment-preview.latest.fetched: OrbitDots { width: 16px; }
+                    }
                     Text {
-                        x: 44px; y: 0px; height: 20px; width: max(0px, parent.width - 44px);
+                        x: 44px; y: 0px; height: 20px; width: parent.copy-width;
                         text: parent.latest.author; color: Theme.foreground; font-weight: 600; font-size: 14px; overflow: elide;
                     }
                     Text {
-                        x: 44px; y: 21px; height: 20px; width: max(0px, parent.width - 44px);
+                        x: 44px; y: 21px; height: 20px; width: parent.copy-width;
                         text: parent.latest.body != "" ? parent.latest.body : Language.t("Open photo");
                         color: Theme.secondary; font-size: 14px; overflow: elide;
                     }
@@ -4909,7 +4934,7 @@ component FullscreenPlayer inherits Rectangle {
     }
     if root.lyrics-reveal > 0 && !root.has-lyrics: Text {
         opacity: root.lyrics-reveal;
-        text: root.pending ? Language.t("Loading…") : App.lyrics-status;
+        text: root.pending ? Language.t("Loading…") : Language.t(App.lyrics-status);
         color: #fffc; font-size: 16px; wrap: word-wrap; width: parent.width - 48px;
         horizontal-alignment: center; vertical-alignment: center;
     }
@@ -5389,7 +5414,7 @@ component FullscreenPlayer inherits Rectangle {
                 clicked => { App.lyrics-picker = false; App.edit-track-lyrics(-1); }
             }
             if App.lyrics-synced: LyricsTiming { fullscreen: true; }
-            if App.lyrics-timing-error != "": Text { text: App.lyrics-timing-error; wrap: word-wrap; color: white; font-size: 11px; }
+            if App.lyrics-timing-error != "": Text { text: Language.t(App.lyrics-timing-error); wrap: word-wrap; color: white; font-size: 11px; }
         }
     }
         }
@@ -5475,7 +5500,7 @@ component VibeChip inherits Rectangle {
     ChromeButton {
         x: parent.width - 30px; width: 22px; height: 22px;
         icon: @image-url("icons/close.svg"); icon-size: 14px;
-        label: "Remove " + root.label; clicked => { root.clear(); }
+        label: Language.t("Remove") + ": " + root.label; clicked => { root.clear(); }
     }
 }
 
@@ -5571,7 +5596,7 @@ component VisibleVibeHero inherits Rectangle {
             }
         }
         if App.vibe-message != "": Text {
-            text: App.vibe-message; color: Theme.secondary;
+            text: Language.t(App.vibe-message); color: Theme.secondary;
             font-size: 12px; horizontal-alignment: center; wrap: word-wrap;
         }
     }
@@ -5630,7 +5655,7 @@ component VibeLanguagePicker inherits Rectangle {
     TouchArea {}
     Text { x: root.inset; y: root.inset; height: 36px; width: parent.width - 82px; text: Language.t("Other languages"); color: Theme.foreground; font-size: Shell.mobile ? 15px : 16px; font-weight: 600; vertical-alignment: Shell.mobile ? center : top; }
     ChromeButton { x: parent.width - root.inset - self.width; y: 16px; width: Shell.mobile ? 36px : 34px; height: self.width; radius: 9px; rest: Shell.mobile ? transparent : Theme.panel;
-        icon: @image-url("icons/close.svg"); label: "Close language selector"; clicked => { App.vibe-language-picker-open = false; }
+        icon: @image-url("icons/close.svg"); label: Language.t("Close"); clicked => { App.vibe-language-picker-open = false; }
     }
     Flickable {
         x: root.inset; y: root.inset + 52px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.inset;
@@ -5801,7 +5826,7 @@ component VibeSettingsPanel inherits SwipeGestureHandler {
                     clicked => { App.reset-vibe-settings(); }
                 }
                 if !Shell.mobile: ChromeButton { width: 34px; height: 34px; radius: 9px; rest: Theme.panel;
-                    icon: @image-url("icons/close.svg"); label: "Close My Vibe settings"; clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; }
+                    icon: @image-url("icons/close.svg"); label: Language.t("Close"); clicked => { App.vibe-language-picker-open = false; App.vibe-settings-open = false; }
                 }
             }
             if Shell.mobile: Rectangle { height: 11px; }
@@ -6768,7 +6793,7 @@ component HomeTrends inherits Rectangle {
     }
     if !root.loading && App.trends-status != "": Text {
         x: root.chart-inset; y: 68px; width: parent.width - 2 * self.x; height: 24px;
-        text: App.trends-status; color: Theme.tertiary; font-size: 12px;
+        text: Language.t(App.trends-status); color: Theme.tertiary; font-size: 12px;
     }
     for index in (root.loading ? root.count : 0): Rectangle {
         x: root.chart-inset + Math.mod(index, root.columns) * (self.width + 16px); y: 68px + floor(index / root.columns) * root.row-height;
@@ -6962,7 +6987,7 @@ component VisibleHome inherits Rectangle {
                 }
             }
         }
-        if !root.vibe-expanded && App.release-open-error != "": Text { height: 28px; text: App.release-open-error; color: Theme.secondary; horizontal-alignment: center; font-size: 13px; }
+        if !root.vibe-expanded && App.release-open-error != "": Text { height: 28px; text: Language.t(App.release-open-error); color: Theme.secondary; horizontal-alignment: center; font-size: 13px; }
         for chart[index] in [App.weekly-chart, App.all-time-chart]: HomeShelf {
             bleed: root.sidebar-bleed;
             loading: index == 0 ? App.weekly-loading : App.all-time-loading;
@@ -7287,7 +7312,7 @@ component HomeCollection inherits Rectangle {
         x: Shell.mobile ? 14px : root.mix ? 320px : 16px; y: collection-header.y + (root.mix && !Shell.mobile ? 0px : collection-header.height);
         width: root.width - self.x - (Shell.mobile ? 14px : 16px); height: Shell.mobile ? self.preferred-height : root.height - self.y;
         if !root.daily && App.detail-status != "" && App.detail-status != "Loading…": Text {
-            height: 32px; text: App.detail-status; color: Theme.tertiary; font-size: 13px; overflow: elide;
+            height: 32px; text: Language.t(App.detail-status); color: Theme.tertiary; font-size: 13px; overflow: elide;
         }
         @children
         collection-rows := Rectangle {
@@ -7320,6 +7345,7 @@ component HomeCollection inherits Rectangle {
                 for position[i] in (Shell.mobile ? [] : root.positions): TrackListRow {
                     position: i; identity: position; selectable: !root.daily;
                     track: root.tracks[position]; number: root.country-chart || (!root.mix && App.detail.kind == 2) ? position + 1 : 0;
+                    album-row: !root.mix && App.detail.kind == 2;
                     movement: root.country-chart && position < App.country-movement.length ? App.country-movement[position] : 0;
                     current: self.track.index == App.now-index; song-card: true; track-actions: true;
                     comfortable-type: true; pointer-cursor: true; collection-row: true; mix-row: root.mix;
@@ -7980,7 +8006,7 @@ component LibraryIndex inherits Rectangle {
             library-query := TextInput {
                 x: 40px; width: parent.width - 48px; height: parent.height;
                 font-size: 14px; color: Theme.foreground; single-line: true;
-                vertical-alignment: center; accessible-label: "Filter collections";
+                vertical-alignment: center; accessible-label: Language.t("Search") + " · " + Language.t("Library");
                 text <=> App.library-query;
                 edited => {
                     if App.has-query(self.text) { filter-delay.stop(); filter-delay.start(); }
@@ -9089,7 +9115,7 @@ component ArtistPage inherits Rectangle {
                 || (!App.pin-busy && App.pin-status != "") ? 44px : 0px; clip: true;
             Text {
                 x: 0px;
-                text: App.pin-status != "" ? App.pin-status : Language.t(App.detail-status);
+                text: Language.t(App.pin-status != "" ? App.pin-status : App.detail-status);
                 color: Theme.secondary; font-size: 14px; width: parent.width - 120px;
                 vertical-alignment: center; overflow: elide;
             }
@@ -9274,7 +9300,7 @@ component CollectionDetail inherits Rectangle {
                 clicked => { App.save-detail-playlist(); }
             }
             if App.pin-status != "" && !App.pin-busy: Text {
-                text: App.pin-status;
+                text: Language.t(App.pin-status);
                 color: Theme.tertiary;
                 font-size: 12px;
                 vertical-alignment: center;
@@ -9325,7 +9351,7 @@ component CollectionDetail inherits Rectangle {
                     text: App.detail-description; color: Theme.secondary; font-size: 13px;
                     height: 34px; wrap: word-wrap; overflow: elide;
                 }
-                if App.detail-status != "Loading…": Text { text: App.detail-status; color: Theme.tertiary; font-size: 13px; overflow: elide; }
+                if App.detail-status != "Loading…": Text { text: Language.t(App.detail-status); color: Theme.tertiary; font-size: 13px; overflow: elide; }
                 if root.playlist && App.detail-tracks.length > 0: HorizontalLayout {
                     height: 32px; spacing: 8px; alignment: start;
                     PlaylistToolbarButton {
@@ -9472,6 +9498,10 @@ component DeviceRow inherits Rectangle {
 }
 
 component DevicePicker inherits Rectangle {
+    if !Shell.mobile: Path {
+        x: parent.width - 98px; y: parent.height - 1px; width: 14px; height: 7px;
+        commands: "M0 0 L7 7 L14 0 Z"; fill: Theme.elevated;
+    }
     width: 260px; height: min(320px, rows.preferred-height + 44px);
     border-radius: 16px; border-width: 1px; border-color: #ffffff14;
     background: Theme.elevated.transparentize(0.4); backdrop-blur: 28px;
@@ -9972,8 +10002,8 @@ export component MainWindow inherits Window {
     changed preview-comments => { if self.preview-comments { Comments.active = true; } }
     changed discussion-expanded => { if self.discussion-expanded && Comments.active { Comments.refresh(); } }
     property <bool> discussion-expanded: App.open-comments && self.preview-comments;
-    property <bool> can-preview-photo: self.discussion-expanded && Comments.attached;
-    changed can-preview-photo => { if !self.can-preview-photo { Comments.preview-open = false; } }
+    property <bool> can-preview-photo: self.mobile ? self.discussion-expanded : Comments.active && !Auth.locked;
+    changed can-preview-photo => { if !self.can-preview-photo { Comments.viewer = @image-url(""); } }
     Timer { running: root.preview-comments && (Comments.busy || Comments.refreshing-authors); interval: 100ms; triggered => { Comments.refresh(); } }
     property <bool> discussion-visible: self.preview-comments || ((App.fullscreen-player ? !self.mobile && App.fullscreen-queue-open : Shell.queue-open) && !Auth.locked);
     changed discussion-visible => { if !self.discussion-visible { Comments.active = false; } }
@@ -10265,6 +10295,37 @@ export component MainWindow inherits Window {
     Rectangle {
     border-radius: root.mobile || Shell.edge-to-edge ? 0px : 24px;
     clip: true;
+    if reveal.active: Image { source: Settings.previous-theme; image-fit: fill; }
+    reveal := Rectangle {
+    property <image> snapshot: Settings.previous-theme;
+    property <bool> active: snapshot.width > 0 && !Auth.locked && Shell.settings-open && !App.reduced-motion;
+    property <length> cx: clamp(Settings.reveal-x, 0px, root.width);
+    property <length> cy: clamp(Settings.reveal-y, 0px, root.height);
+    property <float> dx: max(cx, root.width - cx) / 1px;
+    property <float> dy: max(cy, root.height - cy) / 1px;
+    property <bool> expanding;
+    property <float> progress: expanding ? 1 : 0;
+    property <length> radius: progress * sqrt(dx * dx + dy * dy) * 1px;
+    changed snapshot => {
+        finish-reveal.stop();
+        self.expanding = false;
+        if self.active { begin-reveal.restart(); }
+    }
+    changed active => { if !self.active { Settings.previous-theme = @image-url(""); } }
+    animate progress { duration: expanding ? 650ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    begin-reveal := Timer {
+        interval: 16ms; running: false;
+        triggered => { self.stop(); reveal.expanding = true; finish-reveal.restart(); }
+    }
+    finish-reveal := Timer {
+        interval: 650ms; running: false;
+        triggered => { self.stop(); Settings.previous-theme = @image-url(""); }
+    }
+    x: active ? cx - radius : 0px; y: active ? cy - radius : 0px;
+    width: active ? radius * 2 : root.width; height: active ? radius * 2 : root.height;
+    border-radius: active ? radius : 0px; clip: active;
+    Rectangle {
+    x: -reveal.x; y: -reveal.y; width: root.width; height: root.height;
     shortcuts := FocusScope {
         x: root.mobile ? root.safe-area-insets.left : 0px;
         y: root.mobile ? root.safe-area-insets.top : 0px;
@@ -10369,7 +10430,7 @@ export component MainWindow inherits Window {
                 Shell.open-search(); return accept;
             }
             if event.text == Key.Escape || (root.mobile && event.text == Key.Back) {
-                if Comments.preview-open { Comments.preview-open = false; }
+                if Comments.viewer.width > 0 { Comments.viewer = @image-url(""); }
                 else if App.sheet-artists.length > 0 { App.sheet-artists = []; }
                 else if App.favorite-open { App.favorite-open = false; App.find-favorite("", false); }
                 else if FollowList.open { FollowList.close(); }
@@ -11326,7 +11387,7 @@ export component MainWindow inherits Window {
                 alignment: center; spacing: 6px;
                 Text {
                     text: root.search-status == "No results" || root.search-status == "No library results" ? Language.t("No results found")
-                        : App.search-active-filter == 10 ? Language.t(root.search-status) : root.search-status;
+                        : Language.t(root.search-status);
                     font-family: "SF Pro Display"; font-size: 14px; font-weight: App.search-empty-weight;
                     line-height-factor: 1.5; color: Theme.foreground;
                     overflow: elide; horizontal-alignment: center;
@@ -11543,7 +11604,7 @@ export component MainWindow inherits Window {
                 TouchArea {}
                 Text { x: 18px; y: 14px; text: Language.t("Lyrics"); color: Theme.foreground; font-size: 20px; font-weight: 650; }
                 ChromeButton { x: parent.width - 45px; y: 10px; width: 30px; height: 30px;
-                    icon: @image-url("icons/close.svg"); label: "Close lyrics"; clicked => { App.lyrics-open = false; }
+                    icon: @image-url("icons/close.svg"); label: Language.t("Close"); clicked => { App.lyrics-open = false; }
                 }
                 LyricsPanel { x: 15px; y: 52px; width: parent.width - 30px; height: parent.height - 65px; }
             }
@@ -11594,7 +11655,7 @@ export component MainWindow inherits Window {
             : Shell.search-open && (root.search-status == "Searching catalog…" || root.search-status == "Searching people…")
                 && root.search-model.length == 0 && App.search-collections.length == 0 ? "Loading…"
             : self.page-visible && App.page == 1 && !App.likes-ready && App.likes-error == "" ? "Loading liked songs…"
-            : self.waiting-for-page || (FollowList.open && FollowList.busy) || (Comments.active && Comments.busy)
+            : self.waiting-for-page || (FollowList.open && FollowList.busy) || (Comments.active && Comments.busy && !Comments.uploading)
                 || (App.lyrics-pending && !App.fullscreen-player && (App.lyrics-open || App.lyrics-tab)) ? "Loading…"
             : App.cache-busy ? "Saving to cache…" : "";
         if shortcuts.pending-notice != "" && !Auth.locked && !root.loading && !root.link-copied
@@ -11860,10 +11921,14 @@ export component MainWindow inherits Window {
                 }
             }
         }
-        if root.can-preview-photo && Comments.preview-open: Rectangle {
+        if root.can-preview-photo && Comments.viewer.width > 0: Rectangle {
             z: 6; background: #000e;
-            Image { source: Comments.preview; image-fit: contain; }
-            TouchArea { clicked => { Comments.preview-open = false; } }
+            Image { source: Comments.viewer; image-fit: contain; }
+            TouchArea {
+                accessible-role: button; accessible-label: Language.t("Close");
+                accessible-action-default => { Comments.viewer = @image-url(""); }
+                clicked => { Comments.viewer = @image-url(""); }
+            }
         }
         if App.lyrics-editor-open && !Auth.locked: Rectangle {
             z: 6; background: #00000057; backdrop-blur: 12px;
@@ -11988,7 +12053,7 @@ export component MainWindow inherits Window {
             width: min(parent.width - 32px, cache-notice.preferred-width + 40px); height: 40px;
             border-radius: 12px; background: Theme.elevated;
             cache-notice := Text {
-                text: App.cache-status;
+                text: Language.t(App.cache-status);
                 color: Theme.foreground; font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
             }
             Timer { running: !App.cache-busy; interval: 4000ms; triggered => { App.cache-status = ""; } }
@@ -12313,6 +12378,7 @@ export component MainWindow inherits Window {
                 ChromeButton {
                     label: Language.t("Back"); icon: @image-url("icons/chevron-left.svg"); icon-size: 16px;
                     enabled: Shell.search-open || Shell.settings-open || App.can-back;
+                    idle-icon-opacity: 1; hover-background: transparent;
                     clicked => {
                         if Shell.settings-open { root.close-settings(); }
                         else if Shell.search-open { App.dismiss-search-layer(); }
@@ -12322,14 +12388,16 @@ export component MainWindow inherits Window {
                 ChromeButton {
                     label: Language.t("Forward"); icon: @image-url("icons/chevron-right.svg"); icon-size: 16px;
                     enabled: !Shell.search-open && !Shell.settings-open && App.can-forward;
+                    idle-icon-opacity: 1; hover-background: transparent;
                     clicked => { App.navigate-history(true); }
                 }
             }
         }
         window-controls := WindowControls {
             visible: !root.mobile;
-            z: 4; fullscreen: App.fullscreen-player && !Auth.locked;
-            over-artwork: login.visible || self.fullscreen;
+            z: Shell.settings-open ? 9 : 4; fullscreen: App.fullscreen-player && !Auth.locked;
+            background: Shell.settings-open ? Theme.elevated : transparent;
+            over-artwork: login.visible || (self.fullscreen && !Shell.settings-open);
             x: parent.width - self.width - (self.fullscreen ? 6px : root.inset + 4px);
             y: self.fullscreen ? 0px : root.inset + 5px;
         }
@@ -12545,6 +12613,8 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+    }
     }
     }
     if Auth.crop.width > 0 && !Auth.locked: ProfileCrop {}

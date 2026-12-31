@@ -16,6 +16,7 @@ pub const MUR_ARTIST: &str = "UCZOPr9ufsJ_KWEdUMXyEE6g";
 
 pub fn canonical_artist_id(id: &str) -> &str {
     match id {
+        "UCUI0ixoWAsDIUVPKWtTG5Uw" => "UCOgp3uaMmy3uwNh78rtqHNA",
         "UCFoLa3BHUvHdiR-zXJfN3RQ" => "UCywwKs0TAZfYL4naYTkjJow",
         "UCFnY9HTzVloyLXz-3Ak--_Q" => "UCfmezqOwYi6svvnsXJzPoig",
         "UCj9c2ZnE4zVSjV3HfGIszgQ" => MUR_ARTIST,

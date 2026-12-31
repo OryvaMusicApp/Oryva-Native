@@ -1,5 +1,5 @@
 import { Language } from "language.slint";
-import { Shell, Theme } from "chrome.slint";
+import { Shell, Theme, ScrollHint } from "chrome.slint";
 import { LibraryPopup } from "menu.slint";
 
 component ChoiceIcon inherits Rectangle {
@@ -37,6 +37,8 @@ export component AppearancePicker inherits Rectangle {
     in property <[int]> theme-order;
     private property <bool> theme: theme-order.length > 0;
     callback chosen(int);
+    out property <length> point-x: Shell.window-width / 2;
+    out property <length> point-y: Shell.window-height / 2;
     chosen(index) => { Language.select(index); }
     private property <int> current;
     width: login ? (root.selected == 17 && !root.theme ? max(136px, caption.preferred-width + 68px) : 136px) : max(130px, caption.preferred-width + 68px); height: 36px;
@@ -136,8 +138,21 @@ export component AppearancePicker inherits Rectangle {
                             x: parent.width - 24px; width: 12px; height: 12px;
                             source: @image-url("icons/check.svg"); colorize: Theme.foreground;
                         }
-                        option := TouchArea { mouse-cursor: pointer; clicked => { list-keys.choose(index); } }
+                        option := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.point-x = self.absolute-position.x + self.mouse-x;
+                                root.point-y = self.absolute-position.y + self.mouse-y;
+                                list-keys.choose(index);
+                                root.point-x = Shell.window-width / 2;
+                                root.point-y = Shell.window-height / 2;
+                            }
+                        }
                     }
+                }
+                ScrollHint {
+                    x: parent.width - self.width; y: menu-list.y; height: menu-list.height;
+                    content: menu-list.content-height; offset <=> menu-list.content-y;
                 }
             }
         }

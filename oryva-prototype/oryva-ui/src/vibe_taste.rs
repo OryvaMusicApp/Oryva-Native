@@ -191,6 +191,21 @@ impl Taste {
 
     pub fn has_seeds(&self) -> bool { !self.seeds.is_empty() }
 
+    pub fn personalize_start(&self, tracks: &mut [Track]) {
+        // Keep discovery and exclusions intact, but open with three distinct familiar artists.
+        let mut used = HashSet::new();
+        for i in 0..tracks.len().min(3) {
+            let Some((offset, artist, _)) = tracks[i..].iter().enumerate().filter_map(|(j, t)| {
+                let artist = artist_key(t);
+                let score = *self.artists.get(&artist)?;
+                (score > 0. && !used.contains(&artist) && !self.less_tracks.contains(track_key(&t.id)))
+                    .then_some((j, artist, score))
+            }).max_by(|a, b| a.2.total_cmp(&b.2)) else { break };
+            used.insert(artist);
+            tracks[i..=i + offset].rotate_right(1);
+        }
+    }
+
     pub fn include_library(&mut self, ids: &HashSet<String>) {
         self.known.extend(ids.iter().cloned());
     }
@@ -280,6 +295,15 @@ mod tests {
     fn song(id: &str, artist: &str) -> Track {
         Track { id: id.into(), title: id.into(), artists: artist.into(), duration_ms: 180_000.0,
             music_video_type: Some("MUSIC_VIDEO_TYPE_ATV".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn opening_uses_distinct_artists_from_likes_and_history() {
+        let taste = Taste::build(&[song("like", "One")], &[song("recent", "Two")], &[], &[]);
+        let mut songs = [song("a", "New"), song("b", "One"), song("c", "One"), song("d", "Two")];
+        taste.personalize_start(&mut songs);
+        assert_ne!(songs[0].artists, songs[1].artists);
+        assert_eq!(songs[2].id, "a");
     }
 
     #[test]

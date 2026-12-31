@@ -11,9 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{App, Auth, FlowFrame, FlowWord, LyricRow, MainWindow, Shell, State};
 use custom::{MAX_OFFSET_MS, SavedLyrics};
 
-// Braccato advances the active line 115 ms early while the letter sweep leads
-// by 150 ms. Keeping the same order makes the finished line dim before the
-// next one starts to light instead of lingering as the current line.
+// The line and its word sweep must cross the cue on the same frame.
 const LINE_LEAD_MS: f32 = 115.;
 // Compensation for playback presentation, independent of the saved track offset.
 const PRESENTATION_DELAY_MS: f32 = 450.;
@@ -128,7 +126,7 @@ pub(crate) fn flow_frame(row: LyricRow, elapsed: f32) -> FlowFrame {
     let progress = (elapsed - word.start).max(0.) / step;
     let index = (progress.ceil() as usize).saturating_sub(1);
     let (offset, letter) = token.grapheme_indices(true).nth(index).unwrap_or((token.len(), ""));
-    let fade = ((progress - index as f32) * step / step.clamp(60., 260.)).clamp(0., 1.);
+    let fade = ((progress - index as f32) * step / step.min(260.)).clamp(0., 1.);
     FlowFrame {
         before: text[..from].into(), sung: token[..offset].into(), letter: letter.into(),
         rest: text[from + offset + letter.len()..].into(), alpha: fade * (2. - fade),
@@ -229,8 +227,11 @@ impl View {
     fn offer(&mut self, ui: &MainWindow, lyrics: Lyrics, source: &'static str) {
         if lyrics.lines.is_empty() || self.sources.iter().any(|(name, _)| *name == source) { return; }
         self.sources.push((source, lyrics));
-        if self.sources.last().is_some_and(|(_, lyrics)| lyrics.synced)
-            && ui.global::<App>().get_lyrics_flow_index() < 0 {
+        let word_timed = |lyrics: &Lyrics| lyrics.lines.iter().any(|line| line.word_cues.len() > 1);
+        let flow = ui.global::<App>().get_lyrics_flow_index();
+        let better_timing = self.sources.last().is_some_and(|(_, lyrics)| lyrics.synced && word_timed(lyrics))
+            && self.sources.get(flow as usize).is_some_and(|(_, lyrics)| !word_timed(lyrics));
+        if self.sources.last().is_some_and(|(_, lyrics)| lyrics.synced) && (flow < 0 || better_timing) {
             ui.global::<App>().set_lyrics_flow_index((self.sources.len() - 1) as i32);
         }
         ui.global::<App>().set_lyrics_providers(ModelRc::new(VecModel::from(
@@ -240,7 +241,7 @@ impl View {
         // listener has chosen a source or supplied their own text.
         if self.sources.len() == 1 || (!self.manual_source
             && self.sources[self.selected].0 != "My lyrics"
-            && !self.sources[self.selected].1.synced
+            && (!self.sources[self.selected].1.synced || (better_timing && ui.global::<App>().get_lyrics_flow()))
             && self.sources.last().is_some_and(|(_, lyrics)| lyrics.synced)) {
             self.select(ui, self.sources.len() - 1);
         }
@@ -290,7 +291,7 @@ impl View {
                         self.offer(ui, lyrics, "LRCLIB");
                     }
                     _ if !self.sources.is_empty() => {}
-                    Ok(None) => app.set_lyrics_status(crate::locale::lookup(ui.global::<crate::Language>().get_selected() as usize, "No results found").into()),
+                    Ok(None) => app.set_lyrics_status("No results found".into()),
                     Err(error) => app.set_lyrics_status(error.into()),
                 }
             }
@@ -601,7 +602,7 @@ fn pick_lyrics_file() -> Option<Result<String, &'static str>> {
         Some(custom::read_file(&path))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    Some(Err("The lyrics file picker is unavailable on this platform"))
+    Some(Err("File picker not implemented on this platform"))
 }
 
 #[cfg(all(test, not(target_os = "android")))]
@@ -655,6 +656,14 @@ mod tests {
             LyricRow { timestamp_ms: -1., ..Default::default() },
         ]));
         assert_eq!(active_line_at(plain, 9000., 0.), -1);
+    }
+
+    #[test]
+    fn fast_syllables_finish_before_the_next_grapheme() {
+        let rows = flow_rows(&Lyrics::from_text("[00:00]быстро<00:00.24>"), 2000.);
+        let frame = flow_frame(rows[0].clone(), 40.);
+        assert_eq!(frame.letter.as_str(), "б");
+        assert_eq!(frame.alpha, 1.);
     }
 
     #[test]
@@ -713,6 +722,9 @@ mod tests {
         view.offer(&ui, Lyrics::from_text("[00:01] Timed"), "LRCLIB");
         assert_eq!(app.get_lyrics_provider(), "LRCLIB");
         assert!(app.get_lyrics_flow() && app.get_lyrics_synced());
+        view.offer(&ui, Lyrics::from_text("[00:01]One <00:01.40>two<00:02.30>"), "Element");
+        assert_eq!(app.get_lyrics_provider(), "Element");
+        assert_eq!(app.get_lyrics_flow_index(), 2);
         view.clear(&ui, Some("third".into()));
         view.offer(&ui, Lyrics::from_text("Plain"), "YouTube Music");
         view.manual_source = true;

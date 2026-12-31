@@ -5,6 +5,40 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+fn match_album_video(row: &mut Track, videos: Vec<Track>) {
+    let videos = videos.into_iter().filter_map(|mut video| {
+        if let Some((title, suffix)) = video.title.rsplit_once(" (")
+            && matches!(suffix.to_lowercase().as_str(), "traducida al español)" | "sub. español)") {
+            video.title = title.into();
+        }
+        if [" - ", " – ", " — "].iter().any(|sep| video.title.split_once(sep)
+            .is_some_and(|(title, artist)| crate::chart_match::normalize(title) == crate::chart_match::normalize(&row.title)
+                && crate::chart_match::base_title(artist) == crate::chart_match::normalize(&row.artists))) {
+            video.title = format!("{} - {}", row.artists, row.title);
+        }
+        ((row.duration_ms - video.duration_ms).abs() <= 2500.).then_some(video)
+    });
+    if let Some(video) = crate::chart_match::playback_candidates(row, videos).into_iter().next() {
+        row.id = video.id;
+        row.duration_ms = video.duration_ms;
+        row.catalog_unavailable = None;
+    }
+}
+
+#[test]
+fn album_fallback_keeps_release_metadata_and_rejects_other_versions() {
+    let mut row = Track { title: "Song".into(), artists: "Singer".into(), duration_ms: 180000.,
+        catalog_unavailable: Some(true), ..Default::default() };
+    let video = |title: &str, ms| Track { title: title.into(), artists: "Channel".into(),
+        id: "video".into(), duration_ms: ms, ..Default::default() };
+    match_album_video(&mut row, vec![video("Other - Song", 180000.), video("Singer - Song (Live)", 180000.),
+        video("Singer - Song", 185000.)]);
+    assert_eq!(row.catalog_unavailable, Some(true));
+    match_album_video(&mut row, vec![video("Singer - Song (Lyrics)", 180100.)]);
+    assert_eq!((&*row.id, &*row.artists, &*row.title), ("video", "Singer", "Song"));
+    assert_eq!(row.catalog_unavailable, None);
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ArtistCatalog {
     name: String,
@@ -478,7 +512,30 @@ impl Catalog {
             && let Ok(tracks) = yandex_import::match_saved_album(self, &album, &Default::default(), |_, _| true, |_, _| {}) {
             album.match_release(tracks.into_iter().filter(|m| m.proposal.is_none()).map(|m| m.track).collect());
         }
-        Some(album.catalog_tracks(id, &art.cover))
+        let mut rows = album.catalog_tracks(id, &art.cover);
+        let mut missing = rows.iter_mut().filter(|t| t.catalog_unavailable == Some(true));
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while std::time::Instant::now() < deadline {
+            let batch: Vec<_> = missing.by_ref().take(4).collect();
+            if batch.is_empty() { break; }
+            std::thread::scope(|scope| {
+                for row in batch {
+                    scope.spawn(move || {
+                        let title = row.title.replace('’', "'");
+                        for query in [format!("{} {title} lyrics", row.artists), format!("{} {title}", row.artists),
+                            format!("{title} {} audio", row.artists)] {
+                            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() { return; }
+                            if let Ok(videos) = self.public_videos_with_timeout(&query, remaining) {
+                                match_album_video(row, videos);
+                                if row.catalog_unavailable != Some(true) { break; }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        Some(rows)
     }
 
     fn artist_json(&self, url: &str, query: &[(&str, &str)]) -> Option<Value> {
@@ -726,10 +783,35 @@ mod tests {
     fn live_apple_album_with_bonus_video() {
         let client = Catalog::new().unwrap();
         let tracks = client.apple_release_tracks("apple-release:1739659134", true).unwrap();
+        for t in &tracks { eprintln!("{} available: {}", t.title, t.catalog_unavailable != Some(true)); }
         eprintln!("Matched audio: {}/{}", tracks.iter().filter(|t| t.catalog_unavailable != Some(true)).count(), tracks.len());
         assert_eq!(tracks.len(), 10);
         assert_eq!(release_key(&tracks[0].title), "skinny");
         assert_eq!(release_key(&tracks[9].title), "blue");
+        assert!(tracks.iter().all(|t| t.catalog_unavailable != Some(true)));
+    }
+
+    #[test]
+    #[ignore = "read-only public artist metadata"]
+    fn live_face_discography() {
+        let client = Catalog::new().unwrap();
+        let rows: Vec<_> = client.search_soundcloud("FACE").unwrap().into_iter()
+            .filter(|t| t.artists == "FACE").collect();
+        let references = client.request_artist_catalogs("FACE").into_iter().flatten().collect();
+        let reference = ArtistCatalog::select("FACE", &rows, references).unwrap();
+        assert!(rows.iter().any(|t| reference.rank(t).is_some()));
+    }
+
+    #[test]
+    #[ignore = "read-only public artist metadata"]
+    fn live_artist_case_variants_share_channel() {
+        let client = Catalog::new().unwrap();
+        let id = client.artist_id_by_name("ЕГОР КРИД").unwrap().unwrap();
+        assert_eq!(id, "UCOgp3uaMmy3uwNh78rtqHNA");
+        assert_eq!(client.artist_id_by_name("Егор Крид").unwrap(), Some(id.clone()));
+        let oryva_core::catalog::Details::Artist(page) = client.details(oryva_core::catalog::DetailKind::Artist, &id).unwrap() else { panic!() };
+        eprintln!("{} {} tracks: {}", page.artist.name, id, page.tracks.len());
+        assert!(page.verified && !page.tracks.is_empty());
     }
 
     #[test]

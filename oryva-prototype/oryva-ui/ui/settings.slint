@@ -1,5 +1,5 @@
 import { ScrollView, ListView } from "std-widgets.slint";
-import { ChromeButton, MobileGlass, Shell, Theme } from "chrome.slint";
+import { ChromeButton, MobileGlass, Shell, Theme, ScrollHint } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption, LoginField } from "login.slint";
 import { LibraryPopup, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
@@ -115,6 +115,10 @@ export global Settings {
     in property <string> about-message;
     in property <bool> update-busy;
     in property <string> update-version;
+    in property <string> update-size;
+    in property <bool> up-to-date;
+    out property <string> update-label: update-version != "" ? "v" + update-version + " · " + update-size
+        : up-to-date ? Language.t("Oryva is up to date.") : Language.t("Check for updates");
     in property <bool> autoplay;
     in property <bool> resume;
     in property <[HiddenItem]> hidden-tracks;
@@ -143,6 +147,9 @@ export global Settings {
     in property <[string]> themes;
     in property <[int]> theme-order;
     in property <int> theme-row;
+    in-out property <image> previous-theme;
+    in-out property <length> reveal-x;
+    in-out property <length> reveal-y;
     in property <int> theme;
     in property <string> custom-color;
     in property <bool> show-custom-color;
@@ -343,7 +350,7 @@ export component SettingButton inherits Rectangle {
         colorize: root.icon-tint;
     }
     caption := Text {
-        x: root.left-aligned ? (root.trailing-icon ? 12px : root.leading-inset + 10px + root.icon-size) :
+        x: root.left-aligned ? (root.trailing-icon ? 12px : root.leading-inset + (root.icon.width > 0 ? 10px + root.icon-size : 0px)) :
             root.centered-icon ? root.icon-size + root.icon-gap : 0px;
         width: max(0px, parent.width - self.x - (root.trailing-icon ? 27px : root.trailing-inset));
         text: root.label; font-size: root.font-size; font-family: root.font-family;
@@ -2676,7 +2683,7 @@ component ShortcutCard inherits Rectangle {
     if root.shortcut.customized: ChromeButton {
         y: root.stacked ? parent.height - 31px : (parent.height - self.height) / 2;
         x: parent.width - 35px; width: 26px; height: 26px; icon-size: 13px;
-        icon: @image-url("icons/reset.svg"); label: "Reset shortcut: " + root.shortcut.title;
+        icon: @image-url("icons/reset.svg"); label: Language.t("Reset") + ": " + root.shortcut.title;
         clicked => { root.reset(); }
     }
 }
@@ -2825,14 +2832,14 @@ export component SettingsDialog inherits Rectangle {
                 search := TextInput {
                     x: 30px; width: parent.width - 58px; height: parent.height;
                     font-size: 13px; font-family: Settings.shortcut-font; color: Theme.foreground; vertical-alignment: center;
-                    single-line: true; accessible-label: "Search settings";
+                    single-line: true; accessible-label: Language.t("Search settings...");
                     changed has-focus => { if self.has-focus { root.cancel-recording(); } }
                     edited => { Settings.search(self.text); nav.content-y = 0px; body.content-y = 0px; }
                     key-pressed(event) => { if event.text == Key.Escape { root.outside-click(); return accept; } return reject; }
                 }
                 if search.text != "": ChromeButton {
                     x: parent.width - 28px; width: 24px; height: 24px; icon-size: 14px;
-                    icon: @image-url("icons/clear.svg"); label: "Clear settings search";
+                    icon: @image-url("icons/clear.svg"); label: Language.t("Clear search");
                     clicked => { search.text = ""; Settings.search(""); nav.content-y = 0px; body.content-y = 0px; search.focus(); }
                 }
             }
@@ -2840,6 +2847,10 @@ export component SettingsDialog inherits Rectangle {
                 x: 13px; y: search-bar.y + search-bar.height + 8px;
                 clip: true;
                 width: parent.width - 24px; height: parent.height - self.y - 1px;
+            ScrollHint {
+                z: 1; x: parent.width - self.width; height: nav.height;
+                content: nav.content-height; offset <=> nav.content-y;
+            }
             nav := ScrollView {
                 changed content-y => {
                     if Settings.profile-scroll { Settings.profile-nav-offset = self.content-y; }
@@ -2951,7 +2962,7 @@ export component SettingsDialog inherits Rectangle {
                         alignment: start;
                         ChromeButton {
                             width: 28px; height: 28px;
-                            icon-size: 17px; icon: @image-url("icons/settings-close.svg"); label: "Close settings";
+                            icon-size: 17px; icon: @image-url("icons/settings-close.svg"); label: Language.t("Close");
                             tint: self.hovered ? Theme.foreground : Theme.tertiary.with-alpha(Theme.tertiary.alpha / 0.7);
                             hover-background: transparent;
                             clicked => { root.dismiss(); }
@@ -2960,6 +2971,10 @@ export component SettingsDialog inherits Rectangle {
                 }
                 page-viewport := Rectangle {
                     vertical-stretch: 1;
+                    ScrollHint {
+                        z: 1; x: parent.width - self.width; height: body.height;
+                        content: body.content-height; offset <=> body.content-y;
+                    }
                     body := ScrollView {
                     changed content-y => {
                         if Settings.profile-scroll { Settings.profile-body-offset = self.content-y; }
@@ -2997,8 +3012,7 @@ export component SettingsDialog inherits Rectangle {
                         }
                     }
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: Shell.mobile || Settings.page == SettingsPage.Shortcuts || Settings.page == SettingsPage.Audio || Settings.page == SettingsPage.Discord
-                        ? ScrollBarPolicy.always-off : ScrollBarPolicy.as-needed;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     content-width: self.visible-width;
                     rows := VerticalLayout {
                         padding-top: Shell.mobile ? root.toolbar-bottom + 8px : 0px;
@@ -3125,7 +3139,11 @@ export component SettingsDialog inherits Rectangle {
                                     if entry.id == SettingId.Theme: AppearancePicker {
                                         names: Settings.themes; selected: Settings.theme-row;
                                         theme-order: Settings.theme-order;
-                                        chosen(index) => { Settings.set-theme(index); }
+                                        chosen(index) => {
+                                            Settings.reveal-x = self.point-x;
+                                            Settings.reveal-y = self.point-y;
+                                            Settings.set-theme(index);
+                                        }
                                     }
                                 }
                                 if Settings.show-custom-color && Settings.theme == 10: SettingRow {
@@ -3222,7 +3240,7 @@ export component SettingsDialog inherits Rectangle {
                             }
                             scope-bar := Rectangle {
                                 height: 36px;
-                                accessible-role: tab-list; accessible-label: "Filter shortcut scopes";
+                                accessible-role: tab-list; accessible-label: Language.t("Shortcuts");
                                 property <length> third: (self.width - 12px) / 3;
                                 property <int> active: Settings.shortcut-scope == ShortcutScope.Main ? 0 : Settings.shortcut-scope == ShortcutScope.Overlay ? 1 : 2;
                                 Rectangle {
@@ -3262,19 +3280,19 @@ export component SettingsDialog inherits Rectangle {
                                         x: 38px; width: parent.width - self.x - 30px; height: parent.height;
                                         text <=> Settings.shortcut-query; single-line: true;
                                         color: Theme.foreground; font-size: 13px; font-family: Settings.shortcut-font; vertical-alignment: center;
-                                        accessible-label: "Search shortcuts";
+                                        accessible-label: Language.t("Search shortcuts...");
                                         changed has-focus => { if self.has-focus { root.cancel-recording(); } }
                                         edited => { Settings.refresh-shortcuts(); }
                                     }
                                     if Settings.shortcut-query != "": ChromeButton {
                                         x: parent.width - 32px; width: 32px; height: 32px; icon-size: 14px;
-                                        icon: @image-url("icons/close.svg"); label: "Clear shortcut search";
+                                        icon: @image-url("icons/close.svg"); label: Language.t("Clear search");
                                         clicked => { Settings.shortcut-query = ""; Settings.refresh-shortcuts(); shortcut-search.focus(); }
                                     }
                                 }
                                 ChromeButton {
                                     width: 36px; height: 36px; radius: 12px; icon-size: 15px;
-                                    rest: Theme.ink.transparentize(0.94); icon: @image-url("icons/shortcut-reset.svg"); label: "Reset all shortcuts";
+                                    rest: Theme.ink.transparentize(0.94); icon: @image-url("icons/shortcut-reset.svg"); label: Language.t("Reset all shortcuts");
                                     clicked => { root.cancel-recording(); root.confirm-shortcut-reset = true; }
                                 }
                             }
@@ -3331,7 +3349,7 @@ export component SettingsDialog inherits Rectangle {
                                                     padding: 4px; spacing: 4px;
                                                     for step in [1, 2, 5, 10]: SettingButton {
                                                         width: step == 1 ? 34px : step == 10 ? 42px : 35px; height: 26px; font-family: Settings.shortcut-font;
-                                                        label: step + "%"; description: "Volume step: " + self.label;
+                                                        label: step + "%"; description: Language.t("Volume step") + ": " + self.label;
                                                         selected: Settings.volume-step == step; draw-selection: false;
                                                         clicked => { root.cancel-recording(); Settings.set-volume-step(step); }
                                                     }
@@ -3377,7 +3395,8 @@ export component SettingsDialog inherits Rectangle {
                                             text: "Oryva Native"; color: Theme.foreground; font-size: 22px; font-weight: 600;
                                         }
                                         SettingButton {
-                                            height: 28px; label: Language.t("Privacy Policy");
+                                            height: 28px; left-aligned: true; leading-inset: 0px;
+                                            label: Language.t("Privacy Policy");
                                             clicked => { Settings.open-about-link(6); }
                                         }
                                     }
@@ -3388,13 +3407,13 @@ export component SettingsDialog inherits Rectangle {
                                             alignment: start;
                                             ActionButton {
                                                 width: min(Shell.window-width - 96px, mobile-measure.preferred-width + 62px);
-                                                label: Settings.update-version == "" ? Language.t("Check for updates") : Language.t("Install") + " " + Settings.update-version;
-                                                icon: @image-url("icons/reset.svg"); centered-icon: true;
+                                                label: Settings.update-label; enabled: !Settings.update-busy;
+                                                icon: Settings.update-version == "" ? @image-url("icons/reset.svg") : @image-url("icons/download.svg"); centered-icon: true;
                                                 clicked => { Settings.open-about-link(4); }
                                             }
-                                            mobile-measure := Text { visible: false; text: Language.t("Check for updates"); font-size: 14px; }
+                                            mobile-measure := Text { visible: false; text: Settings.update-label; font-size: 14px; }
                                         }
-                                        if Settings.about-message != "": Text { text: Settings.about-message; font-size: 13px; wrap: word-wrap; color: Theme.secondary; }
+                                        if Settings.about-message != "": Text { text: Language.t(Settings.about-message); font-size: 13px; wrap: word-wrap; color: Theme.secondary; }
                                         Rectangle { height: 10px; }
                                         HorizontalLayout {
                                             spacing: 8px;
@@ -3411,15 +3430,15 @@ export component SettingsDialog inherits Rectangle {
                                         spacing: 12px;
                                         update-button := ActionButton {
                                             width: max(188px, update-measure.preferred-width + 62px);
-                                            label: Settings.update-version == "" ? Language.t("Check for updates") : Language.t("Install") + " " + Settings.update-version;
-                                            icon: @image-url("icons/reset.svg"); centered-icon: true;
+                                            label: Settings.update-label; enabled: !Settings.update-busy;
+                                            icon: Settings.update-version == "" ? @image-url("icons/reset.svg") : @image-url("icons/download.svg"); centered-icon: true;
                                             clicked => { Settings.open-about-link(4); }
                                         }
                                         update-measure := Text {
                                             visible: false; text: update-button.label;
                                             font-size: 14px; font-weight: 500;
                                         }
-                                        Text { text: Settings.about-message; font-size: 13px; wrap: word-wrap; color: Theme.secondary; vertical-alignment: center; horizontal-stretch: 1; }
+                                        Text { text: Language.t(Settings.about-message); font-size: 13px; wrap: word-wrap; color: Theme.secondary; vertical-alignment: center; horizontal-stretch: 1; }
                                     }
                                     if !Shell.mobile && Settings.about-links-available: HorizontalLayout {
                                         spacing: 8px;
@@ -3591,7 +3610,7 @@ export component SettingsDialog inherits Rectangle {
                 border-width: 1px; border-color: Theme.ink.transparentize(0.90);
                 background: Theme.surface;
                 drop-shadow-color: #0008; drop-shadow-blur: Settings.legacy-effects ? 40px : 16px; drop-shadow-offset-y: 12px;
-                accessible-role: groupbox; accessible-label: "Reset all shortcuts";
+                accessible-role: groupbox; accessible-label: Language.t("Reset all shortcuts");
                 TouchArea {}
                 reset-focus := FocusScope {
                     init => { reset-cancel.activate(); }

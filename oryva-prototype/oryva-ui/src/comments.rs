@@ -29,14 +29,15 @@ use oryva_platform::account::comments::{Action, Comment, Update, supported};
 use slint::{ComponentHandle, Model, VecModel};
 use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
-type Prepared = (image::DynamicImage, Vec<u8>);
+type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+type Prepared = (Pixels, Vec<u8>);
 type Reply = mpsc::Receiver<Result<Update, &'static str>>;
 
 fn author_name<'a>(display: &'a str, username: &'a str, saved: &'a str) -> &'a str {
     [display.trim(), username.trim()].into_iter().find(|s| !s.is_empty()).unwrap_or(saved)
 }
 
-fn comment_row(c: &Comment, ui: &MainWindow, state: &mut State) -> CommentRow {
+fn comment_row(c: &Comment, ui: &MainWindow, state: &mut State, image: Option<&slint::Image>) -> CommentRow {
     let card = ui.global::<App>().get_account_profile();
     let own = c.mine && state.desktop.account_owner() == Some(card.owner.as_str());
     let author = if own { author_name(&card.display_name, &card.username, &c.author) } else { &c.author };
@@ -61,7 +62,20 @@ fn comment_row(c: &Comment, ui: &MainWindow, state: &mut State) -> CommentRow {
         relative: date.map(|t| relative_time(chrono::Utc::now().timestamp() - t.timestamp(), language)).unwrap_or_default().into(),
         body: c.text.as_str().into(),
         mine: c.mine, photo: c.has_photo,
+        attachment: image.cloned().unwrap_or_default(), fetched: image.is_some(),
     }
+}
+
+fn decode_photo(bytes: Vec<u8>) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(bytes),
+        image::ImageFormat::Jpeg,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 fn prepare_photo(image: image::DynamicImage) -> Option<Prepared> {
@@ -82,7 +96,7 @@ fn prepare_photo(image: image::DynamicImage) -> Option<Prepared> {
             .encode_image(&image)
             .ok()?;
         if bytes.len() <= 164_982 {
-            return Some((image, bytes));
+            return Some((crate::profile_media::crop_pixels(image.into_rgba8()), bytes));
         }
     }
     None
@@ -93,7 +107,9 @@ struct Discussion {
     navigate: Option<(String, String)>,
     key: Option<(String, String)>,
     pending: Option<Reply>,
-    author: Option<(u64, Reply)>,
+    enrichment: Option<(u64, bool, Reply)>,
+    decoding: Option<(u64, mpsc::Receiver<Option<Pixels>>)>,
+    photos: std::collections::HashMap<u64, slint::Image>,
     checked: std::collections::HashSet<u64>,
     items: Vec<Comment>,
     before: Option<u64>,
@@ -103,6 +119,10 @@ struct Discussion {
 }
 
 impl Discussion {
+    fn next_photo(&self, limit: usize) -> Option<&Comment> {
+        self.items.iter().take(limit).find(|c| c.has_photo && !self.photos.contains_key(&c.id))
+    }
+
     fn apply(&mut self, update: Update) {
         match update {
             Update::Page(page) => {
@@ -117,7 +137,10 @@ impl Discussion {
                 self.items.retain(|c| c.id != item.id);
                 self.items.insert(0, item);
             }
-            Update::Deleted(id) => self.items.retain(|c| c.id != id),
+            Update::Deleted(id) => {
+                self.items.retain(|c| c.id != id);
+                self.photos.remove(&id);
+            }
             Update::Photo(_) => {}
             Update::Profile(p) => self.navigate = Some((p.backend, p.social.username)),
         }
@@ -142,7 +165,6 @@ impl Discussion {
             };
             panel.set_rows(Default::default());
             panel.set_exact_dates(false);
-            panel.set_preview_open(false);
             panel.set_preview(Default::default());
             panel.set_attached(false);
             panel.set_viewer(Default::default());
@@ -151,6 +173,7 @@ impl Discussion {
             panel.set_error("".into());
             panel.set_more(false);
             panel.set_busy(false);
+            panel.set_uploading(false);
             panel.set_refreshing_authors(false);
             panel.set_available(false);
         }
@@ -173,7 +196,7 @@ impl Discussion {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Ok(Ok(Some((image, bytes)))) => {
                     panel.set_error("".into());
-                    panel.set_preview(crate::profile_media::display(&image));
+                    panel.set_preview(slint::Image::from_rgba8(image));
                     self.photo = Some(bytes);
                     panel.set_attached(true);
                 }
@@ -192,24 +215,13 @@ impl Discussion {
             };
             self.pending = None;
             panel.set_busy(false);
+            panel.set_uploading(false);
             match result {
-                Ok(Update::Photo(bytes)) => {
-                    let mut reader = image::ImageReader::with_format(
-                        std::io::Cursor::new(bytes),
-                        image::ImageFormat::Jpeg,
-                    );
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(512);
-                    limits.max_image_height = Some(512);
-                    reader.limits(limits);
-                    if let Ok(image) = reader.decode() {
-                        panel.set_viewer(crate::profile_media::display(&image));
-                    } else {
-                        panel.set_error("Could not load or prepare the photo.".into());
-                    }
-                }
                 Ok(update) => {
-                    if matches!(update, Update::Posted(_)) {
+                    if let Update::Posted(item) = &update {
+                        if item.has_photo && self.photo.is_some() {
+                            self.photos.insert(item.id, panel.get_preview());
+                        }
                         panel.set_draft("".into());
                         self.photo = None;
                         panel.set_preview(Default::default());
@@ -218,7 +230,7 @@ impl Discussion {
                     self.apply(update);
                     panel.set_available(self.loaded);
                     panel.set_more(self.before.is_some());
-                    let rows = self.items.iter().map(|c| comment_row(c, ui, state)).collect::<Vec<_>>();
+                    let rows = self.items.iter().map(|c| comment_row(c, ui, state, self.photos.get(&c.id))).collect::<Vec<_>>();
                     panel.set_rows(Rc::new(VecModel::from(rows)).into());
                     panel.set_refreshing_authors(true);
                 }
@@ -231,42 +243,70 @@ impl Discussion {
         }
         let action = if changed {
             Action::Read(None)
+        } else if let Some(Action::Photo(id)) = action {
+            self.photos.remove(&id);
+            panel.set_refreshing_authors(true);
+            return;
         } else if let Some(action) = action {
             action
         } else {
-            // Resolve one public profile at a time without disabling the composer.
-            if let Some((id, rx)) = &self.author {
-                match rx.try_recv() {
+            // Resolve one attachment or profile at a time without disabling the composer.
+            if let Some((id, rx)) = &self.decoding {
+                let rgba = match rx.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => return,
-                    Ok(Ok(Update::Profile(p))) => {
-                        if let Some((i, c)) = self.items.iter_mut().enumerate().find(|(_, c)| c.id == *id) {
-                            c.author = author_name(p.display_name.as_deref().unwrap_or_default(),
-                                &p.social.username, &c.author).to_owned();
-                            c.avatar = p.avatar_url;
-                            panel.get_rows().set_row_data(i, comment_row(c, ui, state));
+                    result => result.ok().flatten(),
+                };
+                if let Some((i, c)) = self.items.iter().enumerate().find(|(_, c)| c.id == *id) {
+                    let image = rgba.map(slint::Image::from_rgba8);
+                    self.photos.insert(*id, image.unwrap_or_default());
+                    panel.get_rows().set_row_data(i, comment_row(c, ui, state, self.photos.get(id)));
+                }
+                self.decoding = None;
+            }
+            if let Some((id, photo, rx)) = &self.enrichment {
+                let result = rx.try_recv();
+                if matches!(result, Err(mpsc::TryRecvError::Empty)) { return; }
+                if let Some((i, c)) = self.items.iter_mut().enumerate().find(|(_, c)| c.id == *id) {
+                    if *photo {
+                        if let Ok(Ok(Update::Photo(bytes))) = result {
+                            let (tx, rx) = mpsc::sync_channel(1);
+                            self.decoding = Some((*id, rx));
+                            let _ = std::thread::Builder::new().name("comment-photo".into()).spawn(move || {
+                                let _ = tx.send(decode_photo(bytes).map(|image| crate::profile_media::crop_pixels(image.into_rgba8())));
+                            });
+                            self.enrichment = None;
+                            return;
                         }
+                        self.photos.insert(*id, Default::default());
+                    } else if let Ok(Ok(Update::Profile(p))) = result {
+                        c.author = author_name(p.display_name.as_deref().unwrap_or_default(),
+                            &p.social.username, &c.author).to_owned();
+                        c.avatar = p.avatar_url;
                     }
-                    _ => {} // Private or unavailable profile: retain the published snapshot.
+                    panel.get_rows().set_row_data(i, comment_row(c, ui, state, self.photos.get(id)));
                 }
-                self.author = None;
+                self.enrichment = None;
             }
-            let limit = if ui.global::<crate::Shell>().get_mobile() && !ui.global::<App>().get_open_comments() { 1 } else { self.items.len() };
-            if let Some(c) = self.items.iter().take(limit).find(|c| !c.mine && !self.checked.contains(&c.id)) {
+            let collapsed = ui.global::<crate::Shell>().get_mobile() && !ui.global::<App>().get_open_comments();
+            let limit = if collapsed { 1 } else { self.items.len() };
+            let photo = self.next_photo(limit).map(|c| c.id);
+            let author = || self.items.iter().take(limit).find(|c| !c.mine && !self.checked.contains(&c.id)).map(|c| c.id);
+            if let Some(id) = photo.or_else(author) {
                 let (result, rx) = mpsc::sync_channel(1);
-                let command = Command::Comments { owner: owner.clone(), track: track.clone(), action: Action::Profile(c.id), result };
+                let action = if photo.is_some() { Action::Photo(id) } else { Action::Profile(id) };
+                let command = Command::Comments { owner: owner.clone(), track: track.clone(), action, result };
                 if state.account_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok()) {
-                    self.checked.insert(c.id);
-                    self.author = Some((c.id, rx));
+                    if photo.is_none() { self.checked.insert(id); }
+                    self.enrichment = Some((id, photo.is_some(), rx));
                 }
             }
-            panel.set_refreshing_authors(self.author.is_some());
+            panel.set_refreshing_authors(self.enrichment.is_some());
             return;
         };
         let action = match action {
             Action::Read(_) if self.loaded && self.before.is_none() => return,
             Action::Read(_) => Action::Read(self.before),
             Action::Delete(id) if !self.items.iter().any(|c| c.id == id && c.mine) => return,
-            Action::Photo(id) if !self.items.iter().any(|c| c.id == id && c.has_photo) => return,
             Action::Profile(id) if !self.items.iter().any(|c| c.id == id) => return,
             Action::Post(_, _) if !self.loaded => return,
             Action::Post(text, _) => {
@@ -280,6 +320,7 @@ impl Discussion {
             other => other,
         };
         panel.set_confirm("".into());
+        let uploading = matches!(action, Action::Post(_, Some(_)));
         let (result, rx) = mpsc::sync_channel(1);
         let command = Command::Comments {
             owner: owner.clone(),
@@ -293,6 +334,7 @@ impl Discussion {
             .is_some_and(|tx| tx.send(command).is_ok())
         {
             self.pending = Some(rx);
+            panel.set_uploading(uploading);
             panel.set_error("".into());
             panel.set_busy(true);
         } else {
@@ -440,7 +482,7 @@ fn photo_preview_composites_transparency_and_preserves_aspect_ratio() {
     let (preview, jpg) = prepare_photo(image::DynamicImage::new_rgba8(32, 16)).unwrap();
     assert_eq!((preview.width(), preview.height()), (512, 256));
     assert!(jpg.len() <= 164_982);
-    let decoded = image::load_from_memory(&jpg).unwrap().to_rgb8();
+    let decoded = decode_photo(jpg).unwrap().to_rgb8();
     assert_eq!(decoded.get_pixel(0, 0).0, [255; 3]);
 }
 
@@ -465,8 +507,16 @@ fn overlapping_comment_pages_keep_order_and_remove_only_acknowledged_id() {
         items: vec![item(4), item(3)],
         next: None,
     }));
-    discussion.apply(Update::Posted(item(6)));
+    discussion.items[1].has_photo = true;
+    assert!(discussion.next_photo(1).is_none());
+    assert_eq!(discussion.next_photo(3).unwrap().id, 4);
+    discussion.apply(Update::Posted(Comment { has_photo: true, ..item(6) }));
+    assert_eq!(discussion.next_photo(1).unwrap().id, 6);
+    discussion.photos.insert(6, Default::default());
+    assert!(discussion.next_photo(1).is_none());
+    discussion.photos.insert(4, Default::default());
     discussion.apply(Update::Deleted(4));
+    assert!(!discussion.photos.contains_key(&4));
     assert_eq!(
         discussion.items.iter().map(|c| c.id).collect::<Vec<_>>(),
         [6, 5, 3]

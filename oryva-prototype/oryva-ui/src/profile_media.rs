@@ -115,7 +115,7 @@ pub(super) fn display(image: &DynamicImage) -> Image {
     Image::from_rgba8(crop_pixels(image.to_rgba8()))
 }
 
-fn crop_pixels(rgba: image::RgbaImage) -> SharedPixelBuffer<Rgba8Pixel> {
+pub(super) fn crop_pixels(rgba: image::RgbaImage) -> SharedPixelBuffer<Rgba8Pixel> {
     SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         rgba.as_raw(),
         rgba.width(),
@@ -285,7 +285,7 @@ pub(super) fn install(
             }
             #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
             {
-                auth.set_message("The cover file picker is unavailable on this platform.".into());
+                auth.set_message("File picker not implemented on this platform".into());
                 return;
             }
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]

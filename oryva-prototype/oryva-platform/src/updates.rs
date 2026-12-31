@@ -107,6 +107,10 @@ pub fn check(installed: &str) -> Result<Option<Update>> {
 }
 
 impl Update {
+    pub fn size_bytes(&self) -> u64 {
+        self.asset.size
+    }
+
     pub fn download(self, dir: PathBuf) -> Result<PathBuf> {
         let response = get(
             format!(
@@ -170,6 +174,7 @@ mod tests {
             }],
         };
         assert!(select(release(), "2.0.10", "test.apk").unwrap().is_none());
+        assert_eq!(select(release(), "2.0.9", "test.apk").unwrap().unwrap().size_bytes(), 3);
         assert!(select(release(), "2.1.0", "test.apk").unwrap().is_none());
         assert!(select(release(), "2.0.9", "other.apk").is_err());
         assert!(

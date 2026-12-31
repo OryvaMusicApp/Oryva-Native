@@ -930,7 +930,7 @@ fn exercise(ui: &MainWindow, step: i32) -> Result<(), &'static str> {
             click(window, 35.0, 40.0);
         }
         2 => {
-            require(ui.get_sidebar_width() == 58.0, "sidebar did not collapse")?;
+            require(ui.get_sidebar_width() == 64.0, "sidebar did not collapse")?;
             click(window, 35.0, 152.0);
         }
         3 => {

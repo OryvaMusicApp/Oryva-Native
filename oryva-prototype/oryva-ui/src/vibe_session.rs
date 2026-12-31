@@ -374,7 +374,8 @@ impl Profile {
         let taste = if first && !latest.likes_synced { taste } else { latest.taste(history) };
         let eligible = candidates.len();
         let share = self.character.familiar_share(self.mood, !self.language.any());
-        let selected = taste.select(candidates, self.character, BATCH, &excluded, &pool_ids, share, &mut rng);
+        let mut selected = taste.select(candidates, self.character, BATCH, &excluded, &pool_ids, share, &mut rng);
+        if first && self.character == Character::Default { taste.personalize_start(&mut selected); }
         playback_debug(format_args!(
             "stage=vibe_batch run={} signals_ms={} pools_ms={} radio_ms={} filter_pick_ms={} seeds={} candidates={} eligible={} selected={} partial_errors={} elapsed_ms={}",
             if first { "start" } else { "refill" }, (pools_at - started).as_millis(),

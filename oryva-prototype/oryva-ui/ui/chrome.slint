@@ -307,10 +307,11 @@ export component OryvaSidebar inherits Rectangle {
             root.tooltip-visible = false;
         }
     }
-    width: Shell.expanded ? 200px : 58px;
+    width: Shell.expanded ? 200px : 64px;
     animate width { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     border-radius: 16px;
-    property <float> expansion: clamp((self.width - 58px) / 142px, 0, 1);
+    property <float> expansion: clamp((self.width - 64px) / 136px, 0, 1);
+    property <length> side-padding: 14px - 3px * expansion;
     background: @linear-gradient(90deg, Theme.surface.transparentize(0.5 * self.expansion) 0%, Theme.surface.transparentize(0.72 * self.expansion) 100%);
     backdrop-blur: page == 0 ? 18px * self.expansion : 0px;
     clip: true;
@@ -328,7 +329,7 @@ export component OryvaSidebar inherits Rectangle {
         double-clicked => { root.drag(true); }
     }
     logo := ChromeButton {
-        x: 11px; y: 16px; height: 36px; width: parent.width - 22px;
+        x: root.side-padding; y: 16px; height: 36px; width: parent.width - 2 * self.x;
         icon: @image-url("icons/oryva-symbol.svg"); icon-size: 34px; icon-left: 1px;
         selected: true; nav: true;
         caption: "Oryva"; caption-size: 14px; caption-weight: 600; caption-left: 43px;
@@ -357,7 +358,7 @@ export component OryvaSidebar inherits Rectangle {
         { label: "Library", icon: @image-url("icons/library.svg"), page: 3 },
         { label: "Liked Songs", icon: @image-url("icons/liked.svg"), page: 1 },
     ]: ChromeButton {
-        x: 11px; y: 80px + i * 48px; width: parent.width - 22px; height: 36px;
+        x: root.side-padding; y: 80px + i * 48px; width: parent.width - 2 * self.x; height: 36px;
         label: Language.t(entry.label); caption: self.label; icon: entry.icon; icon-size: 26px; icon-left: 5px;
         nav: true;
         property <bool> tooltip-active: self.hovered || self.focused;
@@ -374,10 +375,11 @@ export component OryvaSidebar inherits Rectangle {
     }
     pin-list := Flickable {
         interactive: root.drag-index < 0;
-        x: 8px; y: 285px; width: parent.width - 16px; height: max(0px, parent.height - 345px);
+        x: root.side-padding - 3px; y: 285px; width: parent.width - 2 * self.x; height: max(0px, parent.height - 355px);
         content-height: max(self.height, root.pins.length * 46px - 6px);
         content-width: self.width;
         for pin[i] in root.pins: slot := Rectangle {
+            property <string> title: Language.imported-title(Language.selected, pin.provider, pin.title);
             x: 3px;
             y: i * 46px;
             property <bool> dragging: root.drag-index == i && root.drop-index >= 0;
@@ -434,7 +436,7 @@ export component OryvaSidebar inherits Rectangle {
             Text {
                 x: Shell.expanded ? 44px : 40px;
                 width: 126px;
-                text: pin.title;
+                text: slot.title;
                 font-size: 13px;
                 font-weight: 500;
                 color: Theme.foreground;
@@ -446,11 +448,11 @@ export component OryvaSidebar inherits Rectangle {
             }
             }
             accessible-role: button;
-            accessible-label: pin.title;
+            accessible-label: slot.title;
             accessible-action-default => { root.open-pin(i); }
             property <bool> tooltip-active: pin-hit.has-hover && root.drag-index < 0;
             changed tooltip-active => {
-                root.track-tooltip(self.tooltip-active, pin.title, pin-list.y + pin-list.content-y + self.y + self.height / 2);
+                root.track-tooltip(self.tooltip-active, slot.title, pin-list.y + pin-list.content-y + self.y + self.height / 2);
             }
             pin-hit := TouchArea {
                 property <bool> moved-pin;
@@ -488,8 +490,17 @@ export component OryvaSidebar inherits Rectangle {
             }
         }
     }
+    Rectangle {
+        y: parent.height - 70px; height: 6px; background: Theme.canvas;
+        for bottom in [false, true]: Path {
+            x: parent.width - 16px; y: bottom ? 6px : -16px;
+            width: 16px; height: 16px; fill: Theme.canvas;
+            transform-rotation: bottom ? 90deg : 180deg;
+            commands: "M0 0 H16 C7.16 0 0 7.16 0 16 Z";
+        }
+    }
     ChromeButton {
-        x: 11px; y: parent.height - 52px; width: parent.width - 22px; height: 36px;
+        x: root.side-padding; y: parent.height - 50px; width: parent.width - 2 * self.x; height: 36px;
         label: Language.t("Settings"); caption: self.label; icon: @image-url("icons/settings.svg");
         icon-size: 26px; icon-left: 5px; nav: true; selected: Shell.settings-open;
         property <bool> tooltip-active: self.hovered || self.focused;
@@ -528,6 +539,36 @@ export component SidebarTooltip inherits Rectangle {
     }
 }
 
+export component ScrollHint inherits Rectangle {
+    in property <length> content;
+    in-out property <length> offset;
+    visible: !Shell.mobile && content > self.height + 1px;
+    width: 9px;
+    property <length> travel: max(1px, self.height - thumb.height);
+    thumb := Rectangle {
+        width: hit.has-hover || hit.pressed ? 5px : 3px;
+        height: min(parent.height, max(24px, parent.height * parent.height / max(root.content, 1px)));
+        y: root.travel * clamp(-root.offset / max(1px, root.content - root.height), 0, 1);
+        border-radius: 3px;
+        background: Theme.ink.with-alpha(hit.has-hover || hit.pressed ? 0.52 : 0.24);
+        animate width, background { duration: 140ms; easing: ease-out; }
+    }
+    hit := TouchArea {
+        property <length> grab;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                self.grab = self.mouse-y >= thumb.y && self.mouse-y <= thumb.y + thumb.height
+                    ? self.mouse-y - thumb.y : thumb.height / 2;
+                self.seek();
+            }
+        }
+        function seek() {
+            root.offset = -clamp((self.mouse-y - self.grab) / root.travel, 0, 1) * (root.content - root.height);
+        }
+        moved => { if self.pressed { self.seek(); } }
+    }
+}
+
 export component WindowControls inherits Rectangle {
     in property <bool> fullscreen: false;
     in property <bool> over-artwork;
@@ -544,13 +585,13 @@ export component WindowControls inherits Rectangle {
         padding-bottom: root.fullscreen ? 0px : 2px;
         spacing: root.fullscreen ? 2px : 10px;
         ChromeButton {
-            label: "Minimize"; width: 26px; height: 26px; radius: 6px; icon-size: 14px;
+            label: Language.t("Minimize"); width: 26px; height: 26px; radius: 6px; icon-size: 14px;
             icon: @image-url("icons/minimize.svg"); selected: true; nav: true;
             tint: root.icon-color; hover-background: root.button-hover;
             clicked => { Shell.window-action(0); }
         }
         ChromeButton {
-            label: Shell.maximized ? "Restore" : "Maximize";
+            label: Language.t(Shell.maximized ? "Restore" : "Maximize");
             width: 26px; height: 26px; radius: 6px; icon-size: 14px;
             icon: Shell.maximized ? @image-url("icons/restore.svg") : @image-url("icons/maximize.svg");
             selected: true; nav: true;
@@ -558,7 +599,7 @@ export component WindowControls inherits Rectangle {
             clicked => { Shell.window-action(1); }
         }
         ChromeButton {
-            label: "Close"; width: 26px; height: 26px; radius: 6px; icon-size: 14px;
+            label: Language.t("Close"); width: 26px; height: 26px; radius: 6px; icon-size: 14px;
             icon: @image-url("icons/close.svg"); selected: true; nav: true;
             tint: self.hovered ? #fff : root.icon-color;
             hover-background: #e81123;

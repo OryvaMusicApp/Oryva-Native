@@ -81,11 +81,19 @@ impl ImportAlbum {
             let name = crate::chart_match::normalize(title);
             name == key || matches!(name.strip_prefix(&key), Some(" deluxe" | " deluxe version" | " deluxe edition" | " expanded edition"))
         };
-        let mut ids: Vec<_> = hits.into_iter().filter_map(|hit| match hit {
+        let releases = |hits: Vec<SearchResult>| hits.into_iter().filter_map(|hit| match hit {
             SearchResult::Album(hit) if same_release(&hit.title) => Some(hit.id),
             _ => None,
-        }).take(3).collect();
+        }).take(3).collect::<Vec<_>>();
+        let mut ids = releases(hits);
+        let mut retried = false;
         for i in 0..4 {
+            // Some catalog indexes only return the release for its exact title.
+            if !retried && i == ids.len() && self.recordings.iter().all(Option::is_none) && !cancelled() {
+                retried = true;
+                let alternatives = releases(catalog.search_typed_collections(&self.title, "album").unwrap_or_default());
+                for id in alternatives { if !ids.contains(&id) { ids.push(id); } }
+            }
             let Some(id) = ids.get(i) else { break };
             if cancelled() { return; }
             let details = if let Some((details, editions)) = catalog.album_with_editions(id, true) {

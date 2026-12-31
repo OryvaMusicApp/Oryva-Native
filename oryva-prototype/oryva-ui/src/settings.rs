@@ -33,12 +33,13 @@ fn update(ui: &MainWindow) {
     }
     let approved = settings.get_update_version().to_string();
     settings.set_update_busy(true);
+    settings.set_up_to_date(false);
     settings.set_about_message(if approved.is_empty() { "Checking for updates…" } else { "Downloading update…" }.into());
     let weak = ui.as_weak();
     let worker = std::thread::Builder::new().name("oryva-update".into()).spawn(move || {
         let result = oryva_platform::updates::check(&installed).and_then(|offer| {
-            let Some(offer) = offer else { return Ok((String::new(), false)); };
-            if approved != offer.version { return Ok((offer.version, false)); }
+            let Some(offer) = offer else { return Ok((None, false)); };
+            if approved != offer.version { return Ok((Some(offer), false)); }
             let dir = crate::desktop::profile_dir().map_err(|_| "missing profile")?.join("updates");
             let path = offer.download(dir)?;
             #[cfg(target_os = "windows")]
@@ -57,7 +58,7 @@ fn update(ui: &MainWindow) {
             }
             #[cfg(target_os = "android")]
             let _ = path;
-            Ok((String::new(), true))
+            Ok((None, true))
         });
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let settings = ui.global::<Settings>();
@@ -65,10 +66,14 @@ fn update(ui: &MainWindow) {
             settings.set_update_version("".into());
             let message = match result {
                 Err(_) => "Could not check or install the update. Please retry.",
-                Ok((version, false)) if version.is_empty() => "Oryva is up to date.",
-                Ok((version, false)) => {
-                    settings.set_update_version(version.into());
-                    "Update available."
+                Ok((None, false)) => {
+                    settings.set_up_to_date(true);
+                    ""
+                }
+                Ok((Some(offer), false)) => {
+                    settings.set_update_size(format!("{:.1} MB", offer.size_bytes() as f64 / 1_000_000.).into());
+                    settings.set_update_version(offer.version.into());
+                    ""
                 }
                 #[cfg(target_os = "android")]
                 Ok((_, true)) if !crate::android_media::install_update() => "Allow Oryva to install updates and retry.",
@@ -2416,6 +2421,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(&(id, _)) = THEMES.get(index as usize) else {
                 return;
             };
+            if ui.global::<crate::Shell>().get_settings_open() && !ui.global::<App>().get_reduced_motion()
+                && ui.global::<Settings>().get_theme() != index
+                && let Ok(snapshot) = ui.window().take_snapshot() {
+                ui.global::<Settings>().set_previous_theme(slint::Image::from_rgba8(snapshot));
+            }
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
             if prefs.theme_preset == id { return; }

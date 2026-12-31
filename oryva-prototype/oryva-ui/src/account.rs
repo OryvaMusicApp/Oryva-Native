@@ -2024,7 +2024,7 @@ pub fn install(
                     let name = input.strip_prefix('@').unwrap_or(input);
                     if name == auth.get_username().as_str() { return; }
                     if !(3..=30).contains(&name.len()) || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
-                        auth.set_message("Use 3–30 lowercase letters, digits or underscores for your username.".into());
+                        auth.set_message("Username must be 3-30 lowercase letters, numbers, or underscores.".into());
                         return;
                     }
                     serde_json::json!({ "username": name })

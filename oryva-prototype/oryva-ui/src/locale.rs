@@ -119,7 +119,7 @@ pub(super) fn imported_title(locale: usize, provider: &str, title: &str) -> Opti
     let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let title = normalize(title);
     let legacy = provider == "spotify" && {
-        let parts = title.split_once(['|', '-', '–', '—', ':']);
+        let parts = title.split_once(['|', '-', '–', '—', ':', '·']);
         let name = match parts {
             Some((a, b)) if a.trim() == "spotify" => b.trim(),
             Some((a, b)) if b.trim() == "spotify" => a.trim(),
@@ -374,6 +374,9 @@ pub(super) fn install(ui: &MainWindow) {
             .replace("{total}", &total.to_string())
             .into()
     });
+    language.on_imported_title(|i, provider, title| {
+        imported_title(i as usize, &provider, &title).map(SharedString::from).unwrap_or(title)
+    });
     language.on_translate(|i, source, argument| {
         let text = lookup(i as usize, &source);
         if argument.is_empty() {
@@ -473,6 +476,7 @@ mod tests {
         assert_eq!(imported_title(sr, "yandex", "Music from Yandex"), Some("Музика из Yandex-а"));
         assert_eq!(imported_title(sr, "", "Music from Yandex"), None);
         assert_eq!(imported_title(sr, "spotify", "Liked Songs · Morning"), None);
+        assert_eq!(imported_title(2, "spotify", "Liked Songs · Spotify"), Some("Избранное из Spotify"));
     }
 
     #[test]
@@ -480,6 +484,23 @@ mod tests {
         let ru = index("ru").unwrap();
         assert_eq!(lookup(ru, "Added {count}").replace("{count}", "1"), "Добавлено: 1");
         assert_eq!(lookup(ru, "Delete"), "Удалить");
+    }
+
+    #[test]
+    fn interface_has_one_row_for_every_literal_translation() {
+        assert_eq!(ROWS.len(), COPY.lines().skip(2).count());
+        for source in [include_str!("../ui/app.slint"), include_str!("../ui/settings.slint"),
+            include_str!("../ui/chrome.slint"), include_str!("../ui/appearance-picker.slint"),
+            include_str!("../ui/login.slint"), include_str!("../ui/menu.slint"),
+            include_str!("../ui/overlay.slint"), include_str!("../ui/player.slint"),
+            include_str!("../ui/settings-equalizer.slint"), include_str!("../ui/source-badge.slint")] {
+            for call in ["Language.t(\"", "Language.format(\""] {
+                for tail in source.split(call).skip(1) {
+                    let key = tail.split('"').next().unwrap();
+                    assert!(ROWS.contains_key(key), "missing translation: {key}");
+                }
+            }
+        }
     }
 
     #[test]
