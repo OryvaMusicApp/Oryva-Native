@@ -192,6 +192,7 @@ export component OryvaMenu inherits PopupWindow {
 }
 
 export component LibraryPopup inherits PopupWindow {
+    in property <bool> hide-for-snapshot;
     in property <bool> player-menu;
     in property <bool> borderless;
     in property <bool> can-go-back;
@@ -231,6 +232,7 @@ export component LibraryPopup inherits PopupWindow {
             opacity: panel.opacity;
         }
         panel := MenuSurface {
+            visible: !root.hide-for-snapshot;
             property <bool> entered;
             property <bool> closing;
             property <duration> close-duration: root.dropdown ? 130ms : 200ms;

@@ -163,6 +163,25 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 if !app.get_reduced_motion() {
                     assert!(ui.get_theme_intermediate_frame(), "theme switched without a circular transition");
                 }
+                // Choose another row in the same popup, restore Violet, then dismiss explicitly.
+                if popup_phase == 0 {
+                    click(window, right - 110.0, top + 325.0);
+                    assert_eq!(settings.get_theme(), 0, "theme menu closed after selection");
+                    popup_phase = 1;
+                    return;
+                }
+                if popup_phase == 1 {
+                    click(window, right - 110.0, top + 368.0);
+                    assert_eq!(settings.get_theme(), 2);
+                    popup_phase = 2;
+                    return;
+                }
+                if popup_phase == 2 {
+                    window.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                    popup_phase = 3;
+                    return;
+                }
+                popup_phase = 0;
                 #[cfg(any(target_os = "linux", windows))]
                 {
                     click(window, left + 222.0, top + 34.0);

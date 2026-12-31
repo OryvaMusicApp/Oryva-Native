@@ -41,6 +41,7 @@ export component AppearancePicker inherits Rectangle {
     out property <length> point-y: Shell.window-height / 2;
     chosen(index) => { Language.select(index); }
     private property <int> current;
+    private property <bool> capturing;
     width: login ? (root.selected == 17 && !root.theme ? max(136px, caption.preferred-width + 68px) : 136px) : max(130px, caption.preferred-width + 68px); height: 36px;
     border-radius: 10px;
     private property <bool> pointer-focus;
@@ -85,6 +86,7 @@ export component AppearancePicker inherits Rectangle {
         clicked => { root.pointer-focus = true; trigger.focus(); root.open(); }
     }
     choices := LibraryPopup {
+        hide-for-snapshot: root.capturing;
         dropdown: true; align-left: root.login; inset: 0px;
         panel-width: max(root.theme ? 150px : 220px, root.width);
         origin: root.absolute-position; button: root.absolute-position;
@@ -96,8 +98,16 @@ export component AppearancePicker inherits Rectangle {
         list-keys := FocusScope {
             height: choices.max-panel-height;
             function choose(index: int) {
-                choices.dismiss();
-                root.chosen(root.theme ? root.theme-order[index] : index);
+                if root.theme {
+                    root.current = index;
+                    // Keep the live popup above both snapshots, without baking a copy into either.
+                    root.capturing = true;
+                    root.chosen(root.theme-order[index]);
+                    root.capturing = false;
+                } else {
+                    choices.dismiss();
+                    root.chosen(index);
+                }
             }
             function scroll-to-current() {
                 let y = root.current * 43px;
