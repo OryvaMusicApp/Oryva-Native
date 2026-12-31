@@ -4557,7 +4557,6 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.11.4",
  "tray-icon",
- "ttf-parser",
  "unicode-segmentation",
  "url",
  "wayland-client",

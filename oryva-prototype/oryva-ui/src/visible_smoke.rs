@@ -195,12 +195,13 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
             }
             6 => {
                 assert!(!settings.get_show_quality() && !settings.get_show_diagnostics());
-                click(window, right - 182.0, top + 102.0);
+                click(window, right - 60.0, top + 102.0);
                 assert!(app.get_eq_enabled(), "equalizer switch did not change");
                 click(window, left + 222.0, top + 34.0);
                 click(window, left + 102.0, top + 282.0);
                 assert_eq!(settings.get_page(), crate::SettingsPage::Shortcuts);
                 assert_eq!(settings.get_shortcut_counts().iter().collect::<Vec<_>>(), [12, 9, 11]);
+                assert_eq!(settings.get_shortcut_rows().row_count(), 6);
                 settings.invoke_set_logout_downloads(0);
                 settings.invoke_change_option(crate::IntegrationOption::LogoutYoutube, true);
                 settings.invoke_bind_shortcut(ShortcutScope::System, ShortcutAction::Mute, Key::F9.into(), 0);
@@ -209,11 +210,12 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.invoke_find_shortcut(ShortcutScope::System, Key::F9.into(), 0), ShortcutAction::None);
                 click(window, left + 585.0, top + 96.0);
                 assert_eq!(settings.get_shortcut_scope(), ShortcutScope::Overlay);
+                assert_eq!(settings.get_shortcut_rows().iter().map(|row| row.entries.row_count()).collect::<Vec<_>>(), [2, 2, 2, 2, 1]);
                 assert_eq!(settings.get_shortcut_rows().iter().map(|row| row.entries.row_count()).sum::<usize>(), 9);
             }
             7 => {
-                click(window, right - 80.0, top + 511.0);
-                click(window, right - 65.0, top + 561.0);
+                click(window, right - 80.0, top + 578.0);
+                click(window, right - 65.0, top + 628.0);
                 assert!(!settings.get_volume_repeats(), "repeat mode did not change");
                 assert_eq!(settings.get_volume_step(), 10, "volume step did not change");
                 window.dispatch_event(WindowEvent::PointerScrolled {
@@ -810,6 +812,18 @@ pub fn start_audio_transport(ui: &MainWindow, state: Rc<RefCell<State>>) -> Time
                 crate::connect::exercise_transport(&ui, &mut state.borrow_mut());
             }
             9 if !playing && position.abs_diff(3000) < 120 => {
+                app.invoke_play_pause();
+            }
+            10 if playing && app.get_playing() => {
+                app.invoke_sleep_timer(-1);
+                assert_eq!(app.get_sleep_remaining(), "End of track");
+                app.invoke_sleep_timer(0);
+                assert!(app.get_sleep_remaining().is_empty() && app.get_playing());
+                app.invoke_sleep_timer(30);
+                assert_eq!(app.get_sleep_remaining(), "00:30:00");
+                state.borrow_mut().update_sleep_timer(&ui, Instant::now() + Duration::from_secs(1801));
+                assert!(app.get_sleep_remaining().is_empty() && !app.get_playing());
+                println!("SLEEP_TIMER_SMOKE_OK cancel=true expiry=true");
                 println!("PLAYER_TOOLS_SMOKE_OK shuffle=true repeat=true eq=true queue=true fullscreen_seek=true quality_escape=true devices_escape=true");
                 println!("CONNECT_TRANSPORT_SMOKE_OK targeted=true stale_rejected=true pause=true volume=true seek=true pcm=true");
                 println!("AUDIO_TRANSPORT_SMOKE_OK play=true pause=true seek=true resume=true next=true fullscreen=true pcm=true");
@@ -3280,6 +3294,44 @@ mod menu_tests {
     }
 
     #[test]
+    fn sleep_wheels_follow_touch_and_accept_scroll_without_moving_settings() {
+        use i_slint_core::{input::TouchPhase::*, lengths::LogicalPoint, platform::InternalEvent};
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(390, 390));
+        ui.global::<Auth>().set_locked(false);
+        let settings = ui.global::<crate::Settings>();
+        settings.set_page(crate::SettingsPage::Audio);
+        settings.set_show_quality(false);
+        let selected = Rc::new(Cell::new(-1));
+        ui.global::<App>().on_sleep_timer({ let value = selected.clone(); move |n| value.set(n) });
+        ui.global::<Shell>().set_settings_open(true);
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        settings.set_mobile_detail(true);
+        clock.settled_frame(&ui);
+        let window = ui.window();
+        let touch = |phase, y| window.dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+            id: 0, position: LogicalPoint::new(252., y), phase,
+            event_time: None, history: Default::default(),
+        }));
+        touch(Started, 198.);
+        touch(Moved, 181.);
+        touch(Moved, 132.);
+        touch(Ended, 132.);
+        clock.settled_frame(&ui);
+        click(window, 255., 283.);
+        assert_eq!(selected.get(), 32);
+        window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(122., 198.), delta_x: 0., delta_y: -40.,
+        });
+        clock.settled_frame(&ui);
+        click(window, 255., 283.);
+        assert_eq!(selected.get(), 92);
+    }
+
+    #[test]
     fn mobile_balance_tracks_drag_and_locks_in_mono() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -3295,7 +3347,11 @@ mod menu_tests {
         let weak = ui.as_weak();
         settings.on_preview_balance(move |value| weak.upgrade().unwrap().global::<crate::Settings>().set_channel_balance(value));
         let commits = Rc::new(Cell::new(0));
-        settings.on_change_mix({ let n = commits.clone(); move |_, _, _, _| n.set(n.get() + 1) });
+        let weak = ui.as_weak();
+        settings.on_change_mix({ let n = commits.clone(); move |_, _, _, balance| {
+            n.set(n.get() + 1);
+            weak.upgrade().unwrap().global::<crate::Settings>().set_channel_balance(balance);
+        } });
         ui.global::<Shell>().set_settings_open(true);
         ui.show().unwrap();
         clock.settled_frame(&ui);
@@ -3342,6 +3398,13 @@ mod menu_tests {
         assert_eq!(commits.get(), 1);
         touch(Ended, 65., 65.);
         assert_eq!(commits.get(), 2);
+        for value in [-35, 6] {
+            settings.set_channel_balance(value);
+            clock.settled_frame(&ui);
+            click(window, 344., 80.);
+            assert_eq!(settings.get_channel_balance(), 0);
+        }
+        assert_eq!(commits.get(), 4);
     }
 
     #[test]
@@ -4779,6 +4842,7 @@ mod menu_tests {
         app.on_play_collection({ let hit = hit.clone(); move |p| hit.set(p) });
         app.on_pin_collection({ let hit = hit.clone(); move |_| hit.set(1) });
         app.on_share_detail({ let hit = hit.clone(); move || hit.set(2) });
+        app.on_save_detail_playlist({ let hit = hit.clone(); move || hit.set(3) });
         ui.window().set_size(PhysicalSize::new(390, 800));
         ui.show().unwrap();
         for width in [390, 320, 280] {
@@ -4788,9 +4852,11 @@ mod menu_tests {
                 image::save_buffer(std::path::PathBuf::from(dir).join(format!("artist-{width}.png")),
                     frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
             }
-            for (x, expected) in [(35., -3), (81., 1), (127., 2)] {
+            let w = width as f32;
+            for (x, y, expected) in [(w * 0.25, 215., -1), (w * 0.75, 215., 3),
+                (w * 0.16, 261., -3), (w / 2., 261., 2), (w * 0.84, 261., 1)] {
                 hit.set(0);
-                click(ui.window(), x, 261.);
+                click(ui.window(), x, y);
                 assert_eq!(hit.get(), expected, "artist actions at {width}px");
             }
         }

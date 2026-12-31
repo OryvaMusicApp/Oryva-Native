@@ -575,7 +575,7 @@ const MUTE: Shortcut = shortcut(
     );
 
 const SHORTCUTS: &[Shortcut] = &[
-    PLAY_PAUSE, NEXT, PREVIOUS, SEEK_FORWARD, SEEK_BACKWARD, VOLUME_UP, VOLUME_DOWN, MUTE,
+    PLAY_PAUSE, MUTE, PREVIOUS, NEXT, SEEK_BACKWARD, SEEK_FORWARD, VOLUME_DOWN, VOLUME_UP,
     SEARCH,
     shortcut(
         Action::Queue,
@@ -635,13 +635,13 @@ const SYSTEM_SHORTCUTS: &[Shortcut] = &[
         ALT | SHIFT,
     ),
     unassigned(PLAY_PAUSE),
-    unassigned(NEXT),
-    unassigned(PREVIOUS),
-    unassigned(SEEK_FORWARD),
-    unassigned(SEEK_BACKWARD),
-    unassigned(VOLUME_UP),
-    unassigned(VOLUME_DOWN),
     unassigned(MUTE),
+    unassigned(PREVIOUS),
+    unassigned(NEXT),
+    unassigned(SEEK_BACKWARD),
+    unassigned(SEEK_FORWARD),
+    unassigned(VOLUME_DOWN),
+    unassigned(VOLUME_UP),
     shortcut(Action::FocusMain, "focusMainWindow", "Show Oryva",
         "Focus and bring the main application window to front.", DefaultKey::Unassigned, 0),
 ];
@@ -972,20 +972,8 @@ fn matching_shortcuts<'a>(
 
 const UI_FONT_FAMILY: &str = "SF Pro Display";
 
-struct ShortcutFont {
-    family: &'static str,
-    data: &'static [u8],
-    index: u32,
-}
-
-fn shortcut_font() -> &'static ShortcutFont {
-    static FONT: OnceLock<ShortcutFont> = OnceLock::new();
-    FONT.get_or_init(|| ShortcutFont {
-        family: UI_FONT_FAMILY,
-        // Bundled from Element 26.1 for consistent SF Pro Display rendering.
-        data: include_bytes!("../assets/fonts/SFProDisplay-Medium.otf"),
-        index: 0,
-    })
+fn shortcut_columns(width: f32) -> usize {
+    if width >= 552.0 { 2 } else { 1 }
 }
 
 fn volume_keys_match(query: &str) -> bool {
@@ -1012,23 +1000,10 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
         return;
     }
 
-    // Measure the labels in the same face used by the cards before wrapping each row.
     let language = settings.get_shortcut_language() as usize;
-    let face = shortcut_font();
-    let font = ttf_parser::Face::parse(face.data, face.index)
-        .expect("bundled SF Pro Display font");
-    let text_width = |text: &str, size: f32, tracking: f32| {
-        let advance: u32 = text
-            .chars()
-            .filter_map(|ch| font.glyph_index(ch).and_then(|glyph| font.glyph_hor_advance(glyph)))
-            .map(u32::from)
-            .sum();
-        advance as f32 * size / f32::from(font.units_per_em()) + tracking * text.chars().count() as f32
-    };
-    let width = settings.get_shortcut_width();
+    let columns = shortcut_columns(settings.get_shortcut_width());
     let mut rows = Vec::new();
     let mut row = Vec::new();
-    let mut used = 0.0;
     for scope in ShortcutScope::ALL {
         if query.is_empty() && scope != settings.get_shortcut_scope() {
             continue;
@@ -1045,27 +1020,11 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
             } else {
                 shortcut_parts(&binding, ShortcutFormat::Keycap)
             };
-            let recording = settings.get_recording_scope() == scope
-                && settings.get_recording() == shortcut.action;
-            let key_width = if recording {
-                text_width(&settings.get_recording_hint(), 12.0, 0.0) + 20.0
-            } else {
-                keys.iter()
-                    .map(|key| (text_width(key, 12.0, -0.3) + 16.0).max(22.0))
-                    .sum::<f32>()
-                    + (keys.len() - 1) as f32 * 4.0
-            };
             let failed = scope == ShortcutScope::System
                 && settings.get_global_failed().iter().any(|a| a == shortcut.action);
-            let badge = if failed { "Shortcut unavailable" } else { scope.label() };
-            let label_width = text_width(crate::locale::lookup(language, shortcut.title), 13.5, 0.0)
-                .max(text_width(crate::locale::lookup(language, badge), 10.5, 0.2625) + 16.0);
-            let card_width = (72.0 + label_width + key_width + if customized { 30.0 } else { 0.0 }).min(width);
-            if !row.is_empty() && used + 8.0 + card_width > width {
+            if row.len() == columns {
                 rows.push(ShortcutRow { entries: model(std::mem::take(&mut row)) });
-                used = 0.0;
             }
-            used += card_width + if row.is_empty() { 0.0 } else { 8.0 };
             row.push(ShortcutEntry {
                 failed,
                 action: shortcut.action,
@@ -1073,7 +1032,6 @@ fn publish_shortcuts(settings: &Settings, prefs: &Preferences) {
                 title: shortcut.title.into(),
                 keys: model(keys.into_iter().map(Into::into).collect()),
                 customized,
-                card_width,
             });
         }
     }
@@ -2077,7 +2035,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.set_macos(cfg!(target_os = "macos"));
     #[cfg(target_os = "linux")]
     install_tray_help(ui);
-    settings.set_ui_font(shortcut_font().family.into());
+    settings.set_ui_font(UI_FONT_FAMILY.into());
     settings.set_shortcut_counts(model(
         ShortcutScope::ALL.map(|scope| visible_shortcuts(scope).count() as i32).to_vec(),
     ));
@@ -2786,6 +2744,17 @@ mod tests {
         assert_eq!(matching_entries(APPEARANCE, "язык")[0].id, SettingId::Language);
         assert_eq!(matching_entries(APPEARANCE, "idioma")[0].id, SettingId::Language);
         assert!(matching_entries(APPEARANCE, "youtube").is_empty());
+    }
+
+    #[test]
+    fn shortcut_grid_fits_two_equal_cards_or_one_on_narrow_screens() {
+        assert_eq!(shortcut_columns(551.0), 1);
+        for width in [552.0, 598.0, 900.0] {
+            assert_eq!(shortcut_columns(width), 2);
+            for (scope, rows) in ShortcutScope::ALL.into_iter().zip([6, 5, 6]) {
+                assert_eq!(visible_shortcuts(scope).count().div_ceil(shortcut_columns(width)), rows);
+            }
+        }
     }
 
     #[test]
