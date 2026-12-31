@@ -27,7 +27,7 @@ use oryva_audio::{Equalizer, Limiter, Reverb, normalize_eq_gains, RateConfig, Ra
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track as AudioTrack};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -183,6 +183,15 @@ fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
     })
 }
 
+/// Import and playback must agree on both the codec registry and the track.
+pub(crate) fn decodable_track(tracks: &[AudioTrack]) -> Option<(&AudioTrack, Box<dyn Decoder>)> {
+    tracks.iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .find_map(|track| {
+            codecs().make(&track.codec_params, &DecoderOptions::default())
+                .ok().map(|decoder| (track, decoder))
+        })
+}
+
 // Symphonia 0.5 can panic on a truncated WebM seek table. Discard the
 // parser on unwind; never continue reading from its partially updated state.
 fn guard_audio_reader<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -215,11 +224,7 @@ fn probe_media_source(source: Box<dyn MediaSource>, extension: Option<&str>) -> 
     let format = symphonia::default::get_probe()
         .format(&hint, stream, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
         .map_err(|error| format!("probe audio: {error}"))?.format;
-    let (track, decoder) = format.tracks().iter().filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-        .find_map(|track| {
-            codecs().make(&track.codec_params, &DecoderOptions::default())
-                .ok().map(|decoder| (track, decoder))
-        }).ok_or("no supported audio track")?;
+    let (track, decoder) = decodable_track(format.tracks()).ok_or("no supported audio track")?;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
     if sample_rate == 0 || sample_rate > 768_000 { return Err("unsupported audio sample rate".into()); }
     let channels = channel_count(&track.codec_params).unwrap_or(2) as usize;
@@ -1595,6 +1600,18 @@ mod tests {
     }
 
     #[test]
+    fn track_selection_skips_a_stream_the_decoder_cannot_open() {
+        use symphonia::core::{audio::Channels, codecs::{CodecParameters, CODEC_TYPE_PCM_S16LE}};
+        let mut params = CodecParameters::new();
+        params.for_codec(CODEC_TYPE_PCM_S16LE);
+        let first = AudioTrack::new(1, params.clone());
+        params.with_sample_rate(48000).with_channels(Channels::FRONT_LEFT)
+            .with_bits_per_sample(16).with_max_frames_per_packet(1024);
+        let tracks = [first, AudioTrack::new(2, params)];
+        assert_eq!(decodable_track(&tracks).unwrap().0.id, 2);
+    }
+
+    #[test]
     fn native_decoder_accepts_synthetic_ogg_opus() {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode("T2dnUwACAAAAAAAAAAA0F4I/AAAAAIvomloBE09wdXNIZWFkAQI4AYC7AAAAAABPZ2dTAAAAAAAAAAAAADQXgj8BAAAAO2D4bQE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MABPgTAAAAAAAANBeCPwIAAADuSsr3BgMDAwMDA/z//vz//vz//vz//vz//vz//g==").unwrap();
@@ -1602,6 +1619,10 @@ mod tests {
         file.write_all(&bytes).unwrap();
         file.flush().unwrap();
         validate_audio_file(file.path()).unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let record = crate::local_media::import(library.path(), file.path()).unwrap();
+        let stored = crate::local_media::audio_path(library.path(), &record.track.id).unwrap();
+        validate_audio_file(&stored).unwrap();
     }
 
 
