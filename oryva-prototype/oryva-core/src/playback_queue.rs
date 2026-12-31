@@ -57,6 +57,16 @@ pub struct QueueSnapshot<'a> {
     pub shuffle: bool,
 }
 
+/// Optional native session data. Keep the public queue snapshot compatible
+/// with the TypeScript player. Only occurrences hidden by shuffle need a
+/// second copy of their metadata; the rest refer to visible positions.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ShuffleOrder {
+    indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hidden: Vec<Arc<Track>>,
+}
+
 #[derive(Debug)]
 pub struct RefillRequest {
     session: u64,
@@ -73,8 +83,9 @@ pub struct PlaybackQueue {
     context_cover: Option<String>,
     repeat: RepeatMode,
     shuffled: bool,
+    // Unshuffled order for this run. Each occurrence shares its Arc with
+    // the displayed order, even when several rows have the same track ID.
     master: Vec<Arc<Track>>,
-    original_upcoming: Vec<Arc<Track>>,
     session: u64,
 }
 
@@ -89,7 +100,6 @@ impl Default for PlaybackQueue {
             repeat: RepeatMode::Off,
             shuffled: false,
             master: Vec::new(),
-            original_upcoming: Vec::new(),
             session: 0,
         }
     }
@@ -102,7 +112,6 @@ impl PlaybackQueue {
         i32::try_from(entries.len()).ok()?;
         let entries: Vec<_> = entries.into_iter().map(Arc::new).collect();
         Some(Self {
-            master: entries.clone(),
             current: Some(entries[selected].clone()),
             entries,
             cursor: selected as i32,
@@ -148,8 +157,44 @@ impl PlaybackQueue {
         }
     }
 
+    pub fn shuffle_order(&self) -> Option<ShuffleOrder> {
+        if !self.shuffled || self.master.is_empty() {
+            return None;
+        }
+        let positions: HashMap<_, _> = self.entries.iter().enumerate()
+            .map(|(i, track)| (Arc::as_ptr(track), i)).collect();
+        let mut hidden = Vec::new();
+        let indices = self.master.iter().map(|track| {
+            positions.get(&Arc::as_ptr(track)).copied().unwrap_or_else(|| {
+                let index = self.entries.len() + hidden.len();
+                hidden.push(track.clone());
+                index
+            })
+        }).collect();
+        Some(ShuffleOrder { indices, hidden })
+    }
+
+    pub fn restore_shuffle_order(&mut self, order: ShuffleOrder) {
+        if !self.shuffled || order.indices.len() != self.entries.len() + order.hidden.len() {
+            return;
+        }
+        // Require a permutation. Never apply a partial order or alias two
+        // occurrences if a saved index is stale or appears twice.
+        let mut slots: Vec<_> = self.entries.iter().cloned().chain(order.hidden).map(Some).collect();
+        if let Some(master) = order.indices.into_iter()
+            .map(|i| slots.get_mut(i)?.take()).collect::<Option<Vec<_>>>()
+        {
+            self.master = master;
+        }
+    }
+
     pub fn cursor(&self) -> i32 {
         self.cursor
+    }
+
+    fn master_cursor(&self) -> Option<usize> {
+        let current = self.entries.get(self.cursor as usize)?;
+        self.master.iter().position(|item| Arc::ptr_eq(item, current))
     }
 
     pub fn current(&self) -> Option<&Track> {
@@ -164,10 +209,17 @@ impl PlaybackQueue {
 
     /// Keep queue order, playback session and user-specific flags intact.
     pub fn enrich_metadata(&mut self, metadata: &Track) {
-        for item in self.current.iter_mut().chain(&mut self.entries)
-            .chain(&mut self.master).chain(&mut self.original_upcoming)
+        // Copy on write once per occurrence. Editing each copy independently
+        // would break the identity used by remove, play_next and unshuffle.
+        let mut updated = HashMap::<_, Arc<Track>>::new();
+        for item in self.current.iter_mut().chain(&mut self.entries).chain(&mut self.master)
             .filter(|item| item.id == metadata.id)
         {
+            let old = Arc::as_ptr(item);
+            if let Some(replacement) = updated.get(&old) {
+                *item = replacement.clone();
+                continue;
+            }
             let track = Arc::make_mut(item);
             if metadata.duration_ms > 0. { track.duration_ms = metadata.duration_ms; }
             if !metadata.cover_url.is_empty() { track.cover_url.clone_from(&metadata.cover_url); }
@@ -177,6 +229,7 @@ impl PlaybackQueue {
             }
             if metadata.album.is_some() { track.album.clone_from(&metadata.album); }
             if metadata.release_date.is_some() { track.release_date.clone_from(&metadata.release_date); }
+            updated.insert(old, item.clone());
         }
     }
 
@@ -277,7 +330,6 @@ impl PlaybackQueue {
             && next.get(index as usize).is_some_and(|item| item.id == selected.id)
         {
             self.master.clone_from(&next);
-            self.original_upcoming.clear();
             self.entries = next;
             self.update_context(options.context);
             self.select_manually(index, draw_index);
@@ -285,26 +337,17 @@ impl PlaybackQueue {
         }
         // A Connect handoff already carries the sender's exact playback order.
         let transferred = context == Some("connect");
-        let preserve = options.preserve_queue
-            || (!transferred && options.index.is_some()
-                && self.entries.len() == next.len()
-                && self
-                    .entries
-                    .get(index as usize)
-                    .is_some_and(|track| track.id == selected.id));
-        if !preserve {
+        if self.shuffled && !options.preserve_queue {
             self.master.clone_from(&next);
-            self.original_upcoming.clear();
-            if self.shuffled && !transferred && next.len() > 1 {
+            if !transferred && next.len() > 1 {
                 let at = slice_index(index, next.len());
                 let after = slice_index(index.saturating_add(1), next.len());
-                self.original_upcoming = next[after..].to_vec();
                 if next.get(index as usize).is_some() {
                     shuffle(&mut next[after..], &mut draw_index);
                 } else {
                     next.truncate(at);
                     next.push(selected.clone());
-                    let mut upcoming = self.original_upcoming.clone();
+                    let mut upcoming = self.master[after..].to_vec();
                     shuffle(&mut upcoming, &mut draw_index);
                     next.extend(upcoming);
                 }
@@ -334,7 +377,6 @@ impl PlaybackQueue {
             .unwrap_or_else(|| draw_index(self.master.len()));
         self.entries.clone_from(&self.master);
         let first = self.entries.remove(seed);
-        self.original_upcoming.clone_from(&self.entries);
         shuffle(&mut self.entries, &mut draw_index);
         self.entries.insert(0, first);
         self.shuffled = true;
@@ -350,7 +392,7 @@ impl PlaybackQueue {
         }
         self.entries.clear();
         self.entries.push(Arc::new(track));
-        self.original_upcoming.clear();
+        self.master.clear();
         self.select(0);
     }
 
@@ -367,17 +409,13 @@ impl PlaybackQueue {
         if session != self.session {
             return false;
         }
-        let mut additions: Vec<_> = tracks
+        let additions: Vec<_> = tracks
             .into_iter()
             .filter(|track| track.id != seed.id && allowed(track))
             .map(recommendation)
             .collect();
         if additions.is_empty() {
             return false;
-        }
-        if self.shuffled {
-            self.original_upcoming.clone_from(&additions);
-            shuffle(&mut additions, &mut draw_index);
         }
         let seed = self
             .current
@@ -387,6 +425,11 @@ impl PlaybackQueue {
         self.entries.clear();
         self.entries.push(seed);
         self.entries.extend(additions);
+        if self.shuffled {
+            // The user may have enabled shuffle while the request was pending.
+            self.master.clone_from(&self.entries);
+            shuffle(&mut self.entries[1..], &mut draw_index);
+        }
         true
     }
 
@@ -401,7 +444,7 @@ impl PlaybackQueue {
         })
     }
 
-    /// Append to the visible list only. Radio may advance within the same
+    /// Keep refills when restoring the unshuffled order. Radio may advance within the same
     /// context while a request is pending; normal autoplay is session-bound.
     /// Duplicates within one response are preserved, as in TypeScript.
     pub fn finish_refill(
@@ -430,6 +473,9 @@ impl PlaybackQueue {
             .map(recommendation)
             .collect();
         let added = additions.len();
+        if !self.master.is_empty() {
+            self.master.extend_from_slice(&additions);
+        }
         self.entries.extend(additions);
         added
     }
@@ -523,27 +569,23 @@ impl PlaybackQueue {
         let next = self.cursor.saturating_add(1).max(0) as usize;
         let next = next.min(self.entries.len());
         if !self.master.is_empty() {
-            let insert_at = self
-                .current()
-                .and_then(|current| self.master.iter().position(|item| item.id == current.id))
-                .map_or(self.master.len(), |index| index + 1);
+            let insert_at = if self.is_radio() {
+                // Radio uses this order only to rank unplayed picks.
+                0
+            } else {
+                self.master_cursor().map_or(next.min(self.master.len()), |index| index + 1)
+            };
             self.master.insert(insert_at, track.clone());
-        }
-        if self.shuffled {
-            self.original_upcoming.insert(0, track.clone());
         }
         self.entries.insert(next, track);
     }
 
-    pub fn play_next(&mut self, mut track: Track) -> PlaybackAction {
-        if self.entries.is_empty() {
-            track.queued_by_user = Some(true);
-            self.play_track(
-                track,
-                Vec::new(),
-                PlayOptions::default(),
-                |_| unreachable!(),
-            );
+    pub fn play_next(&mut self, track: Track) -> PlaybackAction {
+        // Reaching the end clears the selection but leaves the queue visible.
+        if self.current.is_none() || self.entries.is_empty() {
+            self.cursor = -1;
+            self.add_to_queue(track);
+            self.select(0);
             PlaybackAction::Play
         } else {
             self.add_to_queue(track);
@@ -555,7 +597,6 @@ impl PlaybackQueue {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.master.clear();
-        self.original_upcoming.clear();
         self.context = None;
         self.context_cover = None;
         if let Some(current) = &self.current {
@@ -578,8 +619,6 @@ impl PlaybackQueue {
         self.entries.get(index as usize)?;
         let removed = self.entries.remove(index as usize);
         self.master.retain(|entry| !Arc::ptr_eq(entry, &removed));
-        self.original_upcoming
-            .retain(|entry| !Arc::ptr_eq(entry, &removed));
         if index == self.cursor {
             if self.select(index) {
                 return Some(PlaybackAction::Play);
@@ -608,7 +647,6 @@ impl PlaybackQueue {
             !remove
         });
         self.master.retain(|track| !unavailable(track));
-        self.original_upcoming.retain(|track| !unavailable(track));
         if stop {
             self.clear_selection();
             self.session = self.session.wrapping_add(1);
@@ -627,7 +665,20 @@ impl PlaybackQueue {
         let legacy = restoring && self.is_radio();
         let start = slice_index(self.cursor.saturating_add(1), self.entries.len());
         let mut removed = HashSet::new();
-        let mut promoted = Vec::new();
+        // Shuffle hides other occurrences of the selected recording. Check
+        // future picks in that hidden set too, without touching its history.
+        if self.master.len() > self.entries.len() {
+            let visible: HashSet<_> = self.entries.iter().map(Arc::as_ptr).collect();
+            let after = self.master_cursor().map_or(0, |index| index + 1);
+            for track in &self.master[after..] {
+                if track.recommended == Some(true) && track.queued_by_user != Some(true)
+                    && !visible.contains(&Arc::as_ptr(track)) && !allowed(track)
+                {
+                    removed.insert(Arc::as_ptr(track));
+                }
+            }
+        }
+        let mut promoted = HashMap::new();
         let mut index = 0;
         self.entries.retain_mut(|track| {
             let upcoming = index >= start;
@@ -636,32 +687,23 @@ impl PlaybackQueue {
                 return true;
             }
             if (legacy || track.recommended == Some(true)) && !allowed(track) {
-                removed.insert(track.id.clone());
+                removed.insert(Arc::as_ptr(track));
                 return false;
             }
             if legacy && track.recommended != Some(true) {
                 let old = Arc::as_ptr(track);
                 Arc::make_mut(track).recommended = Some(true);
-                promoted.push((old, track.clone()));
+                promoted.insert(old, track.clone());
             }
             true
         });
-        let current = self.current.as_ref();
-        let keep = |track: &Arc<Track>| {
-            track.queued_by_user == Some(true)
-                || !removed.contains(&track.id)
-                || current.is_some_and(|current| current.id == track.id)
-        };
-        self.master.retain(keep);
-        self.original_upcoming.retain(keep);
-        if !promoted.is_empty() {
-            let promoted: HashMap<_, _> = promoted.into_iter().collect();
-            for entry in self.master.iter_mut().chain(&mut self.original_upcoming) {
-                if let Some(replacement) = promoted.get(&Arc::as_ptr(entry)) {
-                    *entry = replacement.clone();
-                }
+        self.master.retain_mut(|entry| {
+            let old = Arc::as_ptr(entry);
+            if let Some(replacement) = promoted.get(&old) {
+                *entry = replacement.clone();
             }
-        }
+            !removed.contains(&old)
+        });
         removed.len()
     }
 
@@ -676,10 +718,7 @@ impl PlaybackQueue {
         let track = self.entries.remove(from as usize);
         self.entries.insert(to as usize, track);
         self.cursor = cursor;
-        if self.shuffled {
-            self.original_upcoming =
-                self.entries[slice_index(cursor.saturating_add(1), size as usize)..].to_vec();
-        } else {
+        if self.shuffled && self.is_radio() {
             self.master.clone_from(&self.entries);
         }
         true
@@ -691,47 +730,52 @@ impl PlaybackQueue {
         if self.shuffled == enabled {
             return;
         }
+        self.shuffled = enabled;
         let cursor = self.cursor as usize;
+        if self.is_radio() {
+            // A station never wraps. Moving the cursor back into the original
+            // order would skip unheard picks and replay previously heard ones.
+            if cursor < self.entries.len() {
+                if enabled {
+                    self.master.clone_from(&self.entries);
+                    shuffle(&mut self.entries[cursor + 1..], &mut draw_index);
+                } else if !self.master.is_empty() {
+                    let ranks: HashMap<_, _> = self.master.iter().enumerate()
+                        .map(|(index, item)| (Arc::as_ptr(item), index)).collect();
+                    self.entries[cursor + 1..].sort_by_key(|item| {
+                        ranks.get(&Arc::as_ptr(item)).copied().unwrap_or(usize::MAX)
+                    });
+                }
+            }
+            if !enabled { self.master.clear(); }
+            return;
+        }
         let Some(current) = self.entries.get(cursor) else {
-            self.shuffled = enabled;
+            if !enabled && !self.master.is_empty() {
+                self.entries = std::mem::take(&mut self.master);
+            }
             return;
         };
         if enabled {
-            let source = if self.master.is_empty() {
-                &self.entries
-            } else {
-                &self.master
-            };
-            let mut upcoming: Vec<_> = source
+            // The visible list is authoritative here, including after resume,
+            // manual edits, refills or switching to a similar playlist.
+            let mut upcoming: Vec<_> = self.entries
                 .iter()
                 .filter(|item| item.id != current.id)
                 .cloned()
                 .collect();
             shuffle(&mut upcoming, &mut draw_index);
-            self.original_upcoming = self.entries[cursor + 1..].to_vec();
-            self.entries = std::iter::once(current.clone()).chain(upcoming).collect();
+            let shuffled = std::iter::once(current.clone()).chain(upcoming).collect();
+            self.master = std::mem::replace(&mut self.entries, shuffled);
             self.cursor = 0;
         } else {
-            if let Some(index) = self.master.iter().position(|item| Arc::ptr_eq(item, current))
+            if let Some(index) = self.master_cursor()
                 .or_else(|| self.master.iter().position(|item| item.id == current.id)) {
-                self.entries.clone_from(&self.master);
+                self.entries = std::mem::take(&mut self.master);
                 self.cursor = index as i32;
-            } else {
-                let reference = if self.master.is_empty() {
-                    &self.original_upcoming
-                } else {
-                    &self.master
-                };
-                let mut ranks = HashMap::with_capacity(reference.len());
-                for (index, item) in reference.iter().enumerate() {
-                    ranks.entry(item.id.as_str()).or_insert(index);
-                }
-                self.entries[cursor + 1..]
-                    .sort_by_key(|item| ranks.get(item.id.as_str()).copied().unwrap_or(usize::MAX));
             }
-            self.original_upcoming.clear();
+            self.master.clear();
         }
-        self.shuffled = enabled;
     }
 
     pub fn next_index(&self, auto_end: bool) -> Option<i32> {
