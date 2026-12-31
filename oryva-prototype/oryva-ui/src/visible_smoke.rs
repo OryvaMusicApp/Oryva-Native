@@ -2503,7 +2503,19 @@ pub fn start_home_account(ui: &MainWindow, settings_only: bool) -> Result<Timer,
         }
         if auth.get_locked() {
             if !auth.get_busy() {
-                eprintln!("HOME_ACCOUNT_SMOKE_FAIL sign-in restore={restore}");
+                // Only fixed labels may reach the public CI log.
+                let reason = match auth.get_message().as_str() {
+                    "Email or password is incorrect." => "credentials",
+                    "Unable to reach the server. Please check your connection." => "network",
+                    "The system credential store is unavailable. Unlock it and try again." => "vault",
+                    "The sign-in check could not be completed. Try again." => "proof",
+                    "The Oryva server refused the request." => "denied",
+                    "Too many requests. Wait a bit and try again." => "rate-limit",
+                    "The Oryva server returned an unexpected response." => "response",
+                    message if message.contains("browser verification") => "browser-verification",
+                    _ => "other",
+                };
+                eprintln!("HOME_ACCOUNT_SMOKE_FAIL sign-in restore={restore} reason={reason}");
                 std::process::exit(1);
             }
             return;

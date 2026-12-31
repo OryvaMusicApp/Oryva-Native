@@ -561,6 +561,12 @@ jobs:
           )
           run_smoke local-smoke 'LOCAL_MEDIA_SMOKE_OK imported=2 metadata=true reopen=true search=true queue=true remove=true'
           run_smoke playlist-search-smoke 'PLAYLIST_SEARCH_SMOKE_OK matches=3 queue=4 keyboard=true'
+      - name: Enable animation effects on the Windows runner for the transition test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Oryva -Name Motion -MemberDefinition '[DllImport("user32.dll")] public static extern bool SystemParametersInfoW(uint action, uint param, IntPtr value, uint flags);'
+          if (![Oryva.Motion]::SystemParametersInfoW(0x1043, 0, [IntPtr]1, 0)) { throw "Cannot enable client area animations" }
       - name: Exercise Settings controls and persistence (offline smoke)
         working-directory: oryva-prototype
         # Intel macOS took 203s on push and exceeded 120s in release CI.

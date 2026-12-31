@@ -64,7 +64,7 @@ fi
 version_name="2.0.0.${version_code:-local}"
 if [[ $stable == 1 ]]; then
     package=com.therikky.lane
-    version_code=20004
+    version_code=20005
     version_name=2.0.0
     name=Oryva-latest
 fi
