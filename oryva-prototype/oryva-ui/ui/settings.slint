@@ -148,6 +148,9 @@ export global Settings {
     in property <[int]> theme-order;
     in property <int> theme-row;
     in-out property <image> previous-theme;
+    in-out property <image> next-theme;
+    in-out property <color> previous-canvas;
+    in-out property <bool> revealing;
     in-out property <length> reveal-x;
     in-out property <length> reveal-y;
     in property <int> theme;
@@ -1891,7 +1894,11 @@ component ThemeColorPicker inherits Rectangle {
                     width: min(186px, root.width - 150px); height: 36px; label: Language.t("Save changes");
                     background: self.hovered ? root.accent.brighter(0.1) : root.accent;
                     text-color: #111216; font-weight: 600;
-                    enabled: root.parsed.alpha > 0; clicked => { root.save(); }
+                    enabled: root.parsed.alpha > 0; clicked => {
+                        Settings.reveal-x = self.absolute-position.x + self.width / 2;
+                        Settings.reveal-y = self.absolute-position.y + self.height / 2;
+                        root.save();
+                    }
                 }
             }
         }

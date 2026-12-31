@@ -1317,6 +1317,37 @@ fn search(settings: &Settings, prefs: &Preferences, text: &str) {
     settings.set_groups(model(groups));
 }
 
+fn theme_frame(ui: &MainWindow) -> slint::Image {
+    let size = ui.window().size();
+    ui.window().take_snapshot().ok()
+        .filter(|s| s.width() == size.width && s.height() == size.height)
+        .map(slint::Image::from_rgba8).unwrap_or_default()
+}
+
+fn change_theme(ui: &MainWindow, state: &Rc<RefCell<State>>, preset: Option<&str>, color: Option<String>) {
+    let settings = ui.global::<Settings>();
+    let animate = ui.global::<crate::Shell>().get_settings_open() && !ui.global::<App>().get_reduced_motion()
+        && !ui.global::<crate::Auth>().get_locked() && (preset.is_some() || settings.get_theme() == 10);
+    settings.set_revealing(false);
+    if animate {
+        settings.set_previous_canvas(ui.global::<Theme>().get_canvas());
+        settings.set_previous_theme(theme_frame(ui));
+    }
+    {
+        let mut state = state.borrow_mut();
+        let prefs = &mut state.desktop.player.preferences;
+        if let Some(id) = preset { prefs.theme_preset = id.into(); }
+        if let Some(color) = color { prefs.custom_color = color; }
+        prefs.theme_version = oryva_platform::connect::now().max(prefs.theme_version.saturating_add(1));
+        publish(ui, prefs);
+        state.save_playback_preferences(ui);
+    }
+    if animate {
+        settings.set_next_theme(theme_frame(ui));
+        settings.set_revealing(true);
+    }
+}
+
 pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     let settings = ui.global::<Settings>();
     integration_rows(&settings, prefs, &settings.get_query().trim().to_lowercase());
@@ -2421,23 +2452,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(&(id, _)) = THEMES.get(index as usize) else {
                 return;
             };
-            let settings = ui.global::<Settings>();
-            if settings.get_theme() != index {
-                if settings.get_previous_theme().size().width > 0 {
-                    settings.set_previous_theme(Default::default());
-                } else if ui.global::<crate::Shell>().get_settings_open() && !ui.global::<App>().get_reduced_motion()
-                    && let Ok(snapshot) = ui.window().take_snapshot()
-                    && snapshot.width() == ui.window().size().width && snapshot.height() == ui.window().size().height {
-                    settings.set_previous_theme(slint::Image::from_rgba8(snapshot));
-                }
-            }
-            let mut state = state.borrow_mut();
-            let prefs = &mut state.desktop.player.preferences;
-            if prefs.theme_preset == id { return; }
-            prefs.theme_preset = id.into();
-            prefs.theme_version = oryva_platform::connect::now().max(prefs.theme_version.saturating_add(1));
-            publish(&ui, prefs);
-            state.save_playback_preferences(&ui);
+            if state.borrow().desktop.player.preferences.theme_preset == id { return; }
+            change_theme(&ui, &state, Some(id), None);
         }
     });
     settings.on_parse_theme_color(|text| {
@@ -2458,14 +2474,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(color) = parse_color(&value) else {
                 return false;
             };
-            let mut state = state.borrow_mut();
-            let prefs = &mut state.desktop.player.preferences;
             let color = format!("#{color:06x}");
-            if prefs.custom_color == color { return true; }
-            prefs.custom_color = color;
-            prefs.theme_version = oryva_platform::connect::now().max(prefs.theme_version.saturating_add(1));
-            publish(&ui, prefs);
-            state.save_playback_preferences(&ui);
+            if state.borrow().desktop.player.preferences.custom_color == color { return true; }
+            change_theme(&ui, &state, None, Some(color));
             true
         }
     });

@@ -10268,8 +10268,14 @@ export component MainWindow inherits Window {
     }
     animate queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     callback drag-window(bool);
-    function close-settings() {
+    out property <float> theme-progress: reveal.progress;
+    function finish-theme() {
+        Settings.revealing = false;
+        Settings.next-theme = @image-url("");
         Settings.previous-theme = @image-url("");
+    }
+    function close-settings() {
+        root.finish-theme();
         if App.favorite-open { App.favorite-open = false; App.find-favorite("", false); }
         Auth.crop = @image-url("");
         Shell.settings-open = false;
@@ -10296,33 +10302,6 @@ export component MainWindow inherits Window {
     Rectangle {
     border-radius: root.mobile || Shell.edge-to-edge ? 0px : 24px;
     clip: true;
-    if reveal.active: Image {
-        x: 0px; y: 0px; width: root.width; height: root.height;
-        source: Settings.previous-theme; image-fit: fill;
-    }
-    Timer {
-        interval: 650ms; running: Settings.previous-theme.width > 0;
-        triggered => { Settings.previous-theme = @image-url(""); }
-    }
-    reveal := Rectangle {
-    property <bool> active: Settings.previous-theme.width > 0 && !Auth.locked && Shell.settings-open && !App.reduced-motion;
-    property <length> cx: clamp(Settings.reveal-x, 0px, root.width);
-    property <length> cy: clamp(Settings.reveal-y, 0px, root.height);
-    property <float> dx: max(cx, root.width - cx) / 1px;
-    property <float> dy: max(cy, root.height - cy) / 1px;
-    property <float> progress: 0;
-    states [
-        revealing when active: {
-            progress: 1;
-            in { animate progress { duration: 650ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
-        }
-    ]
-    property <length> radius: progress * sqrt(dx * dx + dy * dy) * 1px;
-    x: active ? cx - radius : 0px; y: active ? cy - radius : 0px;
-    width: active ? radius * 2 : root.width; height: active ? radius * 2 : root.height;
-    border-radius: active ? radius : 0px; clip: active;
-    Rectangle {
-    x: -reveal.x; y: -reveal.y; width: root.width; height: root.height;
     shortcuts := FocusScope {
         x: root.mobile ? root.safe-area-insets.left : 0px;
         y: root.mobile ? root.safe-area-insets.top : 0px;
@@ -12611,7 +12590,48 @@ export component MainWindow inherits Window {
             }
         }
     }
-    }
+    reveal := Rectangle {
+        z: 100;
+        visible: Settings.revealing && Shell.settings-open && !Auth.locked && !App.reduced-motion;
+        width: root.width; height: root.height;
+        property <length> cx: clamp(Settings.reveal-x, 0px, self.width);
+        property <length> cy: clamp(Settings.reveal-y, 0px, self.height);
+        property <float> dx: max(cx, self.width - cx) / 1px;
+        property <float> dy: max(cy, self.height - cy) / 1px;
+        property <float> progress: 0;
+        property <length> radius: progress * sqrt(dx * dx + dy * dy) * 1px;
+        states [
+            expanding when self.started: {
+                progress: 1;
+                in { animate progress { duration: 650ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+            }
+        ]
+        property <bool> started: false;
+        Timer {
+            running: reveal.visible && !reveal.started; interval: 16ms;
+            triggered => { reveal.started = true; }
+        }
+        Timer {
+            running: reveal.started; interval: 650ms;
+            triggered => { root.finish-theme(); reveal.started = false; }
+        }
+        changed visible => { if !self.visible { self.started = false; root.finish-theme(); } }
+        background: Settings.previous-canvas;
+        opacity: Settings.next-theme.width > 0 ? 1 : 1 - self.progress;
+        Image {
+            width: parent.width; height: parent.height;
+            source: Settings.previous-theme; image-fit: fill;
+        }
+        Rectangle {
+            x: reveal.cx - reveal.radius; y: reveal.cy - reveal.radius;
+            width: 2 * reveal.radius; height: self.width;
+            border-radius: reveal.radius; clip: true;
+            background: Theme.canvas;
+            Image {
+                x: -parent.x; y: -parent.y; width: reveal.width; height: reveal.height;
+                source: Settings.next-theme; image-fit: fill;
+            }
+        }
     }
     }
     if Auth.crop.width > 0 && !Auth.locked: ProfileCrop {}

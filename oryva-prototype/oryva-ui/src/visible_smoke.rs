@@ -85,14 +85,16 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let mut global_wait = None;
     let mut entrance_frame = None;
     let mut reveal_wait = None;
+    let mut intermediate_frame = false;
     let mut popup_phase = 0;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
     timer.start(TimerMode::Repeated, Duration::from_millis(340), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<crate::Settings>();
-        // The circular reveal clips pointer input outside the current radius.
-        if settings.get_previous_theme().size().width > 0 {
+        if settings.get_revealing() {
+            let progress = ui.get_theme_progress();
+            intermediate_frame |= progress > 0. && progress < 1.;
             let started = reveal_wait.get_or_insert_with(Instant::now);
             assert!(started.elapsed() < Duration::from_secs(5), "theme reveal stuck at step {step}");
             return;
@@ -161,6 +163,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_theme(), 2, "theme menu did not select Violet");
             }
             5 => {
+                if !app.get_reduced_motion() {
+                    assert!(intermediate_frame, "theme switched without a circular transition");
+                }
                 #[cfg(any(target_os = "linux", windows))]
                 {
                     click(window, left + 222.0, top + 34.0);
