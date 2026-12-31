@@ -84,12 +84,20 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let global_smoke = std::env::var_os("ORYVA_UI_GLOBAL_SHORTCUT_SMOKE").is_some();
     let mut global_wait = None;
     let mut entrance_frame = None;
+    let mut reveal_wait = None;
     let mut popup_phase = 0;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
     timer.start(TimerMode::Repeated, Duration::from_millis(340), move || {
         let Some(ui) = weak.upgrade() else { return };
         let settings = ui.global::<crate::Settings>();
+        // The circular reveal clips pointer input outside the current radius.
+        if settings.get_previous_theme().size().width > 0 {
+            let started = reveal_wait.get_or_insert_with(Instant::now);
+            assert!(started.elapsed() < Duration::from_secs(5), "theme reveal stuck at step {step}");
+            return;
+        }
+        reveal_wait = None;
         let app = ui.global::<App>();
         let shell = ui.global::<Shell>();
         let window = ui.window();

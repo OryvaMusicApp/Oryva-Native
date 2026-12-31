@@ -10269,6 +10269,7 @@ export component MainWindow inherits Window {
     animate queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     callback drag-window(bool);
     function close-settings() {
+        Settings.previous-theme = @image-url("");
         if App.favorite-open { App.favorite-open = false; App.find-favorite("", false); }
         Auth.crop = @image-url("");
         Shell.settings-open = false;
@@ -10295,32 +10296,28 @@ export component MainWindow inherits Window {
     Rectangle {
     border-radius: root.mobile || Shell.edge-to-edge ? 0px : 24px;
     clip: true;
-    if reveal.active: Image { source: Settings.previous-theme; image-fit: fill; }
+    if reveal.active: Image {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        source: Settings.previous-theme; image-fit: fill;
+    }
+    Timer {
+        interval: 650ms; running: Settings.previous-theme.width > 0;
+        triggered => { Settings.previous-theme = @image-url(""); }
+    }
     reveal := Rectangle {
-    property <image> snapshot: Settings.previous-theme;
-    property <bool> active: snapshot.width > 0 && !Auth.locked && Shell.settings-open && !App.reduced-motion;
+    property <bool> active: Settings.previous-theme.width > 0 && !Auth.locked && Shell.settings-open && !App.reduced-motion;
     property <length> cx: clamp(Settings.reveal-x, 0px, root.width);
     property <length> cy: clamp(Settings.reveal-y, 0px, root.height);
     property <float> dx: max(cx, root.width - cx) / 1px;
     property <float> dy: max(cy, root.height - cy) / 1px;
-    property <bool> expanding;
-    property <float> progress: expanding ? 1 : 0;
+    property <float> progress: 0;
+    states [
+        revealing when active: {
+            progress: 1;
+            in { animate progress { duration: 650ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+        }
+    ]
     property <length> radius: progress * sqrt(dx * dx + dy * dy) * 1px;
-    changed snapshot => {
-        finish-reveal.stop();
-        self.expanding = false;
-        if self.active { begin-reveal.restart(); }
-    }
-    changed active => { if !self.active { Settings.previous-theme = @image-url(""); } }
-    animate progress { duration: expanding ? 650ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-    begin-reveal := Timer {
-        interval: 16ms; running: false;
-        triggered => { self.stop(); reveal.expanding = true; finish-reveal.restart(); }
-    }
-    finish-reveal := Timer {
-        interval: 650ms; running: false;
-        triggered => { self.stop(); Settings.previous-theme = @image-url(""); }
-    }
     x: active ? cx - radius : 0px; y: active ? cy - radius : 0px;
     width: active ? radius * 2 : root.width; height: active ? radius * 2 : root.height;
     border-radius: active ? radius : 0px; clip: active;

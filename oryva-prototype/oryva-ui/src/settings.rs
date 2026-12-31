@@ -2421,10 +2421,15 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
             let Some(&(id, _)) = THEMES.get(index as usize) else {
                 return;
             };
-            if ui.global::<crate::Shell>().get_settings_open() && !ui.global::<App>().get_reduced_motion()
-                && ui.global::<Settings>().get_theme() != index
-                && let Ok(snapshot) = ui.window().take_snapshot() {
-                ui.global::<Settings>().set_previous_theme(slint::Image::from_rgba8(snapshot));
+            let settings = ui.global::<Settings>();
+            if settings.get_theme() != index {
+                if settings.get_previous_theme().size().width > 0 {
+                    settings.set_previous_theme(Default::default());
+                } else if ui.global::<crate::Shell>().get_settings_open() && !ui.global::<App>().get_reduced_motion()
+                    && let Ok(snapshot) = ui.window().take_snapshot()
+                    && snapshot.width() == ui.window().size().width && snapshot.height() == ui.window().size().height {
+                    settings.set_previous_theme(slint::Image::from_rgba8(snapshot));
+                }
             }
             let mut state = state.borrow_mut();
             let prefs = &mut state.desktop.player.preferences;
