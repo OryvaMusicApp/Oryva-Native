@@ -207,9 +207,22 @@ fn media_race_does_not_wait_for_a_stalled_source() {
         Ok(ready.then_some(7))
     });
     let winner = race_audio(&AtomicBool::new(false), Some(pending),
-        move |_| { drop(active); Err("LOGIN_REQUIRED".into()) },
+        move |_| { drop(active); Err("HTTP 502".into()) },
         |_| Err("no stream".into()));
     assert_eq!(winner, Some(Ok(7)));
+
+    let active = Arc::new(());
+    let sync = Arc::downgrade(&active);
+    let (done, finished) = mpsc::channel();
+    let pending = Box::new(move |stop: Arc<AtomicBool>| {
+        let ready = wait_for_youtube_sync(&sync, &stop, Instant::now() + Duration::from_secs(2));
+        done.send(ready.is_err()).unwrap();
+        ready.map(|ready| ready.then_some(7))
+    });
+    let winner = race_audio(&AtomicBool::new(false), Some(pending),
+        |_| Err("LOGIN_REQUIRED".into()), |_| Err("no stream".into()));
+    assert_eq!(winner, Some(Err("LOGIN_REQUIRED".into())));
+    assert!(finished.recv_timeout(Duration::from_secs(1)).unwrap());
 }
 
 #[test]

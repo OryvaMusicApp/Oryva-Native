@@ -991,12 +991,13 @@ pub(super) fn exercise_transport(ui: &MainWindow, state: &mut State) {
         session.receive(ui, state, command(json!({"type":"enqueue","next":true,"queue":[extra]})));
         assert_eq!(state.desktop.player.queue().entries().len(), count);
         assert!(replies.try_recv().is_err());
-        state.desktop.player.edit_queue(0., |queue| {
+        let effect = state.desktop.player.edit_queue(0., |queue| {
             for i in (cursor + connect::MAX_QUEUE - 1..count).rev() {
                 queue.remove(i as i32);
             }
             PlaybackAction::Unchanged
         });
+        assert!(matches!(effect, oryva_core::player_state::PlayerEffect::None));
         session.receive(ui, state, command(json!({"type":"enqueue","next":false,"queue":[extra, extra]})));
         assert!(replies.try_recv().is_err());
     }

@@ -11,13 +11,18 @@ mod bitrate;
 #[path = "mp4_delay.rs"]
 mod mp4_delay;
 use bitrate::{Meter, Payload};
+#[cfg(any(target_os = "linux", test))]
 use std::io::Write;
 use std::sync::mpsc;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 #[path = "desktop_output.rs"]
 mod desktop_output;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -879,6 +884,7 @@ fn spawn_sink(sample_rate: u32, channels: usize, output_id: &str) -> Result<Chil
 enum OutputSink {
     #[cfg(test)]
     Test(Arc<Mutex<Vec<f32>>>),
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     Pipe { stdin: Option<std::process::ChildStdin>, child: Arc<Mutex<Option<Child>>>, rate: u32, channels: usize },
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
     Native(desktop_output::NativeOutput),
@@ -932,6 +938,7 @@ impl OutputSink {
                 shared.consumed_pcm();
                 Ok(true)
             }
+            #[cfg(any(target_os = "linux", all(test, unix)))]
             Self::Pipe { stdin, channels, rate, .. } => {
                 stdin.as_mut().ok_or("audio pipe closed")?.write_all(bytemuck_f32(samples))
                     .map_err(|error| format!("write PCM: {error}"))?;
@@ -948,6 +955,8 @@ impl OutputSink {
     }
 
     fn reset(&mut self, shared: &Shared) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = shared;
         match self {
             #[cfg(test)]
             Self::Test(samples) => samples.lock().unwrap().clear(),
@@ -967,8 +976,8 @@ impl OutputSink {
                 *slot = Some(fresh);
                 *stdin = Some(fresh_stdin);
             }
-            #[cfg(not(target_os = "linux"))]
-            Self::Pipe { .. } => { let _ = shared; }
+            #[cfg(all(test, unix, not(target_os = "linux")))]
+            Self::Pipe { .. } => {}
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
             Self::Native(output) => output.reset(),
         }
@@ -979,6 +988,7 @@ impl OutputSink {
         match self {
             #[cfg(test)]
             Self::Test(_) => Ok(true),
+            #[cfg(any(target_os = "linux", all(test, unix)))]
             Self::Pipe { stdin, child, .. } => {
                 if let Some(mut stdin) = stdin.take() {
                     stdin.flush().map_err(|error| format!("flush PCM: {error}"))?;
@@ -993,6 +1003,7 @@ impl OutputSink {
 
 /// Poll without holding a lock across the wait: stop_thread must be able to
 /// terminate the sink even while it drains or the device has disappeared.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn wait_for_sink(child: &Mutex<Option<Child>>, shared: &Shared) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !shared.stop.load(Ordering::SeqCst) {
@@ -1483,6 +1494,7 @@ fn decode_loop(
 }
 
 /// Zero-copy view of a float slice as bytes (no additional allocation).
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn bytemuck_f32(samples: &[f32]) -> &[u8] {
     // Safety: f32 has no padding and the slice is contiguous; the returned
     // byte slice borrows the same memory for the same lifetime.
