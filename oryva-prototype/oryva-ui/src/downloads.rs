@@ -162,9 +162,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         if ui.global::<crate::Auth>().get_busy() || Instant::now() < next || state.catalog_likes.is_empty() {
             return;
         }
-        let (Some(owner), Some(catalog)) = (owner, state.catalog.clone()) else {
+        let (Some(owner), Some(catalog)) = (owner, state.catalog.as_ref()) else {
             return;
         };
+        let catalog = catalog.with_audio_sources(&state.desktop.player.preferences);
         let Some(files) = state.desktop.downloads.clone() else {
             return;
         };

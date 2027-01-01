@@ -10,7 +10,7 @@
         android:label="Oryva" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name="android.app.NativeActivity" android:exported="true"
-            android:enableOnBackInvokedCallback="false"
+            android:enableOnBackInvokedCallback="@bool/slint_back_callback"
             android:screenOrientation="portrait" android:resizeableActivity="true"
             android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">

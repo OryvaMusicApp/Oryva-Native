@@ -374,7 +374,7 @@ impl Song {
             let (prefix, rest) = self.title.split_once(separator)?;
             chart_match::artist_name_matches(prefix, &artist).then_some(rest)
         }).unwrap_or(&self.title);
-        let mut score = chart_match::score(title, &artist, t)? as i32;
+        let mut score = chart_match::import_score(title, &artist, t, self.duration_ms)? as i32;
         if let Some((a,b)) = self.isrc.as_deref().and_then(Self::recording_code).zip(isrc.and_then(Self::recording_code)) {
             if a != b { return None; }
             score += 40;
@@ -493,6 +493,7 @@ pub struct Proposal {
 
 #[derive(Clone)]
 pub struct Matched {
+    pub position: usize,
     pub track: Track,
     pub proposal: Option<Proposal>,
 }
@@ -516,11 +517,13 @@ fn choose(
     })?;
     if let Some(track) = approved {
         return Ok(Some(Matched {
+            position,
             track,
             proposal: None,
         }));
     }
     Ok(best.map(|track| Matched {
+        position,
         track,
         proposal: Some(Proposal {
             position,
@@ -603,7 +606,7 @@ fn match_rows(
         if let Some(track) = saved.find(&song.title, &song.artists, song.duration_ms)
             .filter(|t| song.rank(t, None, None).is_some())
                 .or_else(|| album.and_then(|a| a.recordings[i].clone()).filter(|t| chart_match::import_version_matches(&song.title, &t.title))) {
-                let row = Matched { track, proposal: None };
+                let row = Matched { position: i, track, proposal: None };
                 saved.matches.hits.lock().unwrap().insert(song.match_key(), row.clone());
                 ready.insert(i, row);
             } else if let Some(row) = saved.matches.hits.lock().unwrap().get(&song.match_key()).cloned() {
@@ -623,14 +626,18 @@ fn match_rows(
         |job, cancel| {
             let i = unique[job];
             let song = &songs[i];
-            if let Some(row) = ready.get(&i) { return Ok(Some((job, row.clone()))); }
+            if let Some(row) = ready.get(&i) {
+                if i < 3 { preview(i, &row.track); }
+                return Ok(Some((job, row.clone())));
+            }
             let artist = song.artists.join(", ");
             let row = saved.matches.lookup(song.match_key(), || {
                 if let Some(track) = matched.get(&i).and_then(|t| song.approve(std::iter::once(t.clone()))) {
-                    return Ok(Some(Matched { track, proposal: None }));
+                    return Ok(Some(Matched { position: i, track, proposal: None }));
                 }
                 choose(song.position.unwrap_or(i), &song.title, &artist, |inspect| song.lookup(catalog, &soundcloud, &cancel, inspect))
             })?;
+            if i < 3 && let Some(row) = &row { preview(i, &row.track); }
             Ok(row.map(|row| (job,row)))
         },
         |done, count| progress(done.saturating_mul(songs.len()) / count.max(1), songs.len()),
@@ -638,8 +645,9 @@ fn match_rows(
     let results: HashMap<_,_> = results.into_iter().collect();
     Ok(positions.into_iter().filter_map(|(i, job)| {
         let mut row = results.get(&job)?.clone();
-        if let Some(p) = &mut row.proposal { p.position = songs[i].position.unwrap_or(i); }
-        if i < 3 { preview(i, &row.track); }
+        row.position = songs[i].position.unwrap_or(i);
+        if let Some(p) = &mut row.proposal { p.position = row.position; }
+        if i < 3 && i != unique[job] { preview(i, &row.track); }
         Some(row)
     }).collect())
 }
@@ -791,6 +799,19 @@ fn ordered<T: Send>(
 }
 
 #[test]
+fn import_matches_guests_in_the_title_only_with_timing_and_all_credits() {
+    let song = Song::exportify("Dancin - Krono Remix", vec!["Aaron Smith".into(), "Krono".into(), "Luvli".into()], None, Some(199000.));
+    let mut t = Track { id: "x".into(), title: "Dancin (Krono Remix) (feat. Luvli)".into(),
+        artists: "Aaron Smith, Krono".into(), duration_ms: 199000., ..Default::default() };
+    assert!(song.approve([t.clone()].into_iter()).is_some());
+    t.duration_ms += 3000.;
+    assert!(song.rank(&t, None, None).is_none());
+    t.duration_ms = 199000.;
+    t.title = "Dancin (Krono Remix) (feat. Another)".into();
+    assert!(song.rank(&t, None, None).is_none());
+}
+
+#[test]
 fn import_ranking_rejects_conflicting_recordings() {
     let mut song = Song::exportify("Ёлка",vec!["Группа".into()],None,Some(39000.));
     song.isrc = Some("US-ABC-24-12345".into());
@@ -823,7 +844,7 @@ fn import_ranking_rejects_conflicting_recordings() {
 #[test]
 fn retry_keeps_proposals_but_rechecks_changed_and_missing_songs() {
     let cache = MatchCache::default();
-    let found = Matched { track: Track::default(), proposal: Some(Proposal {
+    let found = Matched { position: 0, track: Track::default(), proposal: Some(Proposal {
         position: 0, original: "Song".into(), score: 75,
     }) };
     let key = |ms| Song::exportify("Song",vec!["Artist".into()],None,ms).match_key();

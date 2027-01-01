@@ -1059,7 +1059,7 @@ pub(super) const QUALITY_MODES: [AudioQuality; 3] = [AudioQuality::High, AudioQu
 
 fn quality_matches(query: &str) -> bool {
     query.is_empty() || ["Preferred default quality", "Download quality", "Maximum available", "Standard Quality", "Data saver",
-        "Audio sources", "OpenSubsonic", "Navidrome", "Audius", "Find matching recordings when the original is unavailable"]
+        "Audio sources", "SoundCloud", "Element", "Audius", "Find matching recordings when the original is unavailable"]
         .iter().any(|label| crate::locale::matches(label, query))
 }
 
@@ -1387,7 +1387,7 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     settings.set_audio_alternatives(prefs.audio_alternatives);
     settings.set_audio_audius(prefs.audio_audius);
     settings.set_audio_element(prefs.audio_element);
-    settings.set_audio_server_first(prefs.audio_server_first);
+    settings.set_audio_soundcloud(prefs.audio_soundcloud);
     integration_rows(&settings, prefs, &settings.get_query().trim().to_lowercase());
     publish_overlay_binding(&settings, prefs);
     settings.set_autoplay(prefs.autoplay_similar);
@@ -2010,42 +2010,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 0 => prefs.audio_alternatives = enabled,
                 1 => prefs.audio_audius = enabled,
                 2 => prefs.audio_element = enabled,
-                3 => prefs.audio_server_first = enabled,
+                3 => prefs.audio_soundcloud = enabled,
                 _ => return,
             }
             publish(&ui, prefs);
             state.desktop.invalidate_alternatives();
             state.save_playback_preferences(&ui);
-        }
-    });
-    options.on_music_server_login({
-        let weak = ui.as_weak();
-        let state = state.clone();
-        move |address, key| {
-            let Some(ui) = weak.upgrade() else { return };
-            let settings = ui.global::<Settings>();
-            if settings.get_music_server_busy() { return; }
-            let state = state.borrow();
-            let Some(owner) = state.desktop.account_owner().map(str::to_owned) else {
-                settings.set_music_server_error("Not signed in".into());
-                return;
-            };
-            let Some(server) = state.desktop.music_server() else { return };
-            let address = address.to_string();
-            let key = zeroize::Zeroizing::new(key.to_string());
-            settings.set_music_server_busy(true);
-            settings.set_music_server_error("".into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let result = server.configure(&owner, &address, &key);
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    if !server.belongs_to(&owner) { return; }
-                    let settings = ui.global::<Settings>();
-                    settings.set_music_server_busy(false);
-                    settings.set_music_server_connected(server.connected());
-                    if result.is_err() { settings.set_music_server_error("Couldn’t complete this step. Try again.".into()); }
-                });
-            });
         }
     });
     if let Some(element) = state.borrow().catalog.as_ref().map(|c| c.element.clone()) {
@@ -2266,10 +2236,6 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_title(title.into());
                 settings.set_description(description.into());
                 settings.set_page(page);
-                if page == SettingsPage::Audio && let Ok(state) = state.try_borrow() {
-                    settings.set_music_server_connected(state.desktop.music_server().is_some_and(|s| s.connected()));
-                    settings.set_music_server_error("".into());
-                }
                 if page == SettingsPage::Element && let Ok(state) = state.try_borrow() {
                     settings.set_element_connected(state.catalog.as_ref().is_some_and(|c| c.element.connected()));
                 }

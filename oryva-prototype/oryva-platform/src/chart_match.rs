@@ -198,6 +198,21 @@ fn import_title(title: &str) -> String {
     base_title(title)
 }
 
+pub(crate) fn import_score(title: &str, artist: &str, track: &Track, duration_ms: Option<f64>) -> Option<u32> {
+    score(title, artist, track).or_else(|| {
+        // Some catalogs credit a featured performer only in the track title.
+        let delta = (duration_ms? - track.duration_ms).abs();
+        if !delta.is_finite() || delta > 2000. || track.duration_ms <= 0. { return None; }
+        let normalized = normalize(&track.title);
+        let guests = [" feat ", " ft ", " featuring "].iter()
+            .find_map(|sep| normalized.rsplit_once(sep).map(|(_, names)| names))?;
+        let names = split_artists(artist);
+        if names.len() < 2 || !artist_name_matches(&names[0], track.artists.split(", ").next()?) { return None; }
+        if !names[1..].iter().all(|name| artist_quality(name, track) > 0 || phrase(guests, &normalize(name))) { return None; }
+        score(title, &names[0], track).map(|_| 110)
+    })
+}
+
 pub(crate) fn import_query(title: &str, artist: &str) -> String {
     let lead = artist.split(", ").next().unwrap_or_default().trim();
     format!("{lead} {}", import_title(title)).trim().to_owned()

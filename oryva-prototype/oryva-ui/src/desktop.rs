@@ -292,6 +292,17 @@ mod synthetic_fixture_tests {
     }
 
     #[test]
+    fn artist_radio_label_follows_the_active_station() {
+        let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
+        let mut profile = station();
+        profile.artist = Some("Artist".into());
+        desktop.play_vibe(profile, vec![vibe_song("song-1", "Artist")]);
+        assert_eq!(desktop.vibe_artist(), Some("Artist"));
+        desktop.play_vibe(station(), vec![vibe_song("song-2", "Other")]);
+        assert_eq!(desktop.vibe_artist(), None);
+    }
+
+    #[test]
     fn vibe_refill_schedules_at_fifteen_and_debounces_again_when_skipping() {
         let mut desktop = Desktop::open(Path::new("."), None, false, None, false).unwrap();
         let tracks = (0..20).map(|i| vibe_song(&format!("song-{i}"), "Test")).collect();
@@ -1107,7 +1118,6 @@ impl Desktop {
         self.downloads = crate::downloads::storage(&owner);
         if let Some(catalog) = &self.catalog {
             catalog.element.restore(&owner);
-            catalog.server.restore(owner.clone());
         }
         self.youtube = None;
         self.session_storage = Some(prepared.writer);
@@ -1282,6 +1292,11 @@ impl Desktop {
     }
 
     pub fn has_vibe_profile(&self) -> bool { self.vibe_profile.is_some() }
+
+    pub fn vibe_artist(&self) -> Option<&str> {
+        crate::vibe_taste::Character::from_context(self.player.queue().context())?;
+        self.vibe_profile.as_ref()?.artist.as_deref()
+    }
 
     pub fn skip(&mut self, next: bool, auto_end: bool) {
         if next && self.player.queue().next_index(auto_end).is_none() {
@@ -1940,10 +1955,6 @@ impl Desktop {
         ));
     }
 
-    pub(crate) fn music_server(&self) -> Option<oryva_platform::subsonic::Server> {
-        self.catalog.as_ref().map(|catalog| catalog.server.clone())
-    }
-
     pub(crate) fn invalidate_alternatives(&mut self) {
         self.cancel_prefetch();
         if let Some(catalog) = &self.catalog { catalog.clear_alternatives(); }
@@ -2155,7 +2166,7 @@ impl Desktop {
             .filter(|track| queue.current().is_some_and(|current| current.id != track.id))
             .filter(|track| !track.id.starts_with("local:") && track.only_on_device.is_none())
             .map(|track| (**track).clone());
-        if self.player.preferences.audio_alternatives && let Some(catalog) = &self.catalog {
+        if self.player.preferences.audio_alternatives && self.player.preferences.audio_soundcloud && let Some(catalog) = &self.catalog {
             catalog.prefetch_playback_search(next.as_ref());
         }
         let Some(track) = next else { self.cancel_prefetch(); return };
@@ -2208,12 +2219,7 @@ impl Desktop {
         let id = track.id.clone();
         let recovery = self.range_recovery.as_ref().filter(|_| playback.is_some()).map(|retry| retry.source.clone());
         let prefs = &self.player.preferences;
-        let mut catalog = self.catalog.clone();
-        if let Some(catalog) = &mut catalog {
-            catalog.allow_alternatives = prefs.audio_alternatives;
-            catalog.allow_audius = prefs.audio_audius;
-            catalog.prefer_server = prefs.audio_server_first;
-        }
+        let catalog = self.catalog.as_ref().map(|catalog| catalog.with_audio_sources(prefs));
         let account = self.account_commands.clone().zip(self.player_owner.clone());
         let youtube_owner = self.youtube_account_first(&id);
         let element_backup = if prefs.audio_alternatives && prefs.audio_element && playback.is_some() && recovery.is_none()

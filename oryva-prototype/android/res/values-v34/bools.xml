@@ -1,0 +1,4 @@
+<resources>
+    <!-- Slint registers its OnBackInvokedCallback starting at API 34. -->
+    <bool name="slint_back_callback">true</bool>
+</resources>

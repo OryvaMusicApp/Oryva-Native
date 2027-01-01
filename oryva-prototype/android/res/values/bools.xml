@@ -1,0 +1,3 @@
+<resources>
+    <bool name="slint_back_callback">false</bool>
+</resources>

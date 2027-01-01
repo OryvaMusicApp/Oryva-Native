@@ -1488,7 +1488,7 @@ impl Drop for CacheJob {
 fn cache_playlist(state: &mut State, target: &CollectionRow, offline: bool) -> Option<CacheJob> {
     if !offline && state.desktop.player.preferences.audio_cache_limit_gb == 0 { return None; }
     let owner = state.desktop.account_owner()?.to_owned();
-    let catalog = state.catalog.clone()?;
+    let catalog = state.catalog.as_ref()?.with_audio_sources(&state.desktop.player.preferences);
     let streaming = state.desktop.audio_cache.clone();
     let limit = state.desktop.player.preferences.download_limit_gb;
     let cache = if offline { state.desktop.downloads.clone()? } else { streaming.clone()? };
@@ -1708,7 +1708,7 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
         let Ok((url, stat)) = result else { continue };
         let slot = url.as_deref().map_or(0, |url| state.register_cover(url));
         let app = ui.global::<App>();
-        for credits in [app.get_now_credits(), app.get_sheet_artists()] {
+        for credits in [app.get_now_credits(), app.get_sheet_artists(), app.get_menu_credits()] {
             if let Some((pos, mut credit)) = credits.iter().enumerate().find(|(_, c)| c.id == id && c.title == name) {
                 if let Some(url) = &url {
                     credit.cover_slot = slot;
@@ -1718,6 +1718,7 @@ pub fn poll(ui: &MainWindow, state: &mut State) {
                 credits.set_row_data(pos, credit);
             }
         }
+        if slot == 0 { continue; }
         let slots = &mut state.collections.portrait_slots;
         if slots.len() >= 128 { slots.pop_front(); }
         slots.push_back((id, name, slot, stat));
@@ -2517,7 +2518,8 @@ fn searched_portrait(id: &str, name: &str, rows: Vec<SearchResult>) -> Option<St
     let mut ambiguous = false;
     for row in rows {
         let SearchResult::Artist(artist) = row else { continue };
-        let url = artist.cover.map(|c| c.url).filter(|url| portrait_url_ok(url));
+        let url = artist.cover.and_then(|c| Some(c.url).filter(|url| portrait_url_ok(url))
+            .or_else(|| c.fallback_url.filter(|url| portrait_url_ok(url))));
         if !id.is_empty() && artist.id == id && url.is_some() { return url; }
         if expected.is_empty() || normalize(&artist.name) != expected { continue; }
         if matched_id.as_ref().is_some_and(|prev| prev != &artist.id) { ambiguous = true; }
@@ -2540,6 +2542,11 @@ fn player_portraits_resolve_missing_and_stale_ids_without_guessing_namesakes() {
     }
     assert_eq!(searched_portrait("b", "badCurt", vec![entry("a", "/a"), entry("b", "/b")]).as_deref(), Some("/b"));
     assert!(searched_portrait("a", "badCurt", vec![entry("a", "/default_avatar.jpg")]).is_none());
+    let mut fallback = entry("a", "/default_avatar.jpg");
+    if let SearchResult::Artist(artist) = &mut fallback {
+        artist.cover.as_mut().unwrap().fallback_url = Some("/portrait".into());
+    }
+    assert_eq!(searched_portrait("a", "badCurt", vec![fallback]).as_deref(), Some("/portrait"));
     assert!(searched_portrait("", "Other", vec![entry("a", "/a")]).is_none());
 }
 
@@ -2595,7 +2602,7 @@ impl Collections {
                     let (image, stat) = catalog.artist_preview(&id);
                     (image.filter(|url| portrait_url_ok(url)).or_else(|| search_portrait(&catalog, &id, &name)), stat)
                 });
-                if (url.is_some() || stat.is_some()) && tx.send((url, stat)).is_err() { break; }
+                if url.is_some() || stat.is_some() { let _ = tx.send((url, stat)); }
             }
         });
     }
@@ -2790,6 +2797,27 @@ pub fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     app.on_open_artist_source(|link| {
         if let Some(url) = source_url(&link) {
             let _ = webbrowser::open(url.as_str());
+        }
+    });
+    app.on_radio_portraits({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            let mut state = state.borrow_mut();
+            let track = if index == -1 { state.desktop.player.queue().current().map(|t| t.id.as_str()) }
+                else { state.track(index as usize).map(|t| t.id.as_str()) };
+            if track.is_none_or(|id| id.starts_with("local:")) { return; }
+            let credits = if index == -1 { app.get_now_credits() } else { app.get_menu_credits() };
+            let mut artists: Vec<_> = credits.iter().collect();
+            for artist in &mut artists {
+                inherit_artist_portrait(artist, app.get_now_credits().iter().chain(state.saved_artists.iter().cloned()));
+            }
+            let catalog = state.catalog.clone();
+            let disk = state.covers.disk.clone();
+            state.collections.load_portraits(catalog, disk.as_ref(), &mut artists, ui.global::<crate::Language>().get_selected() as usize);
+            for (i, artist) in artists.into_iter().enumerate() { credits.set_row_data(i, artist); }
         }
     });
     app.on_preview_artist({

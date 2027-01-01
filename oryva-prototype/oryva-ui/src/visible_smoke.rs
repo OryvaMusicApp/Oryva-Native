@@ -3892,6 +3892,68 @@ mod menu_tests {
     }
 
     #[test]
+    fn import_review_keeps_rows_and_footer_clickable_on_small_and_large_windows() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.global::<Auth>().set_locked(false);
+        ui.global::<Auth>().set_enabled(true);
+        let language = ui.global::<crate::Language>();
+        language.on_translate(|i, source, _| crate::locale::lookup(i as usize, &source).into());
+        language.on_track_count(|i, count| crate::locale::media_count(i as usize, count, true));
+        let settings = ui.global::<crate::Settings>();
+        settings.set_import_from_link(true);
+        settings.set_import_ready(true);
+        settings.set_import_total(12);
+        settings.set_import_exact(5);
+        settings.set_import_selected(5);
+        settings.set_import_missing(1);
+        settings.set_import_source("Spotify".into());
+        settings.set_import_title("A long playlist title ".repeat(10).into());
+        let row = crate::ImportChoice {
+            original: "Song ".repeat(30).into(), artist: "Artist".into(), candidate: "Recording".into(),
+            detail: "Artist · 3:19".into(), score: 65, ..Default::default()
+        };
+        settings.set_import_choices(slint::ModelRc::new(slint::VecModel::from(vec![row.clone(); 6])));
+        settings.set_missing_tracks(slint::ModelRc::new(slint::VecModel::from(vec![row])));
+        let chosen = Rc::new(Cell::new(-2));
+        settings.on_choose_match({ let chosen = chosen.clone(); move |i, _| chosen.set(i) });
+        let submitted = Rc::new(Cell::new(false));
+        settings.on_confirm_import({ let submitted = submitted.clone(); move || submitted.set(true) });
+        let searched = Rc::new(Cell::new(-1));
+        settings.on_search_replacement({ let searched = searched.clone(); move |i, _| searched.set(i) });
+        ui.show().unwrap();
+        for (w, h, locale, preset) in [(1200, 780, 2, 1), (320, 568, 13, 8), (390, 800, 0, 0)] {
+            ui.set_mobile(w < 600);
+            ui.window().set_size(PhysicalSize::new(w, h));
+            language.set_selected(locale);
+            ui.global::<crate::Theme>().set_preset(preset);
+            ui.global::<App>().set_creating_playlist(true);
+            let frame = clock.settled_frame(&ui);
+            if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+                image::save_buffer(std::path::PathBuf::from(dir).join(format!("review-{w}.png")),
+                    frame.as_bytes(), w, h, image::ColorType::Rgba8).unwrap();
+            }
+            let center = w as f32 / 2.;
+            let top = (h as f32 - 732.).max(24.) / 2. + 16.;
+            let bottom = h as f32 - top;
+            let right = center + (center - 32.).min(284.);
+            click(ui.window(), center, top + 314.);
+            assert_eq!(chosen.replace(-2), 0, "row at {w}");
+            click(ui.window(), right - 54., top + 247.);
+            assert_eq!(chosen.replace(-2), -1, "select all at {w}");
+            click(ui.window(), right - 64., bottom - 25.);
+            assert!(submitted.replace(false), "footer at {w}");
+            click(ui.window(), w as f32 - right + 56., bottom - 84.);
+            clock.settled_frame(&ui);
+            click(ui.window(), center, top + 302.);
+            assert_eq!(searched.replace(-1), 0, "missing at {w}");
+            ui.global::<App>().set_creating_playlist(false);
+            clock.settled_frame(&ui);
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn import_playlist_modal_submits_pasted_link_from_compact_footer() {
         let adapter = MinimalSoftwareWindow::new(Default::default());
         slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
@@ -4555,6 +4617,39 @@ mod menu_tests {
     }
 
     #[test]
+    fn desktop_artist_radio_opens_beside_the_track_menu() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(1200, 780));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(8);
+        ui.set_playlist_identity("fixture".into());
+        ui.set_playlist_first_playable(0);
+        ui.set_playlist_tracks(slint::ModelRc::new(slint::VecModel::from(vec![crate::TrackRow::default(); 12])));
+        ui.set_playlist_matches(slint::ModelRc::new(slint::VecModel::from((0..12).collect::<Vec<i32>>())));
+        app.set_menu_credits(slint::ModelRc::new(slint::VecModel::from(
+            ["One", "Two"].map(|title| crate::CollectionRow { title: title.into(), ..Default::default() }).to_vec()
+        )));
+        let selected = Rc::new(RefCell::new(String::new()));
+        app.on_artist_vibe({ let selected = selected.clone(); move |name| *selected.borrow_mut() = name.to_string() });
+        ui.show().unwrap();
+        clock.settled_frame(&ui);
+        for (x, submenu) in [(400., 705.), (900., 705.)] {
+            selected.borrow_mut().clear();
+            right_click(window, x, 310.);
+            clock.settled_frame(&ui);
+            click(window, x + 40., 330.);
+            clock.settled_frame(&ui);
+            assert!(selected.borrow().is_empty());
+            click(window, submenu, 388.);
+            assert_eq!(&*selected.borrow(), "Two", "menu at {x}");
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn mobile_artist_radio_waits_for_the_selected_credit() {
         let clock = SnapshotClock::install();
         let ui = MainWindow::new().unwrap();
@@ -4646,8 +4741,11 @@ mod menu_tests {
         assert!(app.get_open_comments() && app.get_fullscreen_queue_open());
         assert!(ui.global::<crate::Comments>().get_active());
         app.on_limit_text(|text, _| text);
-        window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "Привет".into() });
         let panel = ui.global::<crate::Comments>();
+        window.dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
+        assert!(panel.get_draft().is_empty(), "opening comments must not focus the composer");
+        click(window, 140., 748.);
+        window.dispatch_event(WindowEvent::KeyPressed { text: "Привет".into() });
         assert_eq!(panel.get_draft(), "Привет");
         panel.set_available(true);
         panel.set_preview(slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(80, 160)));

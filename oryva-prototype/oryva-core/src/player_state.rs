@@ -153,6 +153,7 @@ pub struct Preferences {
     pub audio_quality: AudioQuality,
     pub audio_alternatives: bool,
     pub audio_audius: bool,
+    pub audio_soundcloud: bool,
     pub audio_element: bool,
     pub audio_server_first: bool,
     pub download_quality: AudioQuality,
@@ -235,6 +236,7 @@ impl Default for Preferences {
             audio_quality: AudioQuality::High,
             audio_alternatives: true,
             audio_audius: true,
+            audio_soundcloud: true,
             audio_element: true,
             audio_server_first: false,
             download_quality: AudioQuality::High,
@@ -351,9 +353,12 @@ fn connect_audio_switches_default_on_and_persist_independently() {
 fn audio_quality_preferences_round_trip() {
     let mut prefs: Preferences = serde_json::from_str(r#"{"audioQuality":"low"}"#).unwrap();
     assert_eq!(prefs.download_quality, AudioQuality::High);
+    assert!(prefs.audio_soundcloud);
+    prefs.audio_soundcloud = false;
     prefs.download_quality = AudioQuality::Standard;
     let restored: Preferences = serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
     assert_eq!((restored.audio_quality, restored.download_quality), (AudioQuality::Low, AudioQuality::Standard));
+    assert!(!restored.audio_soundcloud);
     for (name, expected) in [("low", AudioQuality::Low), ("standard", AudioQuality::Standard),
         ("high", AudioQuality::High), ("320", AudioQuality::Kbps320), ("lossless", AudioQuality::Lossless)] {
         let prefs: Preferences = serde_json::from_value(serde_json::json!({"audioQuality": name})).unwrap();

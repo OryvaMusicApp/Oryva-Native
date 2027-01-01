@@ -26,7 +26,7 @@ export struct ShortcutRow { entries: [ShortcutEntry] }
 export struct SettingsTab { page: SettingsPage, title: string }
 export struct SettingsGroup { title: string, tabs: [SettingsTab] }
 
-export struct ImportChoice { original: string, candidate: string, detail: string, accepted: bool }
+export struct ImportChoice { original: string, artist: string, candidate: string, detail: string, accepted: bool, score: int, position: int }
 export struct ImportPreview { title: string, artist: string, cover-slot: int, origin: TrackOrigin }
 export global Settings {
     in-out property <bool> mobile-detail;
@@ -41,6 +41,15 @@ export global Settings {
     in property <[ImportPreview]> import-preview;
     in property <[int]> import-artwork;
     in property <int> import-total;
+    in property <int> import-exact;
+    in property <int> accepted-count;
+    in property <string> import-source;
+    in property <[ImportChoice]> missing-tracks;
+    in property <int> replacement-index: -1;
+    in property <[ImportPreview]> replacement-results;
+    in property <string> replacement-status;
+    callback search-replacement(int, string);
+    callback pick-replacement(int);
     in property <int> import-missing;
     callback retry-missing();
     in property <int> import-selected;
@@ -99,12 +108,8 @@ export global Settings {
     in property <bool> audio-alternatives;
     in property <bool> audio-audius;
     in property <bool> audio-element;
-    in property <bool> audio-server-first;
-    in property <bool> music-server-connected;
-    in property <bool> music-server-busy;
-    in property <string> music-server-error;
+    in property <bool> audio-soundcloud;
     callback audio-source-change(int, bool);
-    callback music-server-login(string, string);
     in property <int> quality;
     in property <int> download-quality;
     callback set-quality(bool, int);
@@ -391,6 +396,7 @@ export component SettingButton inherits Rectangle {
 }
 
 export component SettingSwitch inherits Rectangle {
+    in property <bool> neutral;
     in property <float> disabled-opacity: 0.4;
     in property <string> label;
     in property <bool> checked;
@@ -398,7 +404,7 @@ export component SettingSwitch inherits Rectangle {
     private property <bool> mouse-focused;
     private property <float> progress: root.checked ? 1 : 0;
     animate progress { duration: 230ms; easing: ease-in-out; }
-    private property <color> tint: root.checked ? #34c759 : #ff3b30;
+    private property <color> tint: root.neutral ? (root.checked ? Theme.accent : Theme.active) : root.checked ? #34c759 : #ff3b30;
     animate tint { duration: 230ms; easing: ease-in-out; }
     callback toggled(bool);
     width: 40px; height: 22px;
@@ -420,7 +426,7 @@ export component SettingSwitch inherits Rectangle {
         y: 2px;
         width: 18px; height: 18px;
         border-radius: 9px;
-        background: white;
+        background: root.neutral && root.checked ? Theme.canvas : white;
 
         // Move both diagonals from a shared centre to the two arms of the tick.
         Rectangle {
@@ -428,14 +434,14 @@ export component SettingSwitch inherits Rectangle {
             y: (parent.height - self.height) / 2 + 1.75px * root.progress;
             width: 11.5px - 5.5px * root.progress; height: 1.6px;
             transform-rotation: 45deg + 6deg * root.progress;
-            border-radius: 0.8px; background: root.tint;
+            border-radius: 0.8px; background: root.tint; visible: !root.neutral;
         }
         Rectangle {
             x: (parent.width - self.width) / 2 + 1.375px * root.progress;
             y: (parent.height - self.height) / 2;
             width: 11.5px - 1.5px * root.progress; height: 1.6px;
             transform-rotation: -45deg - 12deg * root.progress;
-            border-radius: 0.8px; background: root.tint;
+            border-radius: 0.8px; background: root.tint; visible: !root.neutral;
         }
     }
     keys := FocusScope {
@@ -774,12 +780,16 @@ component YoutubeAccount inherits VerticalLayout {
 }
 
 export component ImportReview inherits VerticalLayout {
-    spacing: 6px;
-    Text { text: Language.t("Review Import") + " · " + Settings.import-choices.length; color: Theme.foreground; font-size: 15px; font-weight: 600; }
+    spacing: 8px;
+    property <bool> all-selected: Settings.accepted-count == Settings.import-choices.length;
     HorizontalLayout {
-        height: 40px; spacing: 6px;
-        AccountButton { label: Language.t("Select all"); clicked => { Settings.choose-match(-1, true); } }
-        AccountButton { label: Language.t("Deselect all"); clicked => { Settings.choose-match(-1, false); } }
+        height: 32px; spacing: 8px;
+        Text { text: Language.t("Review matches") + " · " + Settings.import-choices.length; color: Theme.foreground; font-size: 14px; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+        SettingButton {
+            width: Shell.mobile ? 112px : 144px; height: 32px; corner-radius: 10px;
+            label: Language.t(root.all-selected ? "Deselect all" : "Select all");
+            clicked => { Settings.choose-match(-1, !root.all-selected); }
+        }
     }
     Rectangle {
         clip: true; vertical-stretch: 1;
@@ -787,16 +797,29 @@ export component ImportReview inherits VerticalLayout {
             vertical-scrollbar-policy: Shell.scrollbars;
             horizontal-scrollbar-policy: Shell.scrollbars;
         for item[i] in Settings.import-choices: Rectangle {
-            height: 134px;
+            height: 108px;
             Rectangle {
-                height: 126px; border-radius: 10px; background: Theme.surface; border-width: 1px; border-color: Theme.border;
-                Text { x: 10px; y: 7px; width: parent.width - 114px; height: 34px; text: item.original; color: Theme.secondary; font-size: 12px; wrap: word-wrap; overflow: elide; }
-                Text { x: parent.width - 102px; width: 92px; y: 14px; horizontal-alignment: right; text: item.detail; color: Theme.secondary; font-size: 12px; }
-                Text { x: 10px; y: 42px; width: parent.width - 20px; height: 36px; text: item.candidate; color: Theme.foreground; font-size: 13px; wrap: word-wrap; overflow: elide; }
-                HorizontalLayout {
-                    x: 10px; y: 80px; width: parent.width - 20px; height: 40px; spacing: 8px;
-                    AccountButton { primary: item.accepted; label: Language.t("Add"); clicked => { Settings.choose-match(i, true); } }
-                    AccountButton { primary: !item.accepted; label: Language.t("Skip"); clicked => { Settings.choose-match(i, false); } }
+                y: 0px; height: 100px; border-radius: 12px;
+                background: item.accepted ? Theme.panel.mix(Theme.accent, 0.09) : Theme.panel;
+                border-width: 1px; border-color: item.accepted ? Theme.accent.with-alpha(0.35) : Theme.border;
+                accessible-role: checkbox; accessible-checked: item.accepted;
+                accessible-label: item.original + ", " + item.artist + " → " + item.candidate + ", " + item.detail;
+                accessible-action-default => { toggle.clicked(); }
+                Text { x: 12px; y: 10px; width: parent.width - 72px; height: 18px; text: item.original; color: Theme.foreground; font-size: 13px; font-weight: 500; overflow: elide; }
+                Text { x: 12px; y: 29px; width: parent.width - 72px; height: 16px; text: item.artist; color: Theme.secondary; font-size: 12px; overflow: elide; }
+                Text { x: parent.width - 60px; width: 48px; y: 14px; horizontal-alignment: right; text: item.score + "%"; color: item.score >= 80 ? Theme.success : Theme.warning; font-size: 12px; }
+                Image { x: 12px; y: 62px; width: 14px; height: 14px; source: @image-url("icons/arrow-right.svg"); colorize: Theme.secondary; }
+                Text { x: 34px; y: 53px; width: parent.width - 84px; height: 18px; text: item.candidate; color: Theme.foreground; font-size: 13px; overflow: elide; }
+                Text { x: 34px; y: 73px; width: parent.width - 84px; height: 16px; text: item.detail; color: Theme.secondary; font-size: 12px; overflow: elide; }
+                Rectangle {
+                    x: parent.width - 33px; y: 60px; width: 20px; height: 20px; border-radius: 6px;
+                    border-width: 1px; border-color: item.accepted ? Theme.accent : Theme.tertiary;
+                    background: item.accepted ? Theme.accent : transparent;
+                    if item.accepted: Image { width: 14px; height: 14px; source: @image-url("icons/check.svg"); colorize: Theme.canvas; }
+                }
+                toggle := SettingButton {
+                    height: parent.height; corner-radius: 12px;
+                    clicked => { Settings.choose-match(i, !item.accepted); }
                 }
             }
         }
@@ -1607,38 +1630,13 @@ component AudioSources inherits SettingCard {
             toggled(on) => { Settings.audio-source-change(2, on); }
         }
     }
-    SettingRow {
-        title: "OpenSubsonic · Navidrome";
-        description: Settings.music-server-connected ? Language.t("Connected") : Language.t("Not signed in");
-        if Settings.music-server-connected: AccountButton {
-            height: 34px; label: Language.t("Sign out"); enabled: !Settings.music-server-busy;
-            clicked => { Settings.music-server-login("", ""); }
-        }
-    }
-    if Settings.audio-alternatives && Settings.music-server-connected: SettingRow {
-        title: Language.t("Try my server first for alternatives");
+    if Settings.audio-alternatives: SettingRow {
+        title: "SoundCloud";
         SettingSwitch {
-            label: Language.t("Try my server first for alternatives"); checked: Settings.audio-server-first;
+            label: "SoundCloud"; checked: Settings.audio-soundcloud;
             toggled(on) => { Settings.audio-source-change(3, on); }
         }
     }
-    if !Settings.music-server-connected: VerticalLayout {
-        padding-left: 16px; padding-right: 16px; padding-bottom: 12px; spacing: 8px;
-        host := LoginField {
-            label: "OpenSubsonic · HTTPS"; placeholder: "https://music.example.org";
-            enabled: !Settings.music-server-busy; accepted => { token.activate(); }
-        }
-        token := LoginField {
-            label: Language.t("API key"); secret: true; enabled: !Settings.music-server-busy;
-            accepted => { if connect.enabled { connect.clicked(); } }
-        }
-        connect := AccountButton {
-            label: Language.t("Sign in"); height: 36px; primary: true;
-            enabled: !Settings.music-server-busy && host.text != "" && token.text != "";
-            clicked => { Settings.music-server-login(host.text, token.text); token.text = ""; token.conceal(); }
-        }
-    }
-    if Settings.music-server-error != "": SettingRow { title: Language.t(Settings.music-server-error); }
 }
 
 component QualitySelect inherits Rectangle {

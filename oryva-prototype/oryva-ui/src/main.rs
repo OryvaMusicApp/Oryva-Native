@@ -497,6 +497,7 @@ impl State {
         ui.set_announcement_title(Default::default());
         ui.set_announcement_text(Default::default());
         ui.global::<App>().set_vibe_loading(false);
+        ui.global::<App>().set_vibe_artist("".into());
         ui.global::<App>().set_vibe_settings_open(false);
         ui.global::<App>().set_vibe_message("".into());
         ui.global::<App>().set_vibe_character(0);
@@ -511,9 +512,6 @@ impl State {
         ui.global::<App>().set_volume_open(false);
         let settings = ui.global::<Settings>();
         settings.set_element_busy(false);
-        settings.set_music_server_busy(false);
-        settings.set_music_server_connected(false);
-        settings.set_music_server_error("".into());
         settings.set_element_connected(false);
         settings.set_element_avatar(Default::default());
         settings.set_element_verify(false);
@@ -1046,7 +1044,7 @@ impl State {
             app.set_vibe_loading(true);
             app.set_vibe_message("".into());
         } else if vibe_taste::Character::from_context(self.desktop.player.queue().context()).is_some() {
-            self.start_account_vibe(ui, None);
+            self.start_account_vibe(ui, self.desktop.vibe_artist().map(str::to_owned));
         } else {
             app.set_vibe_message("".into());
         }
@@ -2489,6 +2487,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         app.set_playing_context("connect".into());
         app.set_fullscreen_player(player.fullscreen);
         app.set_vibe_playing(false);
+        app.set_vibe_artist("".into());
         app.set_player_error(if state.remote_notice_until.is_some_and(|until| until > Instant::now()) {
             "Unavailable on remote devices"
         } else { "" }.into());
@@ -2535,6 +2534,7 @@ fn publish_player(ui: &MainWindow, state: &mut State) {
         "id" => "Indonesia",
         _ => language.label(),
     }.into());
+    app.set_vibe_artist(state.desktop.vibe_artist().unwrap_or_default().into());
     app.set_vibe_playing(matches!(player.status, Status::Playing | Status::Loading)
         && vibe_taste::Character::from_context(queue.context()) == Some(character)
         && vibe_taste::Mood::from_context(queue.context()) == mood
@@ -3571,7 +3571,8 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             if app.get_home_download_busy() { return; }
             let state = state.borrow();
             let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)).cloned() else { return };
-            let Some(catalog) = state.catalog.clone() else { return };
+            let Some(catalog) = state.catalog.as_ref() else { return };
+            let catalog = catalog.with_audio_sources(&state.desktop.player.preferences);
             if track.catalog_unavailable == Some(true) || track.id.starts_with("local:") { return; }
             if action == 0 {
                 app.set_download_element(track.id.starts_with("el:"));

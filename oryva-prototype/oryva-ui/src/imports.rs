@@ -512,6 +512,8 @@ struct Review {
 }
 #[derive(Default)]
 struct SaveProgress {
+    positions: Vec<usize>,
+    replacements: std::collections::BTreeMap<usize, Track>,
     accepted: std::collections::HashSet<(usize, String)>,
     retry_rows: Vec<oryva_platform::integrations::yandex_import::ImportTrack>,
     unavailable: usize,
@@ -561,35 +563,55 @@ impl Review {
 
     fn matched(title: String, total: usize, source: &'static str, yandex_likes: bool, rows: Vec<Matched>) -> Self {
         let mut proposals = Vec::new();
+        let mut positions = Vec::with_capacity(rows.len());
         let tracks: Vec<_> = rows.into_iter().enumerate().map(|(index, row)| {
+            positions.push(row.position);
             if let Some(proposal) = row.proposal { proposals.push((index, proposal)); }
             row.track
         }).collect();
         let progress = SaveProgress {
+            positions,
             exact: tracks.len() - proposals.len(), review_count: proposals.len(),
             unmatched: total.saturating_sub(tracks.len()), ..Default::default()
         };
         Self { title, total, source, yandex_likes, tracks, proposals, progress }
     }
 
-    fn apply_decisions(&mut self, accept: impl Fn(usize) -> bool) {
+    fn selection(&self, accept: impl Fn(usize) -> bool) -> (Vec<usize>, usize) {
         let mut proposals = self.proposals.iter().enumerate().peekable();
         let mut ids = std::collections::HashSet::new();
         let mut recordings = RecordingIndex::default();
-        let mut index = 0;
-        self.tracks.retain(|track| {
-            let current = index;
-            index += 1;
-            if let Some((row, _)) = proposals.next_if(|(_, (position, _))| *position == current)
+        let mut selected = Vec::new();
+        let mut duplicates = 0;
+        let mut candidates: Vec<_> = self.tracks.iter().enumerate().filter(|(current, _)| {
+            if let Some((row, _)) = proposals.next_if(|(_, (position, _))| position == current)
                 && !accept(row) { return false; }
+            true
+        }).map(|(i, t)| (self.progress.positions.get(i).copied().unwrap_or(i), i, t)).collect();
+        if !self.progress.replacements.is_empty() {
+            candidates.extend(self.progress.replacements.iter().enumerate().map(|(i, (&pos, t))| (pos, self.tracks.len() + i, t)));
+            candidates.sort_by_key(|row| row.0);
+        }
+        for (_, index, track) in candidates {
             let keep = if matches!(self.source, "yandex" | "yandex-playlist") {
                 recordings.insert(track)
             } else {
-                ids.insert(track.id.clone())
+                ids.insert(&track.id)
             };
-            if !keep { self.progress.duplicates += 1; }
-            keep
-        });
+            if keep { selected.push(index); } else { duplicates += 1; }
+        }
+        (selected, duplicates)
+    }
+
+    fn apply_decisions(&mut self, accept: impl Fn(usize) -> bool) {
+        let (selected, duplicates) = self.selection(accept);
+        self.progress.duplicates = duplicates;
+        let replacements = std::mem::take(&mut self.progress.replacements);
+        self.progress.unmatched = self.progress.unmatched.saturating_sub(replacements.len());
+        self.progress.review_count += replacements.len();
+        self.tracks.extend(replacements.into_values());
+        let mut tracks = std::mem::take(&mut self.tracks);
+        self.tracks = selected.into_iter().map(|i| std::mem::take(&mut tracks[i])).collect();
         self.proposals.clear();
     }
 
@@ -705,6 +727,8 @@ enum ResultState {
 }
 #[derive(Default)]
 struct Import {
+    search: Option<mpsc::Receiver<Result<Vec<Track>, String>>>,
+    results: Vec<Track>,
     alive: Option<Arc<()>>,
     saving: Option<Arc<std::sync::atomic::AtomicBool>>,
     owner: Option<String>,
@@ -772,6 +796,11 @@ fn preview(settings: &Settings, state: &mut State, review: &Review) {
         .map(|t| state.register_cover(&t.cover_url)).collect::<Vec<_>>();
     settings.set_import_artwork(slint::ModelRc::new(slint::VecModel::from(covers)));
     settings.set_import_title(if single { "".into() } else { review.title.as_str().into() });
+    settings.set_import_source(match review.source {
+        "spotify" => "Spotify", "apple" => "Apple Music", "youtube" => "YouTube",
+        "yandex" | "yandex-playlist" => "Yandex Music", "deezer" => "Deezer",
+        "soundcloud" => "SoundCloud", "element" => "Element", other => other,
+    }.into());
     let limit = if review.proposals.is_empty() { 3 } else { 1 };
     let rows = review.tracks.iter().take(limit).map(|track| crate::ImportPreview {
         origin: crate::track_origin(&track.id),
@@ -782,6 +811,14 @@ fn preview(settings: &Settings, state: &mut State, review: &Review) {
 }
 
 fn reset(settings: &Settings, import: &mut Import) {
+    import.search = None;
+    import.results.clear();
+    settings.set_replacement_index(-1);
+    settings.set_replacement_results(Default::default());
+    settings.set_replacement_status("".into());
+    settings.set_missing_tracks(Default::default());
+    settings.set_import_exact(0);
+    settings.set_accepted_count(0);
     import.alive = None;
     if let Some(cancelled) = import.saving.take() {
         cancelled.store(true, std::sync::atomic::Ordering::Release);
@@ -809,24 +846,104 @@ fn reset(settings: &Settings, import: &mut Import) {
     settings.set_import_message("".into());
 }
 
+fn update_count(settings: &Settings, review: &Review) {
+    let choices = settings.get_import_choices();
+    settings.set_accepted_count(choices.iter().filter(|row| row.accepted).count() as i32);
+    let (selected, _) = review.selection(|i| choices.row_data(i).is_some_and(|c| c.accepted));
+    settings.set_import_selected(selected.len() as i32);
+}
+
+fn publish_missing(settings: &Settings, review: &Review) {
+    let p = &review.progress;
+    let matched: std::collections::HashSet<_> = p.positions.iter().copied().collect();
+    let rows = p.retry_rows.iter().filter_map(|row| {
+        let position = row.position?;
+        if matched.contains(&position) { return None; }
+        let replacement = p.replacements.get(&position);
+        Some(crate::ImportChoice {
+            original: row.title.as_str().into(), artist: row.artists.join(", ").into(),
+            candidate: replacement.map_or("", |t| t.title.as_str()).into(),
+            detail: replacement.map_or("", |t| t.artists.as_str()).into(),
+            accepted: replacement.is_some(), position: position as i32, ..Default::default()
+        })
+    }).collect::<Vec<_>>();
+    settings.set_import_missing(rows.len().saturating_sub(p.replacements.len()) as i32);
+    settings.set_missing_tracks(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
     let current = Rc::new(RefCell::new(Import::default()));
     let settings = ui.global::<Settings>();
+    settings.on_search_replacement({
+        let weak = ui.as_weak();
+        let current = current.clone();
+        let state = state.clone();
+        move |index, query| {
+            let Some(ui) = weak.upgrade() else { return };
+            let settings = ui.global::<Settings>();
+            let mut import = current.borrow_mut();
+            import.search = None;
+            import.results.clear();
+            settings.set_replacement_results(Default::default());
+            settings.set_replacement_status("".into());
+            if settings.get_missing_tracks().row_data(index as usize).is_none() {
+                settings.set_replacement_index(-1);
+                return;
+            }
+            let state = state.borrow();
+            if !settings.get_import_ready() || import.owner.as_deref() != state.desktop.account_owner() { return; }
+            settings.set_replacement_index(index);
+            let query = query.trim().to_owned();
+            if query.is_empty() { return; }
+            let Some(catalog) = state.catalog.clone() else { return };
+            let (send, receive) = mpsc::channel();
+            import.search = Some(receive);
+            settings.set_replacement_status("Loading…".into());
+            std::thread::spawn(move || {
+                let result = catalog.search_music(&query, false).map(|(tracks, _)| tracks.into_iter()
+                    .filter(|t| !t.id.is_empty() && t.catalog_unavailable != Some(true)).take(20).collect());
+                let _ = send.send(result);
+            });
+        }
+    });
+    settings.on_pick_replacement({
+        let weak = ui.as_weak();
+        let current = current.clone();
+        let state = state.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let settings = ui.global::<Settings>();
+            let mut import = current.borrow_mut();
+            if !settings.get_import_ready() || import.owner.as_deref() != state.borrow().desktop.account_owner() { return; }
+            let Some(row) = settings.get_missing_tracks().row_data(settings.get_replacement_index() as usize) else { return };
+            let selected = import.results.get(index as usize).cloned();
+            let Some(review) = &mut import.review else { return };
+            if index == -1 {
+                review.progress.replacements.remove(&(row.position as usize));
+            } else if let Some(track) = selected {
+                review.progress.replacements.insert(row.position as usize, track);
+            } else { return; }
+            publish_missing(&settings, review);
+            update_count(&settings, review);
+            settings.set_replacement_index(-1);
+            import.search = None;
+            import.results.clear();
+        }
+    });
     settings.on_choose_match({
+        let current = current.clone();
         let weak = ui.as_weak();
         move |index, accepted| {
             let Some(ui) = weak.upgrade() else { return };
             let settings = ui.global::<Settings>();
             let choices = settings.get_import_choices();
-            let mut selected = settings.get_import_selected();
             for i in 0..choices.row_count() {
                 if (index < 0 || index as usize == i) && let Some(mut item) = choices.row_data(i) {
-                    selected += i32::from(accepted) - i32::from(item.accepted);
                     item.accepted = accepted;
                     choices.set_row_data(i, item);
                 }
             }
-            settings.set_import_selected(selected);
+            if let Some(review) = &current.borrow().review { update_count(&settings, review); }
         }
     });
     settings.on_cancel_import({
@@ -893,7 +1010,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                 };
                 match matching::match_saved_songs(&catalog, &rows, &saved, progress, |_,_| {}) {
                     Ok(matches) => {
+                        let matches = matches.into_iter().filter(|row| !review.progress.replacements.contains_key(&row.position)).collect();
                         let mut updated = Review::matched(review.title, review.total, review.source, review.yandex_likes, matches);
+                        updated.progress.replacements = review.progress.replacements;
                         updated.progress.csv = review.progress.csv;
                         updated.progress.accepted = review.progress.accepted;
                         updated.progress.cover = review.progress.cover;
@@ -1015,7 +1134,8 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                         };
                         let show = |title: &str, pairs: Vec<(String, String)>, art: &Artwork| {
                             let rows = pairs.into_iter().map(|pair| {
-                                let url = art.previews.get(&pair).cloned().unwrap_or_default();
+                                let url = art.metadata.iter().take(3).find(|row| row.preview() == pair)
+                                    .and_then(|row| row.cover_url.clone()).or_else(|| art.previews.get(&pair).cloned()).unwrap_or_default();
                                 (pair.0, pair.1, url)
                             }).collect();
                             let _ = send.send(ResultState::Preview(title.to_owned(), rows));
@@ -1192,7 +1312,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
             };
             if !review.progress.create_attempted && review.progress.id.is_none() {
                 let choices = settings.get_import_choices();
-                if review.tracks.len() == review.proposals.len() && !choices.iter().any(|c| c.accepted) {
+                if review.progress.replacements.is_empty() && review.tracks.len() == review.proposals.len() && !choices.iter().any(|c| c.accepted) {
                     settings.set_import_message("No matching tracks found".into());
                     import.review = Some(review);
                     return;
@@ -1642,6 +1762,27 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         if let Some(id) = &import.saved {
             settings.set_import_open(state.borrow().playlists.iter().any(|p| &p.id == id));
         }
+        if let Some(search) = &import.search {
+            match search.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => (),
+                result => {
+                    import.search = None;
+                    match result {
+                        Ok(Ok(tracks)) => {
+                            settings.set_replacement_status(if tracks.is_empty() { "No results found" } else { "" }.into());
+                            let rows = tracks.iter().map(|t| crate::ImportPreview {
+                                title: t.title.as_str().into(), artist: t.artists.as_str().into(),
+                                cover_slot: state.borrow_mut().register_cover(&t.cover_url),
+                                origin: crate::track_origin(&t.id),
+                            }).collect::<Vec<_>>();
+                            settings.set_replacement_results(slint::ModelRc::new(slint::VecModel::from(rows)));
+                            import.results = tracks;
+                        }
+                        _ => settings.set_replacement_status("Could not reach the Oryva catalog".into()),
+                    }
+                }
+            }
+        }
         let Some(job) = &import.job else { return };
         match job.try_recv() {
             Err(mpsc::TryRecvError::Empty) => (),
@@ -1706,20 +1847,21 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
                     let track = &review.tracks[*index];
                     let seconds = (track.duration_ms / 1000.).round() as u64;
                     crate::ImportChoice {
-                        original: format!("{}. {}", proposal.position + 1, proposal.original).into(),
-                        candidate: format!("{} — {}", track.title, track.artists).into(),
-                        detail: format!("{}% · {}:{:02}", proposal.score, seconds / 60, seconds % 60).into(),
+                        original: proposal.original.rsplit_once(" — ").map_or(proposal.original.as_str(), |p| p.0).into(),
+                        artist: proposal.original.rsplit_once(" — ").map_or("", |p| p.1).into(),
+                        candidate: track.title.as_str().into(),
+                        detail: format!("{} · {}:{:02}", track.artists, seconds / 60, seconds % 60).into(),
+                        score: proposal.score as i32,
+                        position: proposal.position as i32,
                         accepted: review.progress.accepted.contains(&(proposal.position, track.id.clone())),
                     }
                 }).collect::<Vec<_>>();
-                let accepted = choices.iter().filter(|choice| choice.accepted).count();
                 settings.set_import_choices(slint::ModelRc::new(slint::VecModel::from(choices)));
                 settings.set_import_ready(true);
-                if !review.progress.retry_rows.is_empty() {
-                    settings.set_import_missing(review.progress.unmatched as i32);
-                }
                 let matched = review.tracks.len() - review.proposals.len();
-                settings.set_import_selected((matched + accepted) as i32);
+                settings.set_import_exact(matched as i32);
+                publish_missing(&settings, &review);
+                update_count(&settings, &review);
                 settings.set_import_message(if settings.get_import_from_link() {
                     review.summary(ui.global::<crate::Language>().get_selected() as usize).into()
                 } else {
@@ -1770,6 +1912,7 @@ fn import_cover_preserves_source_and_resume_identity() {
 #[test]
 fn single_link_only_likes_the_selected_track() {
     let mut review = Review::matched("Example".into(), 1, "spotify", false, vec![Matched {
+        position: 0,
         track: Track { id: "fixture".into(), ..Default::default() }, proposal: None,
     }]);
     assert!(review.single_link(true));
@@ -1786,8 +1929,24 @@ fn single_link_only_likes_the_selected_track() {
 }
 
 #[test]
+fn replacements_keep_source_order_and_the_footer_counts_only_saved_ids() {
+    let track = |id: &str| Track { id: id.into(), ..Default::default() };
+    let mut review = Review::matched("Test".into(), 5, "spotify", false,
+        [(0, "a"), (2, "c"), (4, "e")].map(|(position, id)| Matched {
+            position, track: track(id), proposal: None,
+        }).to_vec());
+    review.progress.replacements.insert(3, track("c"));
+    review.progress.replacements.insert(1, track("b"));
+    assert_eq!(review.selection(|_| true).0.len(), 4);
+    review.apply_decisions(|_| true);
+    assert_eq!(review.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "e"]);
+    assert_eq!(review.progress.duplicates, 1);
+}
+
+#[test]
 fn decisions_keep_source_order_and_rejected_duplicates_do_not_shadow_later_tracks() {
     let rows = ["a","b","c","b","c"].into_iter().enumerate().map(|(position, id)| Matched {
+        position,
         track: Track { id: id.into(), ..Default::default() },
         proposal: matches!(position, 1 | 2).then(|| Proposal { position, original: id.into(), score: 60 }),
     }).collect();

@@ -382,6 +382,7 @@ pub struct Catalog {
     pub server: crate::subsonic::Server,
     pub allow_alternatives: bool,
     pub allow_audius: bool,
+    pub allow_soundcloud: bool,
     pub prefer_server: bool,
     alternatives: Alternatives,
     searches: audio_sources::Searches,
@@ -683,7 +684,7 @@ impl Catalog {
         let client = Self::catalog_client(Duration::from_secs(15))?;
         let youtube_direct = Self::youtube_client(MEDIA_IO_TIMEOUT)?;
         Ok(Self { client, youtube_direct, youtube_visitor: Arc::new(Mutex::new(YoutubeVisitor::default())),
-            server: Default::default(), allow_alternatives: true, allow_audius: true, prefer_server: false,
+            server: Default::default(), allow_alternatives: true, allow_audius: true, allow_soundcloud: true, prefer_server: false,
             alternatives: Default::default(),
             searches: Default::default(),
             last_audio_profile: Arc::new(AtomicU8::new(0)),
@@ -1735,6 +1736,14 @@ impl Catalog {
         self.playback_backoff = Default::default();
     }
 
+    pub fn with_audio_sources(&self, prefs: &oryva_core::player_state::Preferences) -> Self {
+        let mut catalog = self.clone();
+        catalog.allow_alternatives = prefs.audio_alternatives;
+        catalog.allow_audius = prefs.audio_audius;
+        catalog.allow_soundcloud = prefs.audio_soundcloud;
+        catalog
+    }
+
     pub fn clear_alternatives(&self) {
         self.searches.clear();
         self.alternatives.clear();
@@ -1772,6 +1781,7 @@ impl Catalog {
     }
 
     fn start_playback_search(&self, track: &Track) -> Option<PlaybackSearch> {
+        if !self.allow_alternatives || !self.allow_soundcloud { return None; }
         // Cancelled HTTP requests can still be draining during rapid skips.
         use std::sync::atomic::AtomicUsize;
         static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -1811,7 +1821,7 @@ impl Catalog {
             self.playback_backoff.lock().ok().and_then(|state| state.playback_limit(&track.id, now))
         } else { None };
         let shortened = budget.is_some_and(|limit| limit <= Duration::from_secs(3));
-        let search = if adaptive && !cancelled.load(Ordering::Relaxed) {
+        let search = if self.allow_alternatives && self.allow_soundcloud && adaptive && !cancelled.load(Ordering::Relaxed) {
             let queued = self.next_search.lock().ok().and_then(|mut slot| slot.take())
                 .filter(|job| job.id == track.id && job.query == chart_match::playback_search_query(track));
             if queued.is_some() {
@@ -1874,6 +1884,7 @@ impl Catalog {
         if !self.allow_alternatives { return fallback(None); }
         if matches!(mode, AudioLoad::Playback) && !(self.prefer_server && self.server.connected())
             && let Some(previous) = self.alternatives.get(track)
+            && (self.allow_soundcloud || !matches!(audio_source_id(&previous.id), Some(AudioSourceId::SoundCloud(_))))
             && (self.allow_audius || !previous.id.starts_with("au:")) {
             match self.retrieve_audio(&previous.id, quality, cancelled, mode, Some(Instant::now() + Duration::from_secs(3)), progress) {
                 Ok((audio, q)) => return Ok((audio.alternate(&previous.id), q)),
@@ -1944,8 +1955,10 @@ impl Catalog {
             return Ok(audio);
         }
         let first_deadline = if release_first { alternate_deadline } else { split_deadline };
+        let search_soundcloud = soundcloud_first || matches!(source, Some(AudioSourceId::YouTube(_) | AudioSourceId::Audius(_)));
         let candidates = match source {
-            _ if soundcloud_first || matches!(source, Some(AudioSourceId::YouTube(_) | AudioSourceId::Audius(_))) =>
+            _ if search_soundcloud && !self.allow_soundcloud => Vec::new(),
+            _ if search_soundcloud =>
                 match search.map_or_else(|| self.soundcloud.search_until(&query, cancelled, first_deadline),
                     |job| job.finish(cancelled, first_deadline)) {
                 Ok(tracks) => tracks,
@@ -2036,7 +2049,7 @@ impl Catalog {
         // SoundCloud may contain an independently available upload of the
         // exact same recording even when its original candidate is unusable.
         // Match identity and duration; never substitute a preview or remix.
-        if !soundcloud_first && matches!(audio_source_id(&track.id), Some(AudioSourceId::SoundCloud(_)))
+        if self.allow_soundcloud && !soundcloud_first && matches!(audio_source_id(&track.id), Some(AudioSourceId::SoundCloud(_)))
             && !cancelled.load(Ordering::Relaxed)
             && alternate_deadline.is_none_or(|deadline| Instant::now() < deadline) {
             match self.soundcloud.search_until(&query, cancelled, alternate_deadline) {
@@ -3758,6 +3771,9 @@ mod audio_transport_tests {
     fn queued_search_is_reused_cancelled_and_isolated_on_owner_change() {
         let mut catalog = Catalog::new().unwrap();
         let track = recovery_track();
+        catalog.allow_soundcloud = false;
+        assert!(catalog.start_playback_search(&track).is_none());
+        catalog.allow_soundcloud = true;
         catalog.prefetch_playback_search(Some(&track));
         assert!(catalog.next_search.lock().unwrap().is_none());
         let insert = || {
