@@ -832,18 +832,21 @@ component PlayerCover inherits CoverArt {
     in property <bool> sliding;
     in property <bool> skip-fade;
     private property <bool> manual;
+    private property <bool> had-track;
     private property <float> mix: App.crossfade-progress;
     animate mix { duration: App.crossfade-progress == 0 ? 0ms : 250ms; easing: linear; }
     private property <float> previous: manual ? 1 : 0;
-    animate previous { duration: root.manual ? 0ms : 340ms; easing: ease-in-out; }
+    animate previous { duration: root.manual || !root.had-track ? 0ms : 340ms; easing: ease-in-out; }
     cover-slot: root.track-index < 0 ? 0 : App.upcoming-cover > 0 && !App.reduced-motion && !root.sliding
         ? App.upcoming-cover : App.track-cover-slots[root.track-index];
     out property <bool> showing-previous: !App.reduced-motion && !self.sliding && !self.skip-fade
         && self.track-index >= 0 && App.outgoing-cover > 0 && App.outgoing-cover != self.cover-slot
         && (self.previous > 0 || self.mix < 1);
     changed track-index => {
-        self.manual = self.track-index >= 0 && !self.sliding && !self.skip-fade && !App.reduced-motion
+        // A hidden player releases its cover. Restoring it is not a track change.
+        self.manual = self.had-track && self.track-index >= 0 && !self.sliding && !self.skip-fade && !App.reduced-motion
             && App.outgoing-cover > 0 && App.outgoing-cover != self.cover-slot && App.crossfade-progress == 1;
+        self.had-track = self.track-index >= 0;
         release-art.frames = 0;
     }
     release-art := Timer {

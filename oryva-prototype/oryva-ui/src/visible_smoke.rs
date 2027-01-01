@@ -4182,6 +4182,16 @@ mod menu_tests {
         let end = sample(200);
         assert!(before[0] < middle[0] && middle[0] < end[0], "{before:?} {middle:?} {end:?}");
         assert!(!ui.get_fullscreen_outgoing());
+        for _ in 0..2 {
+            app.set_fullscreen_player(false);
+            clock.settled_frame(&ui);
+            app.set_fullscreen_player(true);
+            for ms in [0, 40, 80, 120, 180] {
+                sample(ms);
+                assert!(!ui.get_fullscreen_outgoing(), "reopening flashed the previous track");
+            }
+            assert_eq!(sample(480), end);
+        }
         app.set_outgoing_cover(2);
         app.set_upcoming_cover(1);
         app.set_crossfade_progress(0.5);
