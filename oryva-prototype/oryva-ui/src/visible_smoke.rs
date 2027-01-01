@@ -86,6 +86,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let mut entrance_frame = None;
     let mut reveal_wait = None;
     let mut remote_theme_checked = false;
+    let snapshot_start = Instant::now();
     let mut popup_phase = 0;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
@@ -123,6 +124,15 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
         match step {
             0 => {
                 if !remote_theme_checked && !app.get_reduced_motion() {
+                    // The timer starts before the window is shown; Xvfb can still be initializing.
+                    match window.take_snapshot() {
+                        Ok(frame) if size.width > 0 && size.height > 0
+                            && frame.width() == size.width && frame.height() == size.height => {}
+                        _ if snapshot_start.elapsed() < Duration::from_secs(5) => return,
+                        Err(error) => panic!("initial theme snapshot failed: {error}"),
+                        Ok(frame) => panic!("initial theme snapshot {}x{} for window {size:?}",
+                            frame.width(), frame.height()),
+                    }
                     remote_theme_checked = true;
                     let original = state.borrow().desktop.player.preferences.theme_preset.clone();
                     state.borrow_mut().desktop.player.preferences.theme_preset =
