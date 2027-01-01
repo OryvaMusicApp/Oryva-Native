@@ -1,10 +1,7 @@
 # Oryva Native — Rust workspace
 
 Native Rust workspace for Oryva with a Slint interface.
-Existing crate names, executable names, file paths and environment variables are retained for compatibility.
-It is a sibling of the existing Electron, Tauri and Capacitor clients and does
-not change or replace them. In Oryva Native, this workspace builds independently
-of the web client; no checkout of the original application is required.
+This workspace builds independently of the web client.
 
 ```
 oryva-core      account and library contracts, queue logic (reuses native/oryva-queue), radio
@@ -99,7 +96,7 @@ does not change where account credentials are sent.
 For a short live check of both feeds, search, a cover and playback progress,
 run `ORYVA_UI_SCENARIO=catalog-smoke oryva-native`.
 
-The native client is still an experimental migration. CPAL opens the default output on Linux, Windows and macOS. Real devices and authenticated catalog playback require separate acceptance.
+CPAL opens the default output on Linux, Windows and macOS. Test real devices and authenticated catalog playback separately.
 
 ## Profiling hooks
 

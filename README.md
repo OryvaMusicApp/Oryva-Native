@@ -4,13 +4,6 @@
 
 # Oryva Native
 
-Experimental native Rust/Slint client for Oryva. This development snapshot is not a production release.
+Oryva 2.0 is a music player for Windows, macOS, Linux and Android. Listen offline, discover music with My Vibe, follow synced lyrics and control playback across devices with Oryva Connect.
 
-Oryva is an independent project.
-
-Build and test instructions: [oryva-prototype/README.md](oryva-prototype/README.md).
-Migration and acceptance gates: [oryva-prototype/MIGRATION_PLAN.md](oryva-prototype/MIGRATION_PLAN.md).
-
-Android: the obsolete standalone Kotlin/Compose audio demo has been removed. The Rust Android ARM64/ARMv7 platform checks remain in Native Rust CI; they do not produce an installable Oryva APK.
-
-Offline fixtures are synthetic. Do not commit credentials, real account exports, audio downloads or private user data. The existing stable client and backend are unchanged.
+[Download Oryva](https://github.com/OryvaMusicApp/oryva-app/releases/latest) · [Build and test](oryva-prototype/README.md) · [Report an issue](https://github.com/OryvaMusicApp/oryva-app/issues)
