@@ -179,12 +179,20 @@ pub fn clear() {
     });
 }
 
-pub fn alert(title: &str, body: &str, release: bool) {
+pub fn take_release() -> Option<String> {
+    control_string("takeRelease").filter(|text| !text.is_empty())
+}
+
+pub enum Alert<'a> { News, Release(&'a str), Follower }
+
+pub fn alert(title: &str, body: &str, kind: Alert<'_>) {
     with_controls(|env, controls| env.with_local_frame(4, |env| {
         let title = env.new_string(title)?;
         let body = env.new_string(body)?;
-        env.call_method(controls, "alert", "(Ljava/lang/String;Ljava/lang/String;Z)V",
-            &[JValue::Object(&title), JValue::Object(&body), JValue::Bool(release.into())])?;
+        let release = env.new_string(match kind { Alert::Release(payload) => payload, _ => "" })?;
+        env.call_method(controls, "alert", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+            &[JValue::Object(&title), JValue::Object(&body), JValue::Object(&release),
+              JValue::Bool(matches!(kind, Alert::Follower).into())])?;
         Ok(())
     }));
 }

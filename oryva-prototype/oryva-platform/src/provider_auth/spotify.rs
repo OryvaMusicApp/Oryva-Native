@@ -1,10 +1,33 @@
 use super::{Attempt, Provider, http};
 use serde_json::Value;
-use std::{io::Read, time::Duration};
+use std::io::Read;
+use crate::integrations::yandex_import::{ImportTrack, send_import};
 
 const FAILED: &str = "Failed to import playlist";
 const LOGIN: &str = "Sign in to Spotify";
-type Songs = Vec<(String, String)>;
+type Collection = (String, Vec<ImportTrack>, usize);
+
+fn metadata(track: &Value, position: usize, title: &str, artists: Vec<String>) -> ImportTrack {
+    let album = track.get("album").unwrap_or(&track["albumOfTrack"]);
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let number = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+    ImportTrack {
+        source: "spotify", position: Some(position), title: title.into(), artists,
+        source_id: text(&track["id"]).or_else(|| text(&track["uri"])),
+        source_url: text(&track["external_urls"]["spotify"]),
+        album: text(&album["name"]), album_artist: text(&album["artists"][0]["name"]),
+        release_date: text(&album["release_date"]).or_else(|| text(&album["date"]["isoString"])),
+        duration_ms: track["duration_ms"].as_f64().or_else(|| track["duration"]["totalMilliseconds"].as_f64()).filter(|d| *d > 0.),
+        isrc: text(&track["external_ids"]["isrc"]),
+        track_number: number(&track["track_number"]).or_else(|| number(&track["trackNumber"])),
+        disc_number: number(&track["disc_number"]).or_else(|| number(&track["discNumber"])),
+        cover_url: crate::integrations::playlist::image(&album["images"])
+            .or_else(|| crate::integrations::playlist::image(&album["coverArt"])),
+        explicit: track["explicit"].as_bool(),
+        availability: track["is_playable"].as_bool().or_else(|| track["playability"]["playable"].as_bool()),
+        ..Default::default()
+    }
+}
 
 impl Attempt {
     /// Electron signs in through the Spotify web player session by default.
@@ -17,8 +40,13 @@ impl Attempt {
         &self,
         page: &str,
         cancelled: impl Fn() -> bool,
-    ) -> Result<(String, Songs), &'static str> {
-        self.read_spotify(page, cancelled, None)
+    ) -> Result<(String, Vec<(String, String)>), &'static str> {
+        let (title, rows, _) = self.spotify_metadata(page, cancelled, |_,_| {})?;
+        Ok((title, rows.iter().map(ImportTrack::preview).collect()))
+    }
+
+    pub fn spotify_metadata(&self, page: &str, cancelled: impl Fn() -> bool, progress: impl Fn(usize, usize)) -> Result<Collection, &'static str> {
+        self.read_spotify(page, cancelled, None, progress)
     }
 
     pub fn spotify_likes_csv(
@@ -33,7 +61,7 @@ impl Attempt {
                 if csv.len() > 16 * 1024 * 1024 { return Err("CSV is too large"); }
                 progress(done, total);
                 Ok(())
-            }))?;
+            }), |_,_| {})?;
         Ok(csv)
     }
 
@@ -42,7 +70,8 @@ impl Attempt {
         page: &str,
         cancelled: impl Fn() -> bool,
         export: Option<&mut PageSink<'_>>,
-    ) -> Result<(String, Songs), &'static str> {
+        progress: impl Fn(usize, usize),
+    ) -> Result<Collection, &'static str> {
         if self.provider != Provider::Spotify || cancelled() {
             return Err("");
         }
@@ -80,7 +109,7 @@ impl Attempt {
         };
         let web_player = session.cookie.is_some();
         let mut fetch = |path: &str| {
-            for attempt in 0..=4 {
+            loop {
                 if cancelled() {
                     return Err("");
                 }
@@ -101,10 +130,7 @@ impl Attempt {
                 } else {
                     client.get(format!("https://api.spotify.com/v1/{path}"))
                 };
-                let reply = request
-                    .bearer_auth(&session.tokens.access_token)
-                    .send()
-                    .map_err(|_| FAILED)?;
+                let reply = send_import(request.bearer_auth(&session.tokens.access_token), &cancelled, FAILED)?;
                 match reply.status().as_u16() {
                     200 => {
                         return serde_json::from_reader(std::io::BufReader::new(
@@ -130,55 +156,47 @@ impl Attempt {
                     }
                     401 => return Err(LOGIN),
                     403 | 404 => return Err("Spotify access denied"),
-                    429 => {
-                        let wait = reply
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(1 << attempt);
-                        if wait > 60 || attempt == 4 {
-                            break;
-                        }
-                        for _ in 0..wait * 10 {
-                            if cancelled() {
-                                return Err("");
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
                     _ => return Err(FAILED),
                 }
             }
-            Err("Too many requests. Wait a bit and try again.")
         };
         if web_player && kind == "playlist" {
-            match pathfinder(|offset| fetch(&format!("pathfinder:{offset}"))) {
+            match pathfinder(|offset| {
+                let page: Value = fetch(&format!("pathfinder:{offset}"))?;
+                let content = &page["data"]["playlistV2"]["content"];
+                if let Some(total) = content["totalCount"].as_u64().filter(|n| *n <= 100_000) {
+                    progress(offset + content["items"].as_array().map_or(0, Vec::len), total as usize);
+                }
+                Ok(page)
+            }) {
                 Err(LOGIN | "Spotify access denied" | FAILED) => (),
                 result => return result,
             }
         }
-        spotify_pages(kind, id, fetch, export)
+        spotify_pages(kind, id, fetch, export, progress)
     }
 }
 
 fn pathfinder(
     mut fetch: impl FnMut(usize) -> Result<Value, &'static str>,
-) -> Result<(String, Songs), &'static str> {
+) -> Result<Collection, &'static str> {
     let mut songs = Vec::new();
     let mut title = None;
     let mut total = None;
-    for offset in (0..6000).step_by(100) {
+    let mut offset = 0;
+    for _ in 0..2048 {
         let data = fetch(offset)?;
         let playlist = &data["data"]["playlistV2"];
         let content = &playlist["content"];
         let count = content["totalCount"].as_u64().ok_or(FAILED)?;
         let items = content["items"].as_array().ok_or(FAILED)?;
-        if count > 6000
+        if count > 100_000
             || count == 0
             || count <= offset as u64
             || *total.get_or_insert(count) != count
-            || items.len() != (count as usize - offset).min(100)
+            || items.is_empty()
+            || items.len() > (count as usize - offset).min(100)
+            || content["offset"].as_u64().is_some_and(|n| n != offset as u64)
             || data["errors"].as_array().is_some_and(|e| !e.is_empty())
         {
             return Err(FAILED);
@@ -188,7 +206,7 @@ fn pathfinder(
                 .as_str()
                 .map(|s| s.chars().take(200).collect());
         }
-        for item in items {
+        for (i,item) in items.iter().enumerate() {
             let track = &item["itemV2"]["data"];
             if track["__typename"] != "Track" {
                 continue;
@@ -206,25 +224,42 @@ fn pathfinder(
                 .flatten()
                 .filter_map(|a| a["profile"]["name"].as_str().or_else(|| a["name"].as_str()))
                 .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            songs.push((
-                name.to_owned(),
-                if artist.is_empty() {
-                    "Spotify Artist".into()
-                } else {
-                    artist
-                },
-            ));
+                .map(str::to_owned).collect();
+            let song = metadata(track, offset+i, name, artist);
+            if song.availability != Some(false) { songs.push(song); }
         }
-        if offset + items.len() == count as usize {
+        offset += items.len();
+        if offset == count as usize {
             if songs.is_empty() {
                 return Err(FAILED);
             }
-            return Ok((title.unwrap_or_else(|| "Spotify".into()), songs));
+            return Ok((title.unwrap_or_else(|| "Spotify".into()), songs, offset));
         }
     }
     Err(FAILED)
+}
+
+#[test]
+fn import_benchmark_pages() {
+    let mut calls = 0;
+    let mut received = 0;
+    for total in [1,49,50,51,99,100,101,1000,1069,2000,2001,5000,10000] {
+        let result = pathfinder(|offset| {
+            calls += 1;
+            let size = (total-offset).min(if offset == 100 { 48 } else { 100 });
+            let items = (offset..offset+size).map(|i| serde_json::json!({"itemV2":{"data":{
+                "__typename":"Track","name":i.to_string(),"artists":{"items":[{"name":"Artist"}]}
+            }}})).collect::<Vec<_>>();
+            Ok(serde_json::json!({"data":{"playlistV2":{"content":{"items":items,"totalCount":total}}}}))
+        });
+        if let Ok((_, songs, _)) = result {
+            assert_eq!(songs.len(),total);
+            assert!(songs.iter().enumerate().all(|(i,s)| s.title == i.to_string()));
+            received += songs.len();
+        }
+    }
+    eprintln!("pages: {calls} calls, {received} received");
+    assert_eq!(received, [1,49,50,51,99,100,101,1000,1069,2000,2001,5000,10000].iter().sum::<usize>());
 }
 
 #[test]
@@ -236,15 +271,18 @@ fn pathfinder_counts_unavailable_slots_and_rejects_truncation() {
             "artists":{"items":[{"profile":{"name":"A"}},{"name":"B"}]}}}});
         json!({"data":{"playlistV2":{"name":"list","content":{"totalCount":total,"items":items}}}})
     };
-    let (_, songs) = pathfinder(|offset| Ok(page(offset, 101))).unwrap();
+    let (_, songs, received) = pathfinder(|offset| Ok(page(offset, 101))).unwrap();
+    assert_eq!(received, 101);
     assert_eq!(
-        songs,
+        songs.iter().map(ImportTrack::preview).collect::<Vec<_>>(),
         [
             ("song 0".into(), "A, B".into()),
             ("song 100".into(), "A, B".into())
         ]
     );
-    assert!(pathfinder(|offset| Ok(page(offset, 102))).is_err());
+    assert_eq!(pathfinder(|offset| Ok(page(offset, 102))).unwrap().1.len(), 3);
+    assert!(pathfinder(|offset| Ok(page(offset, if offset == 0 { 102 } else { 101 }))).is_err());
+    assert!(pathfinder(|_| Ok(serde_json::json!({"data":{"playlistV2":{"content":{"items":[],"totalCount":51}}}}))).is_err());
 }
 
 type PageSink<'a> = dyn FnMut(&[Value], usize, usize) -> Result<(), &'static str> + 'a;
@@ -278,7 +316,8 @@ fn spotify_pages(
     id: &str,
     mut fetch: impl FnMut(&str) -> Result<Value, &'static str>,
     mut export: Option<&mut PageSink<'_>>,
-) -> Result<(String, Songs), &'static str> {
+    progress: impl Fn(usize, usize),
+) -> Result<Collection, &'static str> {
     let mut path = match kind {
         "collection" => "me/tracks".to_owned(),
         "album" => format!("albums/{id}/tracks"),
@@ -297,6 +336,8 @@ fn spotify_pages(
     };
     let mut songs = vec![];
     let mut offset = 0;
+    let mut total = None;
+    let mut cursors = std::collections::HashSet::new();
     loop {
         if offset >= 100_000 {
             return Err(FAILED);
@@ -309,9 +350,16 @@ fn spotify_pages(
             result => result?,
         };
         let items = data["items"].as_array().ok_or(FAILED)?;
-        if data["offset"].as_u64().is_some_and(|n| n != offset as u64) {
+        let end = offset + items.len();
+        if data["offset"].as_u64().is_some_and(|n| n != offset as u64)
+            || items.len() > 50 || end > 100_000
+            || data["total"].as_u64().is_some_and(|n| n > 100_000 || *total.get_or_insert(n) != n)
+            || total.is_some_and(|n| end as u64 > n)
+            || data["next"].as_str().is_some_and(|s| s.is_empty() || !cursors.insert(s.to_owned()))
+        {
             return Err(FAILED);
         }
+        progress(end, total.unwrap_or_default() as usize);
         let rows = if let Some(sink) = &mut export {
             let done = offset + items.len();
             sink(items, done, data["total"].as_u64().unwrap_or(0) as usize)?;
@@ -319,12 +367,12 @@ fn spotify_pages(
         } else {
             items.as_slice()
         };
-        for item in rows {
+        for (i,item) in rows.iter().enumerate() {
             let t = item
                 .get("track")
                 .or_else(|| item.get("item"))
                 .unwrap_or(item);
-            if t["type"] == "episode" {
+            if t["type"] == "episode" || t["is_local"] == true || t["is_playable"] == false {
                 continue;
             }
             let Some(title) = t["name"].as_str() else {
@@ -335,14 +383,14 @@ fn spotify_pages(
                 .into_iter()
                 .flatten()
                 .filter_map(|a| a["name"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if !title.trim().is_empty() && !artists.is_empty() {
-                songs.push((title.trim().to_owned(), artists));
+                .map(str::to_owned).collect();
+            if !title.trim().is_empty() {
+                songs.push(metadata(t, offset+i, title.trim(), artists));
             }
         }
         offset += items.len();
-        if !data["next"].is_string() && data["total"].as_u64().is_none_or(|n| n <= offset as u64) {
+        if !data["next"].is_string() && total.is_none_or(|n| n == offset as u64) {
+            if total.is_none() && !data.get("next").is_some_and(Value::is_null) { return Err(FAILED); }
             break;
         }
         if items.is_empty() {
@@ -352,13 +400,13 @@ fn spotify_pages(
     if songs.is_empty() && export.is_none() {
         return Err(FAILED);
     }
-    Ok((title, songs))
+    Ok((title, songs, offset))
 }
 
 #[test]
 fn liked_offsets_count_unavailable_items_and_ignore_foreign_next_urls() {
     use serde_json::json;
-    let (_, songs) = spotify_pages("collection", "tracks", |path| {
+    let (_, songs, _) = spotify_pages("collection", "tracks", |path| {
         let t = json!({"name":path,"artists":[{"name":"Artist"}]});
         match path {
             "me/tracks?limit=50&offset=0" => {
@@ -367,10 +415,10 @@ fn liked_offsets_count_unavailable_items_and_ignore_foreign_next_urls() {
             "me/tracks?limit=50&offset=2" => Ok(json!({"items":[{"item":t}],"total":3})),
             _ => panic!("unexpected request"),
         }
-    }, None)
+    }, None, |_,_| {})
     .unwrap();
     assert_eq!(songs.len(), 2);
-    assert!(songs[1].0.ends_with("offset=2"));
+    assert!(songs[1].title.ends_with("offset=2"));
 }
 
 #[test]
@@ -388,7 +436,7 @@ fn liked_export_preserves_metadata_and_counts_unavailable_slots() {
         append_likes(&mut csv, items);
         pages.push((done, total));
         Ok(())
-    })).unwrap();
+    }), |_,_| {}).unwrap();
     assert_eq!(pages, [(2, 3), (3, 3)]);
     assert_eq!(csv, "spotify:track:abc,\"One \"\"X\"\"\nTwo\",\"A\\, B,C\",\"A,B\",123000\r\n");
 }

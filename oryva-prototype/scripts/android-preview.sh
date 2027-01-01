@@ -51,9 +51,8 @@ elif [[ ${1:-} == --package-only ]]; then
         echo "CI packaging requires release libraries and a numeric run number" >&2
         exit 1
     }
-    # Local releases reached 300 before workflow run 251. Keep this offset
-    # stable across runs and fail closed if local numbering overtakes CI again.
-    version_code=$((GITHUB_RUN_NUMBER + 50))
+    # Reserve 323 for local builds after workflow run 272 (322).
+    version_code=$((GITHUB_RUN_NUMBER + 51))
     local_code=$(sed -nE 's/.*android:versionCode="([0-9]+)".*/\1/p' android/AndroidManifest.xml)
     if [[ $stable != 1 ]] && { [[ ! $local_code =~ ^[0-9]+$ ]] || (( version_code <= local_code )); }; then
         echo "CI version $version_code must exceed local version $local_code" >&2
@@ -61,11 +60,11 @@ elif [[ ${1:-} == --package-only ]]; then
     fi
     name="Oryva-Native-release-arm64-armv7-$version_code"
 fi
-version_name="2.0.0.${version_code:-local}"
+version_name="2.0.1.${version_code:-local}"
 if [[ $stable == 1 ]]; then
     package=com.therikky.lane
-    version_code=20005
-    version_name=2.0.0
+    version_code=20006
+    version_name=2.0.1
     name=Oryva-latest
 fi
 if [[ ${1:-} != --package-only ]]; then

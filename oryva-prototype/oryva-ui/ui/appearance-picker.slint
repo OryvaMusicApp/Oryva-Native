@@ -25,7 +25,7 @@ component ChoiceIcon inherits Rectangle {
     if root.theme && (root.index == 10 || (root.index >= 2 && root.index <= 7)): Rectangle {
         width: 12px; height: 12px; border-radius: 6px;
         background: root.index == 10 ? Theme.custom-seed.mix(#bfc0c9, 0.25) :
-            [#a78bfa, #38bdf8, #f87171, #facc15, #d6b59a, #1ed760][root.index - 2];
+            Theme.heading-colors[root.index];
     }
 }
 
@@ -88,7 +88,7 @@ export component AppearancePicker inherits Rectangle {
     choices := LibraryPopup {
         hide-for-snapshot: root.capturing;
         dropdown: true; align-left: root.login; inset: 0px;
-        panel-width: max(root.theme ? 150px : 220px, root.width);
+        panel-width: max(root.theme ? 150px : 220px, root.width) + (Shell.mobile ? 0px : 4px);
         origin: root.absolute-position; button: root.absolute-position;
         trigger-width: root.width; trigger-height: root.height;
         max-panel-height: min(360px, max(40px, root.absolute-position.y - 12px,
@@ -129,7 +129,7 @@ export component AppearancePicker inherits Rectangle {
                 y: 0px; height: parent.height;
                 accessible-role: list;
                 menu-list := Flickable {
-                    x: 9px; y: 9px; width: parent.width - 18px; height: parent.height - 18px;
+                    x: 9px; y: 9px; width: parent.width - (Shell.mobile ? 18px : 22px); height: parent.height - 18px;
                     content-width: self.width; content-height: root.names.length * 43px - 3px;
                     for name[index] in root.names: Rectangle {
                         y: index * 43px; height: 40px; width: menu-list.width;

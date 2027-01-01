@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline 1.8.x rollback + 2.0.0 candidate preflight. Never runs installers.
+"""Offline 1.8.x or 2.0.0 rollback + 2.0.1 candidate preflight. Never runs installers.
 
 Python 3.11+, PyYAML, cryptography. Each directory has the three unmodified
 electron-updater feeds, assets, and detached desktop.sha256.sig (hex Ed25519
@@ -73,7 +73,7 @@ def check(root, key, rollback):
         feed = yaml.safe_load(raw)
         if version is None:
             version = feed["version"]
-            require(re.fullmatch(r"1\.8\.(0|[1-9]\d*)", version) if rollback else version == "2.0.0",
+            require(re.fullmatch(r"1\.8\.(0|[1-9]\d*)|2\.0\.0", version) if rollback else version == "2.0.1",
                     "unexpected handoff version")
         require(feed["version"] == version, "mixed versions")
         files = feed["files"]
@@ -101,7 +101,7 @@ def self_test():
     test_key = Ed25519PrivateKey.generate()
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        for version in ("1.8.20", "2.0.0"):
+        for version in ("1.8.20", "2.0.0", "2.0.1"):
             feeds = {}
             for name, patterns in FEEDS.items():
                 files = []
@@ -126,7 +126,7 @@ def self_test():
                 (root / name).write_bytes(feeds[name])
             (root / "desktop.sha256.sig").write_text(test_key.sign(inventory(feeds)).hex())
             public = test_key.public_key()
-            rollback = version.startswith("1.")
+            rollback = version != "2.0.1"
             require(check(root, public, rollback) == version, "valid feed rejected")
             for target, error in [(path, ValueError), (root / "latest.yml", InvalidSignature)]:
                 original = target.read_bytes()
@@ -138,7 +138,7 @@ def self_test():
                 else:
                     raise AssertionError("tampered asset or metadata accepted")
                 target.write_bytes(original)
-    print("SYNTHETIC_HANDOFF_OK feeds=6 tampering_rejected=4 install=false")
+    print("SYNTHETIC_HANDOFF_OK feeds=9 tampering_rejected=6 install=false")
 
 
 if __name__ == "__main__":

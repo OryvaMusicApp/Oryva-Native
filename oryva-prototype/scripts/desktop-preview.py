@@ -37,15 +37,15 @@ def stable_windows(stage, output, stem):
         "win": {"executableName": "Lane", "icon": "oryva.ico"},
         "nsis": {"oneClick": False, "allowToChangeInstallationDirectory": True,
                  "perMachine": False, "shortcutName": "Oryva", "uninstallDisplayName": "Oryva",
-                 "artifactName": "Oryva-Setup-2.0.0.exe"},
+                 "artifactName": "Oryva-Setup-2.0.1.exe"},
     }
     (stage / "package.json").write_text(json.dumps({
-        "name": "lane", "version": "2.0.0", "build": config,
+        "name": "lane", "version": "2.0.1", "build": config,
     }))
     builder = Path(os.environ["RUNNER_TEMP"]) / "upgrade/node_modules/electron-builder/cli.js"
     subprocess.run(["node", builder, "--win", "nsis", "--x64", "--prepackaged", app,
                     "--publish", "never"], cwd=stage, check=True)
-    shutil.copyfile(stage / "dist/Oryva-Setup-2.0.0.exe", output / f"{stem}-setup.exe")
+    shutil.copyfile(stage / "dist/Oryva-Setup-2.0.1.exe", output / f"{stem}-setup.exe")
 
 
 def electron_manifest(output, name, installers):
@@ -57,7 +57,7 @@ def electron_manifest(output, name, installers):
         files.append({"url": filename, "size": path.stat().st_size,
                       "sha512": base64.b64encode(digest).decode("ascii")})
     # JSON is a YAML subset. Keep path/sha512 for older Electron clients.
-    manifest = {"version": "2.0.0", "files": files, "path": files[0]["url"],
+    manifest = {"version": "2.0.1", "files": files, "path": files[0]["url"],
                 "sha512": files[0]["sha512"], "releaseDate": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     (output / name).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -113,7 +113,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     binary = root / "target/release" / ("oryva-native.exe" if win else "oryva-native")
     version = subprocess.check_output([binary, "--version"], text=True)
-    if "Native 2.0.0;" not in version or os.environ["GITHUB_SHA"][:12] not in version or "-dirty" in version:
+    if "Native 2.0.1;" not in version or os.environ["GITHUB_SHA"][:12] not in version or "-dirty" in version:
         raise SystemExit("Refusing to package a mismatched client")
     output = root / "target/desktop-release"
     output.mkdir(exist_ok=False)
@@ -137,7 +137,7 @@ def main():
                 "CFBundleIdentifier": "com.therikky.lane",
                 "CFBundleName": "Oryva",
                 "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "2.0.0",
+                "CFBundleShortVersionString": "2.0.1",
                 "CFBundleVersion": os.environ["GITHUB_RUN_NUMBER"],
                 "NSHighResolutionCapable": True,
             }))
@@ -196,17 +196,17 @@ def main():
     # Stable aliases consumed by Native and the existing public release channel.
     if mac:
         arch = {"ARM64": "arm64", "X64": "x64"}[os.environ["RUNNER_ARCH"]]
-        (output / f"Oryva-2.0.0-{arch}.zip").hardlink_to(archive)
+        (output / f"Oryva-2.0.1-{arch}.zip").hardlink_to(archive)
         (output / f"Oryva-latest-{arch}.dmg").hardlink_to(dmg)
     elif win:
         (output / "Oryva-latest-setup.exe").hardlink_to(output / f"{stem}-setup.exe")
-        (output / "Oryva-Setup-2.0.0.exe").hardlink_to(output / f"{stem}-setup.exe")
-        electron_manifest(output, "latest.yml", ["Oryva-Setup-2.0.0.exe"])
+        (output / "Oryva-Setup-2.0.1.exe").hardlink_to(output / f"{stem}-setup.exe")
+        electron_manifest(output, "latest.yml", ["Oryva-Setup-2.0.1.exe"])
     else:
         names = {
-            "AppImage": ("Oryva-2.0.0-x86_64.AppImage", "Oryva-latest.AppImage"),
-            "deb": ("oryva_2.0.0_amd64.deb", "oryva-latest_amd64.deb"),
-            "rpm": ("oryva-2.0.0.x86_64.rpm", "oryva-latest.x86_64.rpm"),
+            "AppImage": ("Oryva-2.0.1-x86_64.AppImage", "Oryva-latest.AppImage"),
+            "deb": ("oryva_2.0.1_amd64.deb", "oryva-latest_amd64.deb"),
+            "rpm": ("oryva-2.0.1.x86_64.rpm", "oryva-latest.x86_64.rpm"),
         }
         for suffix, aliases in names.items():
             for name in aliases:

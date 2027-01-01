@@ -341,10 +341,18 @@ impl Element {
         let key = response.as_str().ok_or(AUTH)?;
         let _guard = VAULT.lock().unwrap();
         let owner = {
-            let mut state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap();
             if state.epoch != epoch {
                 return Err(AUTH.into());
             }
+            state.owner.clone()
+        };
+        if let Some(owner) = owner {
+            KeyringImpl.set_password(SERVICE, &owner, key).map_err(|_| "Check your system keyring.")?;
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.epoch != epoch { return Err(AUTH.into()); }
             state.songs.clear();
             state.slugs.clear();
             state.client = Some(client);
@@ -352,10 +360,6 @@ impl Element {
             state.sync.login = true;
             state.sync.disconnect = false;
             state.sync.fingerprint = Some(Sha256::digest(key.as_bytes()).into());
-            state.owner.clone()
-        };
-        if let Some(owner) = owner {
-            let _ = KeyringImpl.set_password(SERVICE, &owner, key);
         }
         Ok(true)
     }

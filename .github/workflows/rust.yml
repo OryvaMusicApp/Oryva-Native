@@ -857,13 +857,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir mac-feed
-          cp mac-packages/*/Oryva-2.0.0-*.zip mac-feed/
+          cp mac-packages/*/Oryva-2.0.1-*.zip mac-feed/
           python3 - <<'PY'
           import runpy
           from pathlib import Path
           package = runpy.run_path("oryva-prototype/scripts/desktop-preview.py")
           package["electron_manifest"](Path("mac-feed"), "latest-mac.yml",
-              ["Oryva-2.0.0-x64.zip", "Oryva-2.0.0-arm64.zip"])
+              ["Oryva-2.0.1-x64.zip", "Oryva-2.0.1-arm64.zip"])
           PY
       - uses: actions/upload-artifact@v4
         with:

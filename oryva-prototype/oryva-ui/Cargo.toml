@@ -1,6 +1,6 @@
 [package]
 name = "oryva-ui"
-version = "2.0.0"
+version = "2.0.1"
 description = "Oryva UI prototype: Slint-based native shell"
 publish = false
 edition = "2024"

@@ -82,33 +82,35 @@ struct OryvaPalette { canvas: color, surface: color, elevated: color, panel: col
 export global Theme {
     in property <int> preset: 0;
     in property <color> custom-seed: #9288ad;
+    in property <int> custom-tint: 40;
+    in property <bool> switching;
     out property <bool> light: preset == 8 || (preset == 9 && Palette.color-scheme != ColorScheme.dark);
     private property <bool> custom: preset == 10;
     out property <color> accent: custom ? custom-seed.mix(#bfc0c9, 0.25) : foreground;
-    private property <[color]> heading-colors: [
-        #ff3b3b, #ff3b3b, #a78bfa, #38bdf8, #f87171, #facc15, #d6b59a, #1ed760
+    out property <[color]> heading-colors: [
+        #ff3b3b, #ff3b3b, #c0a3ff, #65d8ee, #ff8099, #ffc568, #eab994, #55df93
     ];
     out property <color> heading-accent: light ? #ff4d4d.mix(foreground, 0.65)
         : custom ? custom-seed.mix(#fff, 0.78)
         : preset >= 0 && preset < heading-colors.length ? heading-colors[preset] : #ff3b3b;
-    private property <color> custom-surface: custom-seed.mix(#111216, 0.08);
+    private property <color> custom-surface: custom-seed.mix(#111216, custom-tint * 0.002);
     private property <[OryvaPalette]> palettes: [
         { canvas: #000000, surface: #000000, elevated: #09090b, panel: #0b0b0d, border: #161619 },
         { canvas: #18181b, surface: #212125, elevated: #2b2b30, panel: #333339, border: #414148 },
-        { canvas: #0d0a14, surface: #11101a, elevated: #1b1725, panel: #211c2d, border: #262137 },
-        { canvas: #071117, surface: #0b151c, elevated: #12232c, panel: #162a35, border: #112d3b },
-        { canvas: #16090b, surface: #210e12, elevated: #33171c, panel: #401e24, border: #3f1c1f },
-        { canvas: #151105, surface: #1d180a, elevated: #302713, panel: #3c3118, border: #3c310c },
-        { canvas: #14100d, surface: #1e1814, elevated: #30261f, panel: #3c3027, border: #382e27 },
-        { canvas: #000000, surface: #121212, elevated: #1f1f1f, panel: #282828, border: #282828 },
+        { canvas: #110e1c, surface: #1a1629, elevated: #262039, panel: #302848, border: #483960 },
+        { canvas: #08141f, surface: #0e202e, elevated: #163042, panel: #1d3c4e, border: #2a5365 },
+        { canvas: #190e16, surface: #27141f, elevated: #381e2b, panel: #462535, border: #633146 },
+        { canvas: #19130d, surface: #251d13, elevated: #352919, panel: #423320, border: #5e482a },
+        { canvas: #171210, surface: #231c1a, elevated: #322825, panel: #40332e, border: #56443b },
+        { canvas: #091310, surface: #101f1a, elevated: #192e26, panel: #21392f, border: #315343 },
     ];
     private property <OryvaPalette> colors: light ? {
         canvas: #e4e4e7, surface: #ffffff, elevated: #e6e6eb, panel: #dedee3, border: #d4d4d8
     } : custom ? {
-        canvas: custom-seed.mix(#0c0d10, 0.05),
+        canvas: custom-seed.mix(#0c0d10, custom-tint * 0.00125),
         surface: custom-surface,
-        elevated: custom-seed.mix(#1a1b20, 0.09),
-        panel: custom-seed.mix(#202126, 0.10),
+        elevated: custom-seed.mix(#1a1b20, custom-tint * 0.00225),
+        panel: custom-seed.mix(#202126, custom-tint * 0.0025),
         border: accent.mix(custom-surface, 0.17)
     } : palettes[preset == 9 ? 1 : clamp(preset, 0, palettes.length - 1)];
     out property <color> canvas: colors.canvas;
@@ -191,7 +193,7 @@ export component ChromeButton inherits Rectangle {
         border-width: keys.has-focus && root.enabled ? 1px : 0px;
         border-color: Theme.secondary;
         animate transform-scale-x { duration: 100ms; easing: ease-out; }
-        animate background { duration: 150ms; }
+        animate background { duration: Theme.switching ? 0ms : 150ms; }
 
         property <float> icon-opacity: !root.enabled ? root.disabled-opacity : root.primary || root.selected || root.frost ? 1 : root.hovered ? 0.9 : root.nav ? 0.55 : root.idle-icon-opacity;
         for alternate in [false, true]: Image {
@@ -255,7 +257,7 @@ export component TrackLikeButton inherits ChromeButton {
     selected: root.liked;
     nav: true;
     tint: root.liked ? #ff3b5c : root.outline;
-    animate tint { duration: root.icon-transition; }
+    animate tint { duration: Theme.switching ? 0ms : root.icon-transition; }
     disabled-opacity: root.liked ? 1 : 0.55;
     label: Language.t(root.liked ? "Unlike" : "Like");
 }
@@ -398,7 +400,7 @@ export component OryvaSidebar inherits Rectangle {
             transform-scale: slot.dragging ? 1.08 : pin-hit.pressed ? 0.96 : 1;
             border-radius: 8px;
             background: slot.dragging ? Theme.elevated : pin-hit.has-hover && root.drop-index < 0 ? Theme.hover : transparent;
-            animate background { duration: 150ms; }
+            animate background { duration: Theme.switching ? 0ms : 150ms; }
             Rectangle {
                 x: 0px;
                 width: 36px;
@@ -551,7 +553,7 @@ export component ScrollHint inherits Rectangle {
         y: root.travel * clamp(-root.offset / max(1px, root.content - root.height), 0, 1);
         border-radius: 3px;
         background: Theme.ink.with-alpha(hit.has-hover || hit.pressed ? 0.52 : 0.24);
-        animate width, background { duration: 140ms; easing: ease-out; }
+        animate width, background { duration: Theme.switching ? 0ms : 140ms; easing: ease-out; }
     }
     hit := TouchArea {
         property <length> grab;

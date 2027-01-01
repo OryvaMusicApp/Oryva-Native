@@ -48,7 +48,7 @@ pub fn poller(ui: &MainWindow) -> impl FnMut() + use<> {
                     return;
                 }
                 #[cfg(target_os = "android")]
-                crate::android_media::alert(&note.title, &note.text, false);
+                crate::android_media::alert(&note.title, &note.text, crate::android_media::Alert::News);
                 ui.set_announcement_title(note.title.into());
                 ui.set_announcement_text(note.text.into());
                 ui.set_announcement_visible(true);

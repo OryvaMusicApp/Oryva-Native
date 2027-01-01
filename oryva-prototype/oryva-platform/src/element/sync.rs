@@ -132,7 +132,8 @@ impl Element {
                 let Ok(client) = Client::new(Some(Zeroizing::new(grant.key.clone()))) else {
                     return;
                 };
-                let _ = KeyringImpl.set_password(SERVICE, &owner, &grant.key);
+                // Leave the revision pending so the next sync retries a locked vault.
+                if KeyringImpl.set_password(SERVICE, &owner, &grant.key).is_err() { return; }
                 Some(Arc::new(client))
             } else {
                 let _ = KeyringImpl.delete_password(SERVICE, &owner);

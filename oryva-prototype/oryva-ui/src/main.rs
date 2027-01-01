@@ -234,6 +234,7 @@ struct State {
     vibe_launch: Option<VibeLaunch>,
     charts: trends::Controller,
     releases: new_releases::Controller,
+    followers: profile::FollowerWatch,
     columns: usize,
     max_scroll: f32,
     window_width: f32,
@@ -379,6 +380,8 @@ impl State {
             if let Some(id) = url.strip_prefix("local-cover:") {
                 let Some(root) = local_media::root() else { return slint::Image::default() };
                 self.covers.get_or_request(key, || CoverSource::Local(root, id.to_owned()))
+            } else if let Some(url) = url.strip_prefix("profile-avatar:") {
+                self.covers.get_or_request(key, || CoverSource::Avatar(url.into()))
             } else if let Some(url) = url.strip_prefix("profile-banner:") {
                 // Preserve the full width of a panorama before the viewport crops it.
                 let key = CoverKey { size: if url.starts_with("apple-artist:") { 1600 } else { 1920 }, ..key };
@@ -489,6 +492,10 @@ impl State {
         ui.global::<App>().set_vibe_soft_image(slint::Image::default());
         self.charts = trends::Controller::default();
         self.releases = new_releases::Controller::default();
+        self.followers = Default::default();
+        ui.set_announcement_visible(false);
+        ui.set_announcement_title(Default::default());
+        ui.set_announcement_text(Default::default());
         ui.global::<App>().set_vibe_loading(false);
         ui.global::<App>().set_vibe_settings_open(false);
         ui.global::<App>().set_vibe_message("".into());
@@ -504,6 +511,9 @@ impl State {
         ui.global::<App>().set_volume_open(false);
         let settings = ui.global::<Settings>();
         settings.set_element_busy(false);
+        settings.set_music_server_busy(false);
+        settings.set_music_server_connected(false);
+        settings.set_music_server_error("".into());
         settings.set_element_connected(false);
         settings.set_element_avatar(Default::default());
         settings.set_element_verify(false);
@@ -634,6 +644,7 @@ impl State {
         app.set_now_release_day(Default::default());
         app.set_now_artists("".into());
         app.set_now_credits(Default::default());
+        app.set_menu_credits(Default::default());
         app.set_sheet_artists(Default::default());
         app.set_library_offset(0.0);
         app.set_now_liked(false);
@@ -875,6 +886,11 @@ impl State {
         }
     }
 
+    fn register_avatar(&mut self, url: &str) -> i32 {
+        if url.is_empty() || url.starts_with("data:") { return self.register_cover(url); }
+        self.register_cover(&format!("profile-avatar:{url}"))
+    }
+
     fn register_cover(&mut self, url: &str) -> i32 {
         if url.is_empty() { return 0; }
         if let Some(id) = self.cover_id(url) { return (id + 1) as i32; }
@@ -982,7 +998,7 @@ impl State {
         self.mirror.as_ref().map(|peer| (peer.id().to_owned(), peer.queue[0].id.clone()))
     }
 
-    fn start_account_vibe(&mut self, ui: &MainWindow) {
+    fn start_account_vibe(&mut self, ui: &MainWindow, artist: Option<String>) {
         let app = ui.global::<App>();
         if self.vibe_launch.is_some() { return; }
         let Some(catalog) = self.catalog.clone() else {
@@ -992,7 +1008,8 @@ impl State {
         let character = vibe_taste::Character::from_index(self.desktop.player.preferences.vibe_character);
         let mood = vibe_taste::Mood::from_index(self.desktop.player.preferences.vibe_mood);
         let language = vibe_language::Language::from_key(&self.desktop.player.preferences.vibe_language);
-        let profile = self.vibe_profile(character, mood, language);
+        let mut profile = self.vibe_profile(character, mood, language);
+        profile.artist = artist;
         let worker = profile.clone();
         let peer = self.vibe_peer();
         let exclude = peer.as_ref().map(|(_, id)| id.clone())
@@ -1029,7 +1046,7 @@ impl State {
             app.set_vibe_loading(true);
             app.set_vibe_message("".into());
         } else if vibe_taste::Character::from_context(self.desktop.player.queue().context()).is_some() {
-            self.start_account_vibe(ui);
+            self.start_account_vibe(ui, None);
         } else {
             app.set_vibe_message("".into());
         }
@@ -1057,7 +1074,7 @@ impl State {
         let app = ui.global::<App>();
         app.set_vibe_loading(false);
         if pending.restart {
-            self.start_account_vibe(ui);
+            self.start_account_vibe(ui, pending.profile.artist);
             return;
         }
         let profile = pending.profile;
@@ -1592,6 +1609,32 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_ui(#[cfg(target_os = "android")] None)
 }
 
+fn connection_issue(ui: &MainWindow, issue: NetworkIssue) {
+    if !ui.get_network_muted() && (ui.get_network_issue() == NetworkIssue::Idle
+        || matches!(issue, NetworkIssue::Login | NetworkIssue::Session)) {
+        ui.set_network_issue(issue);
+    }
+}
+
+fn connection_restored(ui: &MainWindow, issue: NetworkIssue) {
+    if ui.get_network_issue() == issue {
+        ui.set_network_issue(NetworkIssue::Idle);
+        ui.set_network_muted(false);
+    }
+}
+
+fn catalog_unreachable(error: &str) -> bool {
+    matches!(error.rsplit(": ").next(), Some("network request failed" | "request timed out"))
+}
+
+#[test]
+fn vpn_hint_only_for_catalog_transport_errors() {
+    assert!(catalog_unreachable("Oryva charts: network request failed"));
+    assert!(catalog_unreachable("Audius: request timed out"));
+    assert!(!catalog_unreachable("Oryva charts: HTTP 500"));
+    assert!(!catalog_unreachable("Not signed in"));
+}
+
 fn run_ui(
     #[cfg(target_os = "android")] activity: Option<slint::android::AndroidApp>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1796,6 +1839,7 @@ fn run_ui(
         vibe_launch: None,
         charts: trends::Controller::default(),
         releases: new_releases::Controller::default(),
+        followers: Default::default(),
         columns: 0,
         max_scroll: 0.0,
         window_width: 1180.0,
@@ -1921,6 +1965,31 @@ fn run_ui(
     local_media::install(&ui, state.clone());
     effects::install(&ui, state.clone());
     settings::install(&ui, state.clone());
+    ui.on_retry_network({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |issue| {
+            let Some(ui) = weak.upgrade() else { return };
+            match issue {
+                NetworkIssue::Home => {
+                    let mut state = state.borrow_mut();
+                    let Some(fetches) = state.fetches.as_mut() else { return };
+                    fetches.retry_home();
+                    state.home_errors.clear();
+                    state.home_pending = remote::HOME_FEED_COUNT;
+                    let app = ui.global::<App>();
+                    app.set_home_status("".into());
+                    app.set_home_loading(true);
+                    app.set_weekly_loading(true);
+                    app.set_all_time_loading(true);
+                }
+                NetworkIssue::Search => ui.global::<Shell>().invoke_search(ui.global::<App>().get_search_text(), true),
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+                NetworkIssue::Updates => settings::update(&ui, true),
+                _ => {}
+            }
+        }
+    });
     {
         let state = state.borrow();
         settings::publish(&ui, &state.desktop.player.preferences);
@@ -1935,6 +2004,10 @@ fn run_ui(
         account_enabled && options.scenario == "idle");
     if options.scenario == "idle" && !parity {
         startup::install(&ui, &state);
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
+        if account_enabled {
+            settings::update(&ui, true);
+        }
     }
     timers.push(settings::install_storage(&ui, state.clone()));
     timers.push(discord::install(&ui, state.clone()));
@@ -3071,8 +3144,12 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(audio) = &desktop.audio else { return };
             session.set(desktop.player.queue().session());
             let app = ui.global::<App>();
-            let choices = locale::stream_rows(ui.global::<Language>().get_selected() as usize,
+            let language = ui.global::<Language>().get_selected() as usize;
+            let mut choices = locale::stream_rows(language,
                 &audio.stream_format(), desktop.stream_choices());
+            if let Some(current) = choices.iter_mut().skip(1).find(|row| row.index == -1) {
+                current.detail = format!("{} · {}", locale::lookup(language, desktop.audio_source_name()), current.detail).into();
+            }
             app.set_stream_choices(ModelRc::new(VecModel::from(choices)));
         }
     });
@@ -3637,7 +3714,15 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
             let state = state.borrow();
-            let Some(track) = usize::try_from(index).ok().and_then(|i| state.track(i)) else { return };
+            let track = usize::try_from(index).ok().and_then(|i| state.track(i));
+            if !ui.get_mobile() {
+                app.set_menu_credits(if index == app.get_now_index() && app.get_now_credits().row_count() > 0 {
+                    app.get_now_credits()
+                } else {
+                    ModelRc::new(VecModel::from(track.map(collections::player_credits).unwrap_or_default()))
+                });
+            }
+            let Some(track) = track else { return };
             let exclusions = vibe_session::Exclusions::from_preferences(&state.desktop.player.preferences);
             app.set_chart_track_hidden(exclusions.track_hidden(track));
             app.set_chart_artist_hidden(exclusions.artist_hidden(track));
@@ -3951,7 +4036,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
             {
                 state.desktop.toggle();
             } else if state.catalog.is_some() || state.liked_indices.is_some() {
-                state.start_account_vibe(&ui);
+                state.start_account_vibe(&ui, None);
             } else {
                 let mut indices: Vec<_> = state.liked_rows().collect();
                 fastrand::shuffle(&mut indices);
@@ -3964,11 +4049,20 @@ fn install_callbacks(ui: &MainWindow, state: Rc<RefCell<State>>, cover_epochs: R
     {
         let weak = weak.clone();
         let state = state.clone();
+        ui.global::<App>().on_artist_vibe(move |artist| {
+            if let Some(ui) = weak.upgrade() {
+                state.borrow_mut().start_account_vibe(&ui, Some(artist.to_string()));
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
         ui.global::<App>().on_start_vibe(move || {
             if let Some(ui) = weak.upgrade() {
                 let mut state = state.borrow_mut();
                 if state.catalog.is_some() || state.liked_indices.is_some() {
-                    state.start_account_vibe(&ui);
+                    state.start_account_vibe(&ui, None);
                     publish_player(&ui, &mut state);
                 } else if !state.library.tracks.is_empty() {
                     let len = state.library.len();
@@ -4141,6 +4235,7 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
     state.poll_vibe(ui);
     trends::poll(ui, state);
     new_releases::poll(ui, state);
+    state.followers.poll(ui, state.desktop.account_owner(), state.account_commands.as_ref());
     let app = ui.global::<App>();
     if app.get_likes_ready() && let Some((character, mood, language)) = state.desktop.needs_vibe_profile() {
         let profile = state.vibe_profile(character, mood, language);
@@ -4220,6 +4315,11 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
             }
         }
         if state.home_pending == 0 {
+            if state.home_errors.iter().any(|e| catalog_unreachable(e)) {
+                connection_issue(ui, NetworkIssue::Home);
+            } else if state.home_errors.is_empty() {
+                connection_restored(ui, NetworkIssue::Home);
+            }
             app.set_home_loading(false);
             let status = if !state.home_errors.is_empty() {
                 state.home_errors.join(" · ")
@@ -4276,6 +4376,13 @@ fn poll_catalog(ui: &MainWindow, state: &mut State) {
         }
         let rows = state.search_results.iter().map(|&index| state.track_row(index)).collect::<Vec<_>>();
         let has_results = !rows.is_empty() || has_collections;
+        if result.complete {
+            if result.error.as_deref().is_some_and(catalog_unreachable) {
+                connection_issue(ui, NetworkIssue::Search);
+            } else if result.error.is_none() {
+                connection_restored(ui, NetworkIssue::Search);
+            }
+        }
         if result.complete && has_results {
             ui.set_search_status("".into());
         } else if result.complete {

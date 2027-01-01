@@ -181,6 +181,7 @@ impl Feedback {
 
 #[derive(Clone)]
 pub struct Profile {
+    pub artist: Option<String>,
     feedback: Arc<Mutex<Feedback>>,
     history: Arc<Vec<Track>>,
     popular: Arc<Vec<Track>>,
@@ -214,7 +215,7 @@ impl Profile {
             liked_tracks: Arc::new(liked), ..Default::default() };
         let memory = Arc::new(Memory::default());
         let language_cache = Arc::new(Cache { store: memory.languages.clone(), ..Default::default() });
-        Self { feedback: Arc::new(Mutex::new(feedback)), history, popular, character, mood, language, language_cache, memory, account: None }
+        Self { feedback: Arc::new(Mutex::new(feedback)), history, popular, character, mood, language, language_cache, memory, account: None, artist: None }
     }
 
     pub fn with_account(mut self, memory: Arc<Memory>, account: Option<(String, mpsc::Sender<crate::account::Command>)>) -> Self {
@@ -305,33 +306,53 @@ impl Profile {
         excluded.extend(feedback.played.keys().cloned());
         let popular: Vec<_> = self.popular.iter().filter(|t| feedback.allows(t)).cloned().collect();
         let pools_at = Instant::now();
-        let (mut pool, extra) = self.pools(catalog, !taste.has_seeds() && popular.is_empty(), first);
+        let (mut pool, extra) = if let Some(artist) = &self.artist {
+            let key = name_key(artist);
+            if key.is_empty() { return Vec::new(); }
+            let Ok(mut songs) = catalog.pool(artist, false, Instant::now() + Duration::from_secs(4)) else {
+                self.language_cache.unavailable.store(true, Ordering::Relaxed);
+                return Vec::new();
+            };
+            songs.retain(|t| is_vibe_track(t) && if let Some(list) = &t.artist_list && !list.is_empty() {
+                list.iter().any(|credit| name_key(&credit.name) == key)
+            } else {
+                t.artists.split(',').any(|name| name_key(name) == key)
+            });
+            (songs, Vec::new())
+        } else {
+            self.pools(catalog, !taste.has_seeds() && popular.is_empty(), first)
+        };
         if self.cancelled() { return Vec::new(); }
         pool.retain(|t| feedback.allows(t));
         let pool_ids: HashSet<_> = pool.iter().map(|track| track_key(&track.id).to_owned()).collect();
         let radio_at = Instant::now();
         let mut rng = fastrand::Rng::new();
         let mut avoid = self.memory.recent();
-        let seeds = taste.seeds(if pool.is_empty() { &popular } else { &pool }, !pool.is_empty(),
-            !self.language.any(), &avoid, &mut rng);
+        let seeds = if self.artist.is_some() {
+            rng.shuffle(&mut pool);
+            pool.iter().take(4).cloned().collect()
+        } else {
+            taste.seeds(if pool.is_empty() { &popular } else { &pool }, !pool.is_empty(),
+                !self.language.any(), &avoid, &mut rng)
+        };
         let fits = |t: &Track| feedback.allows(t) && !excluded.contains(track_key(&t.id))
             && (self.character != Character::Unfamiliar || taste.unfamiliar(t));
         let mut candidates = Vec::new();
-        if !first || pool.is_empty() {
+        if self.artist.is_some() || !first || pool.is_empty() {
             candidates = self.radio(catalog, &seeds, Duration::from_secs(if first { 3 } else { 7 }), fits, &taste);
             candidates.extend(extra.into_iter().filter(&fits).take(30));
         }
         if self.cancelled() { return Vec::new(); }
         self.memory.remember(&seeds);
         candidates.extend(pool.iter().filter(|t| fits(t)).cloned());
-        if candidates.is_empty() && self.mood == Mood::Any && self.language.any()
+        if self.artist.is_none() && candidates.is_empty() && self.mood == Mood::Any && self.language.any()
             && self.character != Character::Unfamiliar {
             // A failed radio must not replace personal music with random charts.
             candidates.extend(feedback.liked_tracks.iter().chain(history)
                 .filter(|t| is_vibe_track(t) && fits(t)).cloned());
             if !taste.has_seeds() { candidates.extend(popular.into_iter().filter(&fits)); }
         }
-        if self.character == Character::Favorite {
+        if self.artist.is_none() && self.character == Character::Favorite {
             let mut favorites: Vec<_> = feedback.liked_tracks.iter()
                 .filter(|t| is_vibe_track(t) && fits(t) && !pool_ids.contains(track_key(&t.id))).collect();
             rng.shuffle(&mut favorites);
@@ -348,7 +369,7 @@ impl Profile {
             let liked: Vec<_> = feedback.liked_tracks.iter().filter(|t| feedback.allows(t) && is_vibe_track(t)).cloned().collect();
             cache.lookup(&candidates, self.language, budget(7), first);
             let matches = cache.matching(&candidates, self.language, &liked, &pool_ids, &excluded, false);
-            if !first && matches.len() < 12 && !self.cancelled() && Instant::now() < deadline {
+            if self.artist.is_none() && !first && matches.len() < 12 && !self.cancelled() && Instant::now() < deadline {
                 // Grow a sparse refill from songs known to match the language.
                 // All lyric lookups and the second radio share the same 16 s.
                 let mut sample: Vec<_> = liked.iter().chain(&pool).cloned().collect();

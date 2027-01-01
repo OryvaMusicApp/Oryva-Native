@@ -66,6 +66,10 @@ fn select(release: Release, installed: &str, filename: &str) -> Result<Option<Up
     }))
 }
 
+pub fn connection_failed(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
+}
+
 fn get(url: String, seconds: u64) -> Result<reqwest::blocking::Response> {
     Ok(reqwest::blocking::Client::builder()
         .https_only(true)
@@ -111,7 +115,30 @@ impl Update {
         self.asset.size
     }
 
-    pub fn download(self, dir: PathBuf) -> Result<PathBuf> {
+    fn cached(&self, path: &std::path::Path) -> bool {
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == self.asset.size) {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(path) else { return false };
+        let mut reader = file.take(self.asset.size + 1);
+        let mut hash = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hash.update(&buf[..n]),
+                Err(_) => return false,
+            }
+        }
+        let digest = format!("sha256:{:x}", hash.finalize());
+        reader.limit() == 1 && self.asset.digest.as_deref() == Some(&digest)
+    }
+
+    pub fn download(&self, dir: PathBuf) -> Result<PathBuf> {
+        let path = dir.join(&self.asset.name);
+        if self.cached(&path) {
+            return Ok(path);
+        }
         let response = get(
             format!(
                 "https://github.com/{REPO}/releases/download/releases/{}",
@@ -122,7 +149,7 @@ impl Update {
         self.save(response, dir)
     }
 
-    fn save(self, mut reader: impl Read, dir: PathBuf) -> Result<PathBuf> {
+    fn save(&self, mut reader: impl Read, dir: PathBuf) -> Result<PathBuf> {
         std::fs::create_dir_all(&dir)?;
         let mut file = tempfile::NamedTempFile::new_in(&dir)?;
         let mut hash = Sha256::new();
@@ -142,7 +169,7 @@ impl Update {
             return Err("incomplete or corrupt download".into());
         }
         file.as_file().sync_all()?;
-        let path = dir.join(self.asset.name);
+        let path = dir.join(&self.asset.name);
         file.persist(&path)?;
         Ok(path)
     }
@@ -196,10 +223,14 @@ mod tests {
                 .save(bytes, dir.path().into())
         };
         let path = save(b"abc").unwrap();
+        let update = select(release(), "2.0.9", "test.apk").unwrap().unwrap();
+        assert_eq!(update.download(dir.path().into()).unwrap(), path);
         for bad in [b"ab".as_slice(), b"xyz", b"abcd"] {
             assert!(save(bad).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), b"abc");
             assert_eq!(dir.path().read_dir().unwrap().count(), 1);
         }
+        std::fs::write(&path, b"xyz").unwrap();
+        assert!(!update.cached(&path));
     }
 }

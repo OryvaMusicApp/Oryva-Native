@@ -231,7 +231,7 @@ pub(crate) fn related_release(title: &str, artist: &str, track: &Track) -> bool 
     versions(title) == versions(&track.title) && artist_quality(artist, track) > 0
 }
 
-fn score(title: &str, artist: &str, track: &Track) -> Option<u32> {
+pub(crate) fn score(title: &str, artist: &str, track: &Track) -> Option<u32> {
     if !is_playable(track) || versions(title) != versions(&track.title) { return None; }
     let quality = artist_quality(artist, track);
     let title_clean = base_title(title);
@@ -248,6 +248,26 @@ fn score(title: &str, artist: &str, track: &Track) -> Option<u32> {
         }
     }
     None
+}
+
+// Imports need to distinguish editions even when a chart allows a remaster.
+pub(crate) fn import_version_matches(left: &str, right: &str) -> bool {
+    fn edition(title: &str) -> Vec<String> {
+        let text = normalize(title);
+        let mut words = Vec::new();
+        for word in text.split_whitespace() {
+            if matches!(word, "remaster" | "remastered" | "remastering" | "ремастер" | "ремастеринг"
+                | "demo" | "демо" | "extended" | "расширенная" | "радиоверсия" | "акустическая"
+                | "концертная" | "замедленная" | "ускоренная" | "инструментальная") {
+                words.push(word.to_owned());
+            }
+        }
+        if !words.is_empty() || versions(title) != 0 {
+            words.extend(text.split_whitespace().filter(|w| w.len() == 4 && w.parse::<u16>().is_ok()).map(str::to_owned));
+        }
+        words
+    }
+    versions(left) == versions(right) && edition(left) == edition(right)
 }
 
 pub(crate) fn select(title: &str, artist: &str, candidates: impl IntoIterator<Item = Track>) -> Option<Track> {
@@ -319,15 +339,23 @@ fn embedded_playback_credit(title: &str, artist: &str, track: &Track, delta: f64
     lower.rsplit_once(" by ").filter(|(song, name)| matches(name, song)).map(|_| 85)
 }
 
-/// Rank only matching recordings of the requested track. A close duration is
-/// mandatory for playback stand-ins; the result never changes queue identity.
+/// Missing timing requires independently matching album, year and credits.
 pub(crate) fn playback_candidates(source: &Track, candidates: impl IntoIterator<Item = Track>) -> Vec<Track> {
-    if !source.duration_ms.is_finite() || source.duration_ms <= 0.0 { return Vec::new(); }
+    let timed = source.duration_ms.is_finite() && source.duration_ms > 0.;
     let title = playback_title(source);
     let artists = split_artists(&source.artists);
     let mut ranked: Vec<_> = candidates.into_iter().filter_map(|track| {
-        let delta = (source.duration_ms - track.duration_ms).abs();
-        if track.id == source.id || delta > 15_000.0 || delta > source.duration_ms * 0.1 { return None; }
+        if track.id == source.id || source.explicit.zip(track.explicit).is_some_and(|(a,b)| a != b)
+            || !import_version_matches(title, &track.title) { return None; }
+        let album = source.album.as_ref().zip(track.album.as_ref()).is_some_and(|(a,b)|
+            !normalize(&a.title).is_empty() && normalize(&a.title) == normalize(&b.title));
+        let year = |s: &Option<String>| s.as_deref()?.get(..4)?.parse::<u16>().ok().filter(|y| *y >= 1800);
+        let same_year = year(&source.release_date).zip(year(&track.release_date)).is_some_and(|(a,b)| a == b);
+        if !timed && !(album && same_year && !artists.is_empty()
+            && normalize(&source.artists) == normalize(&track.artists)
+            && base_title(title) == base_title(&track.title)) { return None; }
+        let delta = if timed { (source.duration_ms - track.duration_ms).abs() } else { 0. };
+        if timed && (delta > 4000. || delta > source.duration_ms * 0.1) { return None; }
         let rank = score(title, &source.artists, &track)
             .or_else(|| embedded_playback_credit(title, &source.artists, &track, delta)).or_else(|| {
             // A featured artist may only appear in the other service's title.
@@ -340,11 +368,17 @@ pub(crate) fn playback_candidates(source: &Track, candidates: impl IntoIterator<
             if !artists[1..].iter().all(|artist| phrase(guests, &normalize(artist))) { return None; }
             score(title, &artists[0], &track).map(|_| 80)
         })?;
+        let rank = rank + u32::from(album) * 5 + u32::from(same_year) * 2 + u32::from(delta <= 1000.) * 6;
         Some((rank, delta, track))
     }).collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
     let mut seen = std::collections::HashSet::new();
-    ranked.into_iter().map(|(_, _, track)| track).filter(|track| seen.insert(track.id.clone())).take(3).collect()
+    if !timed {
+        let shortest = ranked.iter().map(|(_, _, t)| t.duration_ms).fold(f64::INFINITY, f64::min);
+        if ranked.iter().any(|(_, _, t)| t.duration_ms - shortest > 2000.) { return Vec::new(); }
+    }
+    ranked.into_iter().map(|(_, _, track)| track).filter(|track| seen.insert(track.id.clone()))
+        .take(crate::audio_sources::MAX_CANDIDATES).collect()
 }
 
 #[cfg(test)]
@@ -412,6 +446,22 @@ mod tests {
     fn playback_search_clean_title_preserves_recording_variant() {
         let source = track("sc:1", "Song (Remix) (feat. Guest)", "Artist, Guest");
         assert_eq!(playback_search_query(&source), "artist song remix");
+    }
+
+    #[test]
+    fn untimed_playback_requires_album_year_and_no_conflicting_timeline() {
+        let mut source = track("source","Song","Artist");
+        source.duration_ms = 0.;
+        let mut candidate = track("a","Song","Artist");
+        assert!(playback_candidates(&source,[candidate.clone()]).is_empty());
+        source.album = Some(oryva_core::catalog::AlbumCredit { id: "album".into(), title: "Record".into() });
+        candidate.album = source.album.clone();
+        assert!(playback_candidates(&source,[candidate.clone()]).is_empty());
+        source.release_date = Some("2023".into());
+        candidate.release_date = Some("2023-02-01".into());
+        assert_eq!(playback_candidates(&source,[candidate.clone()]).len(),1);
+        let different = Track { id: "b".into(), duration_ms: candidate.duration_ms+10000., ..candidate.clone() };
+        assert!(playback_candidates(&source,[candidate,different]).is_empty());
     }
 
     #[test]

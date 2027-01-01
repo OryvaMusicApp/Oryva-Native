@@ -178,7 +178,7 @@ pub(super) fn apply(ui: &MainWindow, state: &mut State, response: Response) {
             if banner {
                 card.banner_slot = state.register_cover(&format!("profile-banner:{url}"));
             } else {
-                card.avatar_slot = state.register_cover(&url);
+                card.avatar_slot = state.register_avatar(&url);
             }
             app.set_account_profile(card);
             auth.set_crop(Image::default());

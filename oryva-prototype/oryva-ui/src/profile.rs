@@ -6,7 +6,7 @@ use crate::{
 use oryva_core::account::{Privacy, Profile};
 use oryva_platform::catalog::{ProfileCustomization, PublicProfile};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use std::{cell::RefCell, rc::Rc, sync::mpsc};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 
 pub struct Loaded {
     profile: PublicProfile,
@@ -162,7 +162,7 @@ impl Loaded {
             display_name: p.display_name.unwrap_or_default().into(),
             username: p.social.username.as_str().into(),
             bio: p.bio.unwrap_or_default().into(),
-            avatar_slot: state.register_cover(p.avatar_url.as_deref().unwrap_or_default()),
+            avatar_slot: state.register_avatar(p.avatar_url.as_deref().unwrap_or_default()),
             following: p.social.is_following.unwrap_or(false),
             can_follow: self.can_follow,
             can_share: true,
@@ -240,7 +240,7 @@ fn install_bio(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     install_bio_with(ui, move |viewer| {
         crate::desktop::profile_dir().ok().filter(|_| !viewer.is_empty())
             .map(|root| oryva_platform::artwork_cache::ArtworkCache::new(&root, viewer))
-    }, move |token| catalog.bio_preview(token), move |avatar| state.borrow_mut().register_cover(avatar));
+    }, move |token| catalog.bio_preview(token), move |avatar| state.borrow_mut().register_avatar(avatar));
 }
 
 pub(super) fn install_bio_with(
@@ -608,6 +608,83 @@ pub(super) fn follow_row(person: &oryva_platform::catalog::PublicProfile) -> cra
     crate::FollowRow { profile, initial }
 }
 
+#[derive(Default)]
+pub(super) struct FollowerWatch {
+    owner: String,
+    known: Option<HashSet<String>>,
+    pending: Option<mpsc::Receiver<Result<Vec<PublicProfile>, &'static str>>>,
+    last: Option<Instant>,
+}
+
+impl FollowerWatch {
+    fn update(&mut self, people: &[PublicProfile]) -> Vec<String> {
+        let mut ids = HashSet::new();
+        let mut names = Vec::new();
+        for person in people {
+            let id = &person.social.id;
+            if !id.is_empty() && ids.insert(id.clone())
+                && self.known.as_ref().is_some_and(|known| !known.contains(id)) {
+                let name = follow_row(person).profile.title;
+                names.push(name.chars().filter(|c| !c.is_control()).take(60).collect());
+            }
+        }
+        self.known = Some(ids);
+        names
+    }
+
+    pub(super) fn poll(&mut self, ui: &MainWindow, owner: Option<&str>, commands: Option<&mpsc::Sender<account::Command>>) {
+        let (Some(owner), Some(commands)) = (owner, commands) else { return };
+        if ui.global::<Auth>().get_locked() || ui.get_loading() { return; }
+        if self.owner != owner {
+            *self = Self { owner: owner.to_owned(), ..Default::default() };
+        }
+        if let Some(rx) = &self.pending {
+            let result = rx.try_recv();
+            if matches!(result, Err(mpsc::TryRecvError::Empty)) { return; }
+            self.pending = None;
+            let Ok(Ok(people)) = result else { return };
+            let app = ui.global::<App>();
+            let mut card = app.get_account_profile();
+            if card.owner.as_str() == owner {
+                card.followers = count(Some(people.len() as u64));
+                app.set_account_profile(card);
+            }
+            let names = self.update(&people);
+            if names.is_empty() { return; }
+            let language = ui.global::<crate::Language>().get_selected() as usize;
+            let title = crate::locale::lookup(language, if names.len() == 1 { "New follower" } else { "New followers" });
+            let mut body = names[..names.len().min(3)].join(", ");
+            if names.len() > 3 { body.push_str(&format!(" +{}", names.len() - 3)); }
+            #[cfg(target_os = "android")]
+            crate::android_media::alert(title, &body, crate::android_media::Alert::Follower);
+            #[cfg(target_os = "linux")]
+            if !ui.get_window_visible() { desktop_follower_alert(format!("{title}: {body}")); }
+            ui.set_announcement_title(title.into());
+            ui.set_announcement_text(body.into());
+            ui.set_announcement_visible(true);
+            return;
+        }
+        if self.last.is_some_and(|last| last.elapsed() < Duration::from_secs(60)) { return; }
+        self.last = Some(Instant::now());
+        let (result, rx) = mpsc::sync_channel(1);
+        if commands.send(account::Command::FollowList { owner: owner.to_owned(), following: false, result }).is_ok() {
+            self.pending = Some(rx);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_follower_alert(summary: String) {
+    let _ = std::thread::Builder::new().name("oryva-follow".into()).spawn(move || {
+        let Ok(bus) = zbus::block_on(zbus::Connection::session()) else { return };
+        let service = "org.freedesktop.Notifications";
+        let Ok(proxy) = zbus::block_on(zbus::Proxy::new(&bus, service, "/org/freedesktop/Notifications", service)) else { return };
+        let hints = std::collections::HashMap::<&str, zbus::Variant<'_>>::new();
+        let _ = zbus::block_on(proxy.call_method("Notify",
+            &("Oryva", 0u32, "oryva-native", summary, "", Vec::<String>::new(), hints, 8000i32)));
+    });
+}
+
 fn install_follow_list(ui: &MainWindow, state: &Rc<RefCell<State>>) {
     let dialog = ui.global::<crate::FollowList>();
     let pending = Rc::new(RefCell::new(None));
@@ -755,6 +832,18 @@ pub fn install(ui: &MainWindow, state: &Rc<RefCell<State>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follower_watch_ignores_initial_list_renames_and_duplicates() {
+        let person = |id: &str, name: &str| serde_json::from_value::<PublicProfile>(
+            serde_json::json!({"id":id, "username":id, "displayName":name})
+        ).unwrap();
+        let mut watch = FollowerWatch::default();
+        assert!(watch.update(&[person("a", "One")]).is_empty());
+        assert!(watch.update(&[person("a", "Renamed")]).is_empty());
+        assert_eq!(watch.update(&[person("b", "Two"), person("b", "Two")]), ["Two"]);
+        assert!(watch.update(&[person("b", "Two")]).is_empty());
+    }
 
     #[test]
     fn follower_handles_never_expose_the_internal_id() {

@@ -659,8 +659,6 @@ impl Session {
                 let prefs = &mut state.desktop.player.preferences;
                 if !theme::merge(prefs, &value["settings"]) { return; }
                 self.theme = Theme::from(&*prefs);
-                crate::settings::publish(ui, prefs);
-                state.save_playback_preferences(ui);
             }
             "takeover" if addressed => {
                 let Some(tracks) = value["queue"].as_array().filter(|q| q.len() <= connect::MAX_QUEUE) else {
@@ -1335,7 +1333,12 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>, allow_account:
                     }
                 }
                 Event::Incoming(value) if session.health.accepts(&value) => {
+                    let before = (value["t"] == "theme-settings")
+                        .then(|| Theme::from(&state.borrow().desktop.player.preferences));
                     session.receive(&ui, &mut state.borrow_mut(), value);
+                    if before.is_some_and(|theme| !theme.matches(&state.borrow().desktop.player.preferences)) {
+                        crate::settings::apply_theme(&ui, &state, true);
+                    }
                     changed = true;
                 }
                 Event::Incoming(_) => {}

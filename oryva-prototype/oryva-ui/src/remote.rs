@@ -219,6 +219,20 @@ pub struct Fetches {
 
 impl Fetches {
     pub fn new(catalog: Catalog) -> Self {
+        Self {
+            home: Self::load_home(&catalog),
+            catalog,
+            search: Vec::new(),
+            pending: None,
+            revision: 0,
+        }
+    }
+
+    pub fn retry_home(&mut self) {
+        self.home = Self::load_home(&self.catalog);
+    }
+
+    fn load_home(catalog: &Catalog) -> Receiver<HomeUpdate> {
         let (sender, home) = mpsc::sync_channel(HOME_FEED_COUNT);
         for feed in [Feed::Popular, Feed::AllTime, Feed::Trending] {
             let sender = sender.clone();
@@ -240,13 +254,7 @@ impl Fetches {
                 }
             });
         }
-        Self {
-            catalog,
-            home,
-            search: Vec::new(),
-            pending: None,
-            revision: 0,
-        }
+        home
     }
 
     pub fn next_feed(&self) -> Option<HomeUpdate> {

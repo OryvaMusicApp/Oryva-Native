@@ -11,7 +11,8 @@ use oryva_core::{
     player_state::{PlayerEffect, PlayerState, SavedPlayer, Status},
     storage::{SaveResult, SnapshotKey, SnapshotStorage},
 };
-use oryva_platform::catalog::{AudioFile, AudioRecovery, Catalog, is_rate_limited as rate_limited, playback_restricted};
+use oryva_platform::catalog::{AudioFile, AudioRecovery, Catalog, is_rate_limited as rate_limited};
+use oryva_platform::audio_sources::stop as stop_resolution;
 
 // Bound outstanding blocking requests across rapid track switches. Do not
 // join a losing HTTP worker on the path to the first audio sample.
@@ -67,7 +68,7 @@ fn race_audio<T: Send + 'static>(
                     }
                     Ok((_, Err(error))) => {
                         playback_debug(format_args!("stage=account_failed error={error}"));
-                        if rate_limited(&error) || playback_restricted(&error) { return Some(Err(error)); }
+                        if stop_resolution(&error) { return Some(Err(error)); }
                         account_failure = Some(format!("Account playback: {error}"));
                         break;
                     }
@@ -89,7 +90,7 @@ fn race_audio<T: Send + 'static>(
             }
             Ok((name, Err(error))) => {
                 playback_debug(format_args!("stage=resolver_failed source={name} error={error}"));
-                if rate_limited(&error) || playback_restricted(&error) { break Some(Err(error)); }
+                if stop_resolution(&error) { break Some(Err(error)); }
                 match name {
                     "direct" => failure = Some(error),
                     "server" => server_failure = Some(error),
@@ -1091,7 +1092,10 @@ impl Desktop {
             &directory, &owner, cache_limit_bytes(self.player.preferences.audio_cache_limit_gb),
         ));
         self.downloads = crate::downloads::storage(&owner);
-        if let Some(catalog) = &self.catalog {catalog.element.restore(&owner);}
+        if let Some(catalog) = &self.catalog {
+            catalog.element.restore(&owner);
+            catalog.server.restore(owner.clone());
+        }
         self.youtube = None;
         self.session_storage = Some(prepared.writer);
         self.player_owner = Some(owner);
@@ -1923,6 +1927,24 @@ impl Desktop {
         ));
     }
 
+    pub(crate) fn music_server(&self) -> Option<oryva_platform::subsonic::Server> {
+        self.catalog.as_ref().map(|catalog| catalog.server.clone())
+    }
+
+    pub(crate) fn invalidate_alternatives(&mut self) {
+        self.cancel_prefetch();
+        if let Some(catalog) = &self.catalog { catalog.clear_alternatives(); }
+    }
+
+    pub(crate) fn audio_source_name(&self) -> &'static str {
+        if let Some(file) = &self.remote_file {
+            if let Some(id) = file.alternate_id() { return Catalog::source_name(id); }
+            if self.downloads.as_ref().is_some_and(|cache| file.cached_in(cache)) { return "Downloads"; }
+            if self.audio_cache.as_ref().is_some_and(|cache| file.cached_in(cache)) { return "Cached songs"; }
+        }
+        self.player.queue().current().map_or("Oryva", |track| Catalog::source_name(&track.id))
+    }
+
     pub fn stream_choices(&self) -> impl Iterator<Item = &oryva_platform::streaming::StreamFormat> {
         self.remote_file.iter().flat_map(|file| file.alternatives())
     }
@@ -2120,7 +2142,9 @@ impl Desktop {
             .filter(|track| queue.current().is_some_and(|current| current.id != track.id))
             .filter(|track| !track.id.starts_with("local:") && track.only_on_device.is_none())
             .map(|track| (**track).clone());
-        if let Some(catalog) = &self.catalog { catalog.prefetch_playback_search(next.as_ref()); }
+        if self.player.preferences.audio_alternatives && let Some(catalog) = &self.catalog {
+            catalog.prefetch_playback_search(next.as_ref());
+        }
         let Some(track) = next else { self.cancel_prefetch(); return };
         if self.skip_public_prefetch(&track.id) { self.cancel_prefetch(); return; }
         let quality = self.player.preferences.audio_quality;
@@ -2170,10 +2194,16 @@ impl Desktop {
         let session = playback.unwrap_or_default();
         let id = track.id.clone();
         let recovery = self.range_recovery.as_ref().filter(|_| playback.is_some()).map(|retry| retry.source.clone());
-        let catalog = self.catalog.clone();
+        let prefs = &self.player.preferences;
+        let mut catalog = self.catalog.clone();
+        if let Some(catalog) = &mut catalog {
+            catalog.allow_alternatives = prefs.audio_alternatives;
+            catalog.allow_audius = prefs.audio_audius;
+            catalog.prefer_server = prefs.audio_server_first;
+        }
         let account = self.account_commands.clone().zip(self.player_owner.clone());
         let youtube_owner = self.youtube_account_first(&id);
-        let element_backup = if playback.is_some() && recovery.is_none()
+        let element_backup = if prefs.audio_alternatives && prefs.audio_element && playback.is_some() && recovery.is_none()
             && (oryva_platform::catalog::youtube_video_id(&id).is_some()
                 || oryva_platform::catalog::soundcloud_track_id(&id).is_some()) {
             catalog.as_ref().zip(self.player_owner.as_ref())
@@ -2244,7 +2274,7 @@ impl Desktop {
                                     playback_debug(format_args!("stage=resolver_winner session={session} source=linked"));
                                     return Ok(Some(audio));
                                 }
-                                Err(error) if rate_limited(&error) || playback_restricted(&error) || flag.load(Ordering::Relaxed) => return Err(error),
+                                Err(error) if stop_resolution(&error) || flag.load(Ordering::Relaxed) => return Err(error),
                                 Err(error) => {
                                     playback_debug(format_args!("stage=linked_failed session={session} track={id:?} error={error}"));
                                     account_failure = Some(format!("linked: {error}"));
@@ -2296,6 +2326,7 @@ impl Desktop {
                         .find_map(|candidate| cache.get_playable(&id, candidate))
                 });
                 if let Some(audio) = fallback { return Ok(audio); }
+                if stop_resolution(&error) { return Err(error); }
                 if let Some((element, owner, epoch)) = element_backup
                     && !rate_limited(&error) && !flag.load(Ordering::Relaxed)
                     && (error.contains("SoundCloud has no supported clear")
@@ -2389,7 +2420,7 @@ impl Desktop {
                 }
                 // A look-ahead only attempts directly playable ranges, so
                 // a miss resumes the full foreground chain exactly once.
-                Err(ref error) if adopted && !rate_limited(error) && !playback_restricted(error) => {
+                Err(ref error) if adopted && !stop_resolution(error) => {
                     playback_debug(format_args!("stage=prefetch_miss session={session} error={error}"));
                     if let Some(track) = self.player.queue().current().cloned() {
                         self.audio_request = Some((session, track));

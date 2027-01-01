@@ -135,6 +135,7 @@ enum Event {
     PasswordUpdated(VaultCleanup),
     PendingDeletion(chrono::DateTime<chrono::FixedOffset>),
     SessionChecked,
+    ConnectionFailed(bool),
     Signup(signup::Response),
     PasswordCode(String, oryva_platform::account::EmailReceipt),
     Security(String, security::Reply),
@@ -514,6 +515,7 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
             continue;
         }
         let restoring = matches!(command, Command::Restore);
+        let logging_in = matches!(command, Command::Login(..));
         if matches!(command, Command::ImportStep { step: crate::imports::Write::Begin(_)
             | crate::imports::Write::Finish(..)
             | crate::imports::Write::Batch(..) | crate::imports::Write::Add(..), .. } | Command::CreatePlaylist { .. }
@@ -1146,6 +1148,9 @@ fn run_worker(commands: Receiver<Command>, events: Events) {
                 continue;
             }
             Err(error) => {
+                if (restoring || logging_in) && matches!(error, Error::Network | Error::Timeout) {
+                    let _ = events.send(Event::ConnectionFailed(restoring));
+                }
                 let _ = events.send(Event::Failed(
                     if !had_session && !restoring { signup::auth_message(&error) } else { error.message() },
                     client.has_session() || (restoring && matches!(error, Error::Vault | Error::InvalidResponse)),
@@ -2483,6 +2488,9 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
     let app = ui.global::<App>();
     match event {
         Event::SessionChecked => {}
+        Event::ConnectionFailed(restoring) => {
+            crate::connection_issue(ui, if restoring { crate::NetworkIssue::Session } else { crate::NetworkIssue::Login });
+        }
         Event::PendingDeletion(date) => {
             if !auth.get_locked() || auth.get_step() != crate::AuthStep::Login { return; }
             let local = date.with_timezone(&chrono::Local);
@@ -2508,6 +2516,8 @@ fn apply(ui: &MainWindow, state: &mut State, event: Event) {
             auth.set_password_deadline(signup::now_seconds().wrapping_add(receipt.retry_after as i32));
         }
         Event::User(user, owner, _, prepared) => {
+            crate::connection_restored(ui, crate::NetworkIssue::Login);
+            crate::connection_restored(ui, crate::NetworkIssue::Session);
             state.covers.disk = crate::desktop::profile_dir().ok()
                 .map(|root| oryva_platform::artwork_cache::ArtworkCache::new(&root, &owner));
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
@@ -3119,7 +3129,7 @@ fn show_profile_identity(ui: &MainWindow, state: &mut State, user: &User) {
     }
     let avatar = state.catalog.as_ref().map(|catalog|
         catalog.profile_media_url(user.avatar_url.as_deref().unwrap_or_default())).unwrap_or_default();
-    card.avatar_slot = state.register_cover(&avatar);
+    card.avatar_slot = state.register_avatar(&avatar);
     app.set_account_profile(card);
     profile::privacy(&app, &user.privacy);
 }

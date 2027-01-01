@@ -1,6 +1,6 @@
 Unicode true
 Name "Oryva Native"
-BrandingText "Oryva Native 2.0.0.${BUILD_NUMBER}"
+BrandingText "Oryva Native 2.0.1.${BUILD_NUMBER}"
 OutFile "${OUTPUT}"
 ShowInstDetails nevershow
 
@@ -58,7 +58,7 @@ Section
   Delete "$SMPROGRAMS\Oryva Native Preview.lnk"
   CreateShortcut "$SMPROGRAMS\Oryva Native.lnk" "$INSTDIR\oryva-native.exe"
   WriteRegStr SHCTX "${KEY}" "DisplayName" "Oryva Native"
-  WriteRegStr SHCTX "${KEY}" "DisplayVersion" "2.0.0.${BUILD_NUMBER}"
+  WriteRegStr SHCTX "${KEY}" "DisplayVersion" "2.0.1.${BUILD_NUMBER}"
   WriteRegStr SHCTX "${KEY}" "DisplayIcon" "$INSTDIR\oryva-native.exe"
   WriteRegStr SHCTX "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr SHCTX "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe" /$MultiUser.InstallMode'

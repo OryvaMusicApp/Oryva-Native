@@ -164,6 +164,21 @@ mod tests {
     }
 
     #[test]
+    fn artist_radio_only_seeds_matching_songs_and_never_falls_back_to_likes() {
+        let catalog = Fixture::default();
+        let mut profile = Profile::new(vec![synthetic("liked", "Other")], vec![], vec![],
+            Character::Default, Mood::Any, Language::default());
+        profile.artist = Some("pool 4".into());
+        let exclude = HashSet::from(["pool-4".to_string(), "Unwanted".to_string()]);
+        let batch = profile.initial_batch(&catalog, &exclude);
+        assert!(!batch.is_empty());
+        assert!(batch.iter().all(|t| t.id.starts_with("pool-4-pick")));
+        assert_eq!(*catalog.seeds.lock().unwrap(), ["pool-4"]);
+        profile.artist = Some("Missing".into());
+        assert!(profile.batch(&catalog, &exclude, false).is_empty());
+    }
+
+    #[test]
     fn radio_is_personal_and_refills_follow_new_signals_without_repeating_the_queue() {
         let catalog = Fixture::default();
         let profile = Profile::new(vec![synthetic("first", "Artist")], vec![], vec![],

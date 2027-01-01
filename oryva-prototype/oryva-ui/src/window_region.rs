@@ -15,6 +15,11 @@ use windows_sys::Win32::UI::{
     WindowsAndMessaging::{WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT},
 };
 
+// Undocumented Windows theme messages bypass WM_NCPAINT (see Chromium's
+// ui/views/win/hwnd_message_handler.h).
+const WM_NCUAHDRAWCAPTION: u32 = 0xAE;
+const WM_NCUAHDRAWFRAME: u32 = 0xAF;
+
 // winit keeps WS_CAPTION for Snap even when the client covers the entire HWND.
 // Prevent Windows from briefly painting that caption over the Slint title bar.
 unsafe extern "system" fn frameless_proc(
@@ -28,7 +33,7 @@ unsafe extern "system" fn frameless_proc(
     // SAFETY: comctl32 calls us on the owning thread with a live subclass chain.
     unsafe {
         match msg {
-            WM_NCPAINT => 0,
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
             // Keep winit's focus tracking. -1 tells DefWindowProc to skip repaint.
             WM_NCACTIVATE => DefSubclassProc(hwnd, msg, wparam, -1),
             _ => {
@@ -58,7 +63,7 @@ mod tests {
         _: usize,
     ) -> LRESULT {
         match msg {
-            WM_NCPAINT => 42,
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 42,
             WM_NCACTIVATE if lparam == -1 => 10 + wparam as isize,
             WM_SIZE => lparam,
             _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
@@ -87,7 +92,9 @@ mod tests {
             assert_ne!(SetWindowSubclass(hwnd, Some(probe), 1, 0), 0);
             assert_eq!(SendMessageW(hwnd, WM_NCPAINT, 1, 0), 42);
             assert_ne!(SetWindowSubclass(hwnd, Some(frameless_proc), 1, 0), 0);
-            assert_eq!(SendMessageW(hwnd, WM_NCPAINT, 1, 0), 0);
+            for msg in [WM_NCPAINT, WM_NCUAHDRAWCAPTION, WM_NCUAHDRAWFRAME] {
+                assert_eq!(SendMessageW(hwnd, msg, 1, 0), 0);
+            }
             assert_eq!(SendMessageW(hwnd, WM_NCACTIVATE, 0, 0), 10);
             assert_eq!(SendMessageW(hwnd, WM_NCACTIVATE, 1, 0), 11);
             let size = (480 << 16) | 640;

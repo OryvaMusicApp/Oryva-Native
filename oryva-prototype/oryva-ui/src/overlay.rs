@@ -88,6 +88,9 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<crate::State>>) -> Time
                         if let (Some(ui), Some(window)) = (main.upgrade(), weak.upgrade())
                             && window.window().is_visible() && !window.get_moved_by_user()
                         {
+                            // Win32 can retain the decorated client size after removing the frame.
+                            #[cfg(windows)]
+                            window.window().set_size(slint::LogicalSize::new(380., 64.));
                             let saved = state.try_borrow().ok().and_then(|state| {
                                 let prefs = &state.desktop.player.preferences.overlay;
                                 prefs.saved_position.clone().filter(|_| prefs.remember_position)

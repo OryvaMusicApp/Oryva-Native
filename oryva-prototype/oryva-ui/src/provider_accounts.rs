@@ -74,9 +74,10 @@ impl Card {
             Err(Error::Cancelled) => {}
             Err(error) => {
                 if *action == Action::Restore {
-                    self.name = None;
                     self.saved = true;
                     self.retry_restore = error != Error::Expired;
+                    if !self.retry_restore { self.name = None; }
+                    self.checked = Some(Instant::now());
                 }
                 self.error = Some(error);
             }
@@ -124,6 +125,14 @@ pub(crate) fn sync_tv(
 pub(super) struct Controller(Rc<RefCell<Accounts>>);
 
 impl Controller {
+    pub fn retry_youtube(&self, ui: &MainWindow) -> bool {
+        let retry = self.0.borrow().cards.get(&Provider::Youtube).is_some_and(|card|
+            card.retry_restore && card.pending.is_none()
+                && card.checked.is_some_and(|at| at.elapsed() >= Duration::from_secs(30)));
+        if retry { self.check_youtube(ui); }
+        retry
+    }
+
     pub fn check_youtube(&self, ui: &MainWindow) {
         self.start(ui, Provider::Youtube, Action::Restore, String::new());
     }
@@ -186,7 +195,7 @@ impl Controller {
                     || accounts
                         .cards
                         .get(&Provider::Youtube)
-                        .is_some_and(|c| c.name.is_some() || c.pending.is_some())
+                        .is_some_and(|c| c.name.is_some() || c.pending.is_some() || c.retry_restore)
                 {
                     return;
                 }
@@ -361,9 +370,13 @@ impl Controller {
                 match action {
                     Action::Restore => {
                         // A temporarily unavailable Worker must not block local playback.
-                        let _ = sync(false);
+                        let synced = sync(false);
                         drop(syncing);
-                        worker.restore()
+                        let local = worker.restore()?;
+                        if local.is_none() && matches!(synced, Err(Error::Network)) {
+                            return Err(Error::Network);
+                        }
+                        Ok(local)
                     }
                     Action::Disconnect => {
                         sync(true)?;
@@ -380,7 +393,10 @@ impl Controller {
                             revision,
                         )?;
                         if revision.is_some() {
-                            sync(false)?;
+                            // The vault already has the grant. A dirty TV revision retries on sync.
+                            if let Err(error) = sync(false) && error != Error::Network {
+                                return Err(error);
+                            }
                         }
                         Ok(Some(name))
                     }
@@ -580,6 +596,11 @@ mod tests {
         card.pending = Some((Action::Restore, check.clone()));
         card.finish(&check, Err(Error::Network));
         assert!(card.saved && card.action() == Action::Restore);
+        card.name = Some("Saved".into());
+        card.pending = Some((Action::Restore, check.clone()));
+        card.finish(&check, Err(Error::Network));
+        assert_eq!(card.name.as_deref(), Some("Saved"));
+        assert!(card.retry_restore);
         let retry = Arc::new(Attempt::new(Provider::Spotify, "liner:fixture"));
         card.pending = Some((Action::Restore, retry.clone()));
         card.finish(&retry, Err(Error::Expired));

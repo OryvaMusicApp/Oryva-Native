@@ -121,13 +121,14 @@ pub enum CoverSource {
     File(PathBuf),
     Local(PathBuf, String),
     Remote(std::sync::Arc<str>),
+    Avatar(std::sync::Arc<str>),
     Banner(std::sync::Arc<str>),
 }
 
 impl CoverSource {
     fn url(&self) -> Option<&str> {
         match self {
-            Self::Remote(url) | Self::Banner(url) if !url.starts_with("data:") => Some(url),
+            Self::Remote(url) | Self::Banner(url) | Self::Avatar(url) if !url.starts_with("data:") => Some(url),
             _ => None,
         }
     }
@@ -248,8 +249,8 @@ impl CoverCache {
                 {
                     let mut hit = decode(&request, &local_fetch, Some(&entry.bytes));
                     if hit.decoded.is_ok() {
-                        // Element keys identify a file, not a mutable HTTP resource.
-                        let immutable = url.starts_with("element:");
+                        // Avatar uploads change the URL (including Oryva's version query).
+                        let immutable = url.starts_with("element:") || matches!(request.source, CoverSource::Avatar(_));
                         let stale = !immutable && entry.age >= FRESH;
                         hit.check_at = (!immutable).then(|| Instant::now() + if stale { REFRESH_RETRY } else { FRESH - entry.age });
                         if disk_result.send(Completion::Ready(hit)).is_err() { break; }
@@ -369,7 +370,7 @@ impl CoverCache {
                 }
                 let request = Request { key, source, target, disk: self.disk.clone(), refresh: None, fallback };
                 let original = match &request.source {
-                    CoverSource::Remote(url) | CoverSource::Banner(url)
+                    CoverSource::Remote(url) | CoverSource::Banner(url) | CoverSource::Avatar(url)
                         if request.disk.is_some() && !url.starts_with("data:") => Some(url.clone()),
                     _ => None,
                 };
@@ -592,7 +593,8 @@ fn decode(
     let mut downloaded = None;
     let response = |decoded, decode_time| Response {
         key: request.key, disk: request.disk.clone(), refresh: request.refresh.is_some(),
-        check_at: (network && request.disk.is_some() && !request.source.url().is_some_and(|s| s.starts_with("element:")))
+        check_at: (network && request.disk.is_some() && !matches!(request.source, CoverSource::Avatar(_))
+            && !request.source.url().is_some_and(|s| s.starts_with("element:")))
             .then(|| Instant::now() + FRESH),
         decoded, network, disk_hit: cached.is_some(), decode_time,
     };
@@ -604,7 +606,7 @@ fn decode(
             .ok_or_else(|| "No local cover".to_owned())
             .and_then(|path| std::fs::File::open(path).map_err(|error| error.to_string()))
             .and_then(|file| decode_image(BufReader::new(file), request.target)),
-        CoverSource::Remote(url) | CoverSource::Banner(url) => {
+        CoverSource::Remote(url) | CoverSource::Banner(url) | CoverSource::Avatar(url) => {
             if cached.is_none() {
                 match fetch(url, request.refresh.as_deref().unwrap_or_default()) {
                     Ok(Some(data)) => downloaded = Some(data),
@@ -1123,6 +1125,17 @@ mod tests {
             let file = only_child(only_child(root.join("artwork-v1")));
             std::fs::OpenOptions::new().write(true).open(file).unwrap()
                 .set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 86400)).unwrap();
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut avatars = CoverCache::with_fetch(4096, true, |_, _| panic!("unchanged avatar fetched"),
+                    move || { let _ = tx.send(()); });
+                avatars.disk = Some(disk.clone());
+                avatars.get_or_request(key, || CoverSource::Avatar(url.into()));
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                avatars.poll().unwrap();
+                assert!(avatars.entries[&key].check_at.is_none());
+                assert_eq!(avatars.pixels(key).unwrap().as_bytes()[0], 1);
+            }
             let (tx, rx) = std::sync::mpsc::channel();
             let mut cache = CoverCache::with_fetch(4096, true, move |requested, validator| {
                 assert_eq!(requested, url);

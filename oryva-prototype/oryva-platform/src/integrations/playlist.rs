@@ -13,6 +13,8 @@ use std::{
 };
 
 const FAILED: &str = "Failed to import playlist";
+const INCOMPLETE: &str = "Incomplete playlist. Check access and try again.";
+use super::yandex_import::{ImportTrack, send_import};
 const LIMIT: u64 = 12 * 1024 * 1024;
 type Songs = Vec<(String, String)>;
 
@@ -21,6 +23,7 @@ pub struct ImportAlbum {
     pub songs: Songs,
     pub recordings: Vec<Option<Track>>,
     pub(super) durations: Vec<f64>,
+    pub(super) numbers: Vec<Option<u32>>,
     artist: String,
 }
 
@@ -44,7 +47,7 @@ impl ImportAlbum {
         let artist = album["artistName"].as_str()?.to_owned();
         art.cover = image(&album["artworkUrl100"]).unwrap_or_default();
         for pair in songs.iter().take(3) { art.previews.insert(pair.clone(), art.cover.clone()); }
-        Some(Self { title, artist, recordings: vec![None; songs.len()], songs, durations })
+        Some(Self::new(title, artist, songs, durations))
     }
 
     pub(crate) fn match_release(&mut self, candidates: Vec<Track>) {
@@ -54,8 +57,17 @@ impl ImportAlbum {
             // Apple puts guests in the artist field. Other services often put
             // them in the title. Preserve numbered parts, live and remix tags.
             let lead = credits.split(',').next().unwrap_or("").split(" & ").next().unwrap_or("").trim();
-            if let Some(track) = candidates.iter().find(|t| !used.contains(&t.id)
-                && crate::chart_match::album_match(title, lead, self.durations[i], t)) {
+            let mut candidates = candidates.iter().enumerate().filter(|(_,t)| !used.contains(&t.id)
+                && crate::chart_match::album_match(title, lead, self.durations[i], t)
+                && crate::chart_match::import_version_matches(title, &t.title)).collect::<Vec<_>>();
+            let distance = |(index, t): &(usize, &Track)| {
+                let position_match = self.numbers.get(i).copied().flatten() == Some(*index as u32 + 1);
+                (t.duration_ms - self.durations[i]).abs() - if position_match { 1500. } else { 0. }
+            };
+            candidates.sort_by(|a,b| distance(a).total_cmp(&distance(b)));
+            if let Some(first) = candidates.first()
+                && candidates.get(1).is_none_or(|t| distance(t) - distance(first) > 1000.) {
+                let track = first.1;
                 used.insert(track.id.clone());
                 self.recordings[i] = Some(track.clone());
             }
@@ -72,6 +84,11 @@ impl ImportAlbum {
     }
 
     pub(super) fn resolve(&mut self, catalog: &crate::catalog::Catalog, cancelled: impl Fn() -> bool) {
+        self.resolve_cached(catalog, cancelled, &mut HashMap::new());
+    }
+
+    pub(super) fn resolve_cached(&mut self, catalog: &crate::catalog::Catalog, cancelled: impl Fn() -> bool,
+        cache: &mut HashMap<String, Vec<Track>>) {
         use oryva_core::catalog::{DetailKind, Details, SearchResult};
         let query = format!("{} {}", self.artist, self.title);
         if cancelled() { return; }
@@ -96,6 +113,11 @@ impl ImportAlbum {
             }
             let Some(id) = ids.get(i) else { break };
             if cancelled() { return; }
+            if let Some(tracks) = cache.get(id) {
+                self.match_release(tracks.clone());
+                if self.recordings.iter().all(Option::is_some) { break; }
+                continue;
+            }
             let details = if let Some((details, editions)) = catalog.album_with_editions(id, true) {
                 for edition in editions {
                     if same_release(&edition.title) && !ids.contains(&edition.id) { ids.push(edition.id); }
@@ -105,18 +127,23 @@ impl ImportAlbum {
                 details
             } else { continue };
             if !same_release(&details.album.title) { continue; }
-            self.match_release(details.tracks.into_iter().map(|t| catalog.oryva_track(t.track)).collect());
+            let tracks: Vec<_> = details.tracks.into_iter().map(|t| catalog.oryva_track(t.track)).collect();
+            if cache.len() < 32 && tracks.len() <= 300 { cache.insert(ids[i].clone(), tracks.clone()); }
+            self.match_release(tracks);
             if self.recordings.iter().all(Option::is_some) { break; }
         }
     }
 
     pub(super) fn new(title: String, artist: String, songs: Songs, durations: Vec<f64>) -> Self {
-        Self { title, artist, recordings: vec![None; songs.len()], songs, durations }
+        Self { title, artist, recordings: vec![None; songs.len()], songs, durations, numbers: Vec::new() }
     }
 }
 
 #[derive(Default)]
 pub struct Artwork {
+    pub metadata: Vec<ImportTrack>,
+    pub received: usize,
+    pub total: Option<usize>,
     pub cover: String,
     pub previews: HashMap<(String, String), String>,
     album_artist: String,
@@ -124,6 +151,10 @@ pub struct Artwork {
 }
 
 impl Artwork {
+    fn complete_spotify_playlist(&self) -> bool {
+        self.received > 0 && self.total == Some(self.received)
+    }
+
     pub fn resolve_album(&self, catalog: &crate::catalog::Catalog, title: &str, songs: &Songs,
         cancelled: impl Fn() -> bool) -> Option<ImportAlbum> {
         if self.album_artist.is_empty() || self.timings.is_empty() { return None; }
@@ -136,7 +167,7 @@ impl Artwork {
     }
 }
 
-fn image(value: &Value) -> Option<String> {
+pub(crate) fn image(value: &Value) -> Option<String> {
     if let Some(items) = value.as_array() {
         return items.iter().filter_map(|v| Some((v["width"].as_u64().unwrap_or(0), image(v)?)))
             .max_by_key(|(width, _)| *width).map(|(_, url)| url);
@@ -401,10 +432,15 @@ impl Playlist {
             .take(200)
             .collect();
         let rows = list["tracks"].as_array().ok_or(FAILED)?;
+        if list["trackCount"].as_u64().is_some_and(|n| n != rows.len() as u64) {
+            return Err(INCOMPLETE);
+        }
         let songs = rows
             .iter()
-            .filter_map(|row| {
-                let (_, song) = super::yandex_import::Song::parse(&row["track"])?;
+            .enumerate()
+            .filter_map(|(i,row)| {
+                let (_, mut song) = super::yandex_import::Song::parse(&row["track"])?;
+                song.position = Some(i);
                 if art.previews.len() < 3 { art.preview(&song.preview(), &row["track"]["coverUri"]); }
                 Some(song)
             })
@@ -432,10 +468,9 @@ impl Playlist {
             .map_err(|_| FAILED)
     }
 
-    fn fetch(request: RequestBuilder) -> Result<String, &'static str> {
-        let response = request
-            .send()
-            .and_then(|r| r.error_for_status())
+    fn fetch(request: RequestBuilder, cancelled: &impl Fn() -> bool) -> Result<String, &'static str> {
+        let response = send_import(request, cancelled, FAILED)?
+            .error_for_status()
             .map_err(|_| FAILED)?;
         let mut html = String::new();
         response
@@ -471,7 +506,7 @@ impl Playlist {
         let id = id.parse::<u64>().ok()?;
         if cancelled() { return None; }
         let url = format!("https://itunes.apple.com/lookup?id={id}&entity=song&country={country}&limit=200");
-        let body = Self::fetch(Self::client().ok()?.get(url)).ok()?;
+        let body = Self::fetch(Self::client().ok()?.get(url), &cancelled).ok()?;
         let mut album = ImportAlbum::from_lookup(&serde_json::from_str(&body).ok()?, id, art)?;
         album.resolve(catalog, cancelled);
         Some(album)
@@ -516,15 +551,13 @@ impl Playlist {
             let store = parts.next().ok_or(FAILED)?;
             let kind = parts.next().ok_or(FAILED)?;
             let id = parts.next().ok_or(FAILED)?;
-            return apple(store, kind, id, |path| {
+            return apple(store, kind, id, art, |path| {
                 if cancelled() {
                     return Err("");
                 }
-                let reply = api
+                let reply = send_import(api
                     .get(format!("https://api.music.apple.com{path}"))
-                    .bearer_auth(token.trim())
-                    .send()
-                    .map_err(|_| FAILED)?;
+                    .bearer_auth(token.trim()), &cancelled, FAILED)?;
                 match reply.status().as_u16() {
                     401 => Err("Apple Music rejected the developer token. Check its validity and expiration."),
                     403 => Err("Access denied. Check app permissions."),
@@ -533,14 +566,6 @@ impl Playlist {
                     200 => {
                         let data: Value = serde_json::from_reader(std::io::BufReader::new(reply.take(LIMIT)))
                             .map_err(|_| FAILED)?;
-                        let attrs = &data["data"][0]["attributes"];
-                        if art.cover.is_empty() { art.cover = image(&attrs["artwork"]).unwrap_or_default(); }
-                        for item in rows(&data["data"][0]["relationships"]["tracks"]["data"]).take(3) {
-                            let a = &item["attributes"];
-                            if let Some(song) = apple_song(&a["name"], &a["artistName"]) {
-                                art.preview(&song, &a["artwork"]);
-                            }
-                        }
                         Ok(data)
                     }
                     _ => Err(FAILED),
@@ -553,14 +578,14 @@ impl Playlist {
         }
         if self.source == "apple" && let Some((prefix, id)) = self.endpoint.split_once("/song/") {
             let country = prefix.rsplit('/').next().ok_or(FAILED)?;
-            let reply = Self::fetch(client.get(format!("https://itunes.apple.com/lookup?id={id}&country={country}")))?;
+            let reply = Self::fetch(client.get(format!("https://itunes.apple.com/lookup?id={id}&country={country}")), &cancelled)?;
             let data: Value = serde_json::from_str(&reply).map_err(|_| FAILED)?;
             let row = rows(&data["results"]).find(|t| t["trackId"].as_u64() == id.parse().ok()).ok_or(FAILED)?;
             let item = apple_song(&row["trackName"], &row["artistName"]).ok_or(FAILED)?;
             art.preview(&item, &row["artworkUrl100"]);
             return Ok((item.0.clone(), vec![item]));
         }
-        let html = Self::fetch(client.get(&self.endpoint))?;
+        let html = Self::fetch(client.get(&self.endpoint), &cancelled)?;
         if self.source == "deezer" {
             let data: Value = serde_json::from_str(&html).map_err(|_| FAILED)?;
             if self.endpoint.contains("/album/") {
@@ -584,23 +609,27 @@ impl Playlist {
                 let item = song(&data["title"], &data["artist"]["name"]).ok_or(FAILED)?;
                 return Ok((item.0.clone(), vec![item]));
             }
-            return deezer(data, |offset| {
+            return deezer(data, art, |offset| {
                 if cancelled() {
                     return Err("");
                 }
                 let url = format!("{}/tracks?index={offset}&limit=100", self.endpoint);
-                serde_json::from_str(&Self::fetch(client.get(url))?).map_err(|_| FAILED)
+                serde_json::from_str(&Self::fetch(client.get(url), &cancelled)?).map_err(|_| FAILED)
             });
         }
         let mut result = self.decode_with_art(&html, art).ok_or(FAILED)?;
         if self.source == "spotify" && (result.0 == "Spotify" || art.cover.is_empty())
             && !cancelled() && let Some(page) = self.spotify_page()
-            && let Ok(raw) = Self::fetch(client.get("https://open.spotify.com/oembed").query(&[("url", page)]))
+            && let Ok(raw) = Self::fetch(client.get("https://open.spotify.com/oembed").query(&[("url", page)]), &cancelled)
             && let Ok(meta) = serde_json::from_str::<Value>(&raw) {
             if result.0 == "Spotify" && let Some(title) = meta["title"].as_str().filter(|s| !s.trim().is_empty()) {
                 result.0 = title.trim().chars().take(200).collect();
             }
             if art.cover.is_empty() { art.cover = image(&meta["thumbnail_url"]).unwrap_or_default(); }
+        }
+        if self.source == "spotify" && self.endpoint.contains("/playlist/")
+            && !art.complete_spotify_playlist() {
+            return Err(INCOMPLETE);
         }
         Ok(result)
     }
@@ -644,9 +673,19 @@ impl Playlist {
                     if self.endpoint.contains("/embed/album/") {
                         art.album_artist = entity["subtitle"].as_str().unwrap_or_default().trim().into();
                     }
-                    rows(&entity["trackList"])
-                    .filter_map(|t| {
+                    art.received = entity["trackList"].as_array()?.len();
+                    art.total = entity["totalCount"].as_u64().or_else(|| entity["trackCount"].as_u64())
+                        .and_then(|n| usize::try_from(n).ok());
+                    rows(&entity["trackList"]).enumerate()
+                    .filter_map(|(i,t)| {
                         let pair = spotify_song(&t["title"], t)?;
+                        let ms = t["duration"].as_f64().filter(|v| *v > 0.);
+                        art.metadata.push(ImportTrack {
+                            source: "spotify", source_id: t["uri"].as_str().map(str::to_owned),
+                            title: pair.0.clone(), artists: pair.1.split(", ").filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+                            position: Some(i), duration_ms: ms, explicit: t["isExplicit"].as_bool(),
+                            ..Default::default()
+                        });
                         if !art.album_artist.is_empty() && let Some(ms) = t["duration"].as_f64() {
                             art.timings.insert(pair.clone(), ms);
                         }
@@ -674,7 +713,22 @@ impl Playlist {
                                 &item["title"],
                                 item.get("artistName").unwrap_or(&item["subtitle"]),
                             )
-                        }).inspect(|pair| art.preview(pair, &item["artwork"]))
+                        }).inspect(|pair| {
+                            art.preview(pair, &item["artwork"]);
+                            let mut artists: Vec<_> = rows(&item["subtitleLinks"])
+                                .filter_map(|a| a["title"].as_str()).filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned).collect();
+                            if artists.is_empty() { artists.push(pair.1.clone()); }
+                            art.metadata.push(ImportTrack {
+                                source: "apple", position: Some(art.metadata.len()), title: pair.0.clone(), artists,
+                                source_id: t["identifiers"]["storeAdamID"].as_str().map(str::to_owned),
+                                source_url: t["url"].as_str().map(str::to_owned),
+                                duration_ms: item["duration"].as_f64().filter(|v| *v > 0.),
+                                track_number: item["trackNumber"].as_u64().and_then(|n| n.try_into().ok()),
+                                cover_url: image(&item["artwork"]), explicit: item["showExplicitBadge"].as_bool(),
+                                ..Default::default()
+                            });
+                        })
                     })
                     .collect();
                 let mut title = header
@@ -698,14 +752,16 @@ impl Playlist {
                         })
                         .collect();
                     if linked.len() > tracks.len() {
+                        art.metadata.clear();
                         tracks = linked;
                         title = schema["name"].clone();
                     }
                     if art.cover.is_empty() { art.cover = image(&schema["image"]).unwrap_or_default(); }
                 }
-                if header["trackCount"]
-                    .as_u64()
-                    .is_some_and(|count| count > tracks.len() as u64)
+                art.received = tracks.len();
+                art.total = header["trackCount"].as_u64().or_else(|| header["numTracks"].as_u64())
+                    .and_then(|n| n.try_into().ok());
+                if art.total.is_some_and(|count| count != tracks.len())
                 {
                     return None;
                 }
@@ -729,6 +785,7 @@ fn apple(
     store: &str,
     kind: &str,
     id: &str,
+    art: &mut Artwork,
     mut fetch: impl FnMut(&str) -> Result<Value, &'static str>,
 ) -> Result<(String, Songs), &'static str> {
     let path = |store: &str| format!("/v1/catalog/{store}/{kind}s/{id}");
@@ -741,6 +798,8 @@ fn apple(
         fetch(&prefix)
     })?;
     let resource = data.pointer_mut("/data/0").ok_or(FAILED)?;
+    art.cover = image(&resource["attributes"]["artwork"]).unwrap_or_default();
+    art.total = resource["attributes"]["trackCount"].as_u64().and_then(|n| usize::try_from(n).ok());
     if kind == "song" {
         let attrs = &resource["attributes"];
         let item = apple_song(&attrs["name"], &attrs["artistName"]).ok_or(FAILED)?;
@@ -760,11 +819,35 @@ fn apple(
     let mut items = vec![];
     let mut seen = HashSet::new();
     loop {
-        for t in rows(&page["data"]) {
+        let batch = page["data"].as_array().ok_or(FAILED)?;
+        if batch.is_empty() || art.received + batch.len() > 100_000 { return Err(INCOMPLETE); }
+        if let Some(n) = page["meta"]["total"].as_u64() {
+            let n = usize::try_from(n).map_err(|_| INCOMPLETE)?;
+            if *art.total.get_or_insert(n) != n { return Err(INCOMPLETE); }
+        }
+        for t in batch {
+            let position = art.received;
+            art.received += 1;
             let attrs = &t["attributes"];
-            items.extend(apple_song(&attrs["name"], &attrs["artistName"]));
+            if let Some(pair) = apple_song(&attrs["name"], &attrs["artistName"]) {
+                art.preview(&pair, &attrs["artwork"]);
+                art.metadata.push(ImportTrack {
+                    source: "apple", position: Some(position), title: pair.0.clone(), artists: vec![pair.1.clone()],
+                    source_id: t["id"].as_str().map(str::to_owned), source_url: attrs["url"].as_str().map(str::to_owned),
+                    duration_ms: attrs["durationInMillis"].as_f64().filter(|v| *v > 0.),
+                    album: attrs["albumName"].as_str().map(str::to_owned),
+                    release_date: attrs["releaseDate"].as_str().map(str::to_owned),
+                    isrc: attrs["isrc"].as_str().map(str::to_owned), cover_url: image(&attrs["artwork"]),
+                    track_number: attrs["trackNumber"].as_u64().and_then(|v| v.try_into().ok()),
+                    disc_number: attrs["discNumber"].as_u64().and_then(|v| v.try_into().ok()),
+                    explicit: attrs["contentRating"].as_str().map(|s| s == "explicit"),
+                    ..Default::default()
+                });
+                items.push(pair);
+            }
         }
         let Some(next) = page["next"].as_str() else {
+            if art.total.is_some_and(|n| art.received != n) { return Err(INCOMPLETE); }
             return if items.is_empty() {
                 Err(FAILED)
             } else {
@@ -774,7 +857,7 @@ fn apple(
         let next = next
             .strip_prefix("https://api.music.apple.com")
             .unwrap_or(next);
-        if seen.len() >= 50
+        if seen.len() >= 2048
             || !next.starts_with(&format!("{prefix}/tracks?"))
             || !seen.insert(next.to_owned())
         {
@@ -786,6 +869,7 @@ fn apple(
 
 fn deezer(
     mut data: Value,
+    art: &mut Artwork,
     mut fetch: impl FnMut(usize) -> Result<Value, &'static str>,
 ) -> Result<(String, Songs), &'static str> {
     let title = data["title"]
@@ -794,34 +878,56 @@ fn deezer(
         .chars()
         .take(200)
         .collect();
-    let total = data["nb_tracks"]
+    art.total = data["nb_tracks"]
         .as_u64()
         .or_else(|| data["tracks"]["total"].as_u64())
-        .unwrap_or_default();
+        .and_then(|n| usize::try_from(n).ok());
     let mut page = data.get_mut("tracks").ok_or(FAILED)?.take();
     drop(data);
     let mut songs = vec![];
     let mut offset = 0;
-    for index in 0..=60 {
+    let mut seen = HashSet::new();
+    for index in 0..=2048 {
         let tracks = page["data"].as_array().ok_or(FAILED)?;
-        if tracks.is_empty() {
-            return Err(FAILED);
+        if let Some(n) = page["total"].as_u64()
+            && *art.total.get_or_insert(usize::try_from(n).map_err(|_| INCOMPLETE)?) as u64 != n {
+            return Err(INCOMPLETE);
+        }
+        if tracks.is_empty() || offset + tracks.len() > 100_000
+            || art.total.is_some_and(|n| n > 100_000 || offset + tracks.len() > n)
+            || page["next"].as_str().is_some_and(|s| !seen.insert(s.to_owned())) {
+            return Err(INCOMPLETE);
+        }
+        for (i,t) in tracks.iter().enumerate() {
+            let Some(pair) = song(&t["title"], &t["artist"]["name"]) else { continue };
+            let mut artists = vec![pair.1.clone()];
+            for name in rows(&t["contributors"]).filter_map(|a| a["name"].as_str()) {
+                if !artists.iter().any(|a| a == name) { artists.push(name.into()); }
+            }
+            art.metadata.push(ImportTrack {
+                source: "deezer", source_id: t["id"].as_u64().map(|n| n.to_string()),
+                source_url: t["link"].as_str().map(str::to_owned), position: Some(offset+i),
+                title: pair.0.clone(), artists, album: t["album"]["title"].as_str().map(str::to_owned),
+                duration_ms: t["duration"].as_f64().filter(|d| *d > 0.).map(|s| s*1000.),
+                isrc: t["isrc"].as_str().map(str::to_owned), release_date: t["release_date"].as_str().map(str::to_owned),
+                track_number: t["track_position"].as_u64().and_then(|n| n.try_into().ok()),
+                disc_number: t["disk_number"].as_u64().and_then(|n| n.try_into().ok()),
+                explicit: t["explicit_lyrics"].as_bool(), cover_url: image(&t["album"]["cover_medium"]),
+                ..Default::default()
+            });
+            songs.push(pair);
         }
         offset += tracks.len();
-        songs.extend(
-            tracks
-                .iter()
-                .filter_map(|t| song(&t["title"], &t["artist"]["name"])),
-        );
-        if offset as u64 >= total && !page["next"].is_string() {
+        art.received = offset;
+        if art.total.is_none_or(|n| n == offset) && !page["next"].is_string() {
             return if songs.is_empty() {
                 Err(FAILED)
             } else {
                 Ok((title, songs))
             };
         }
-        if index == 60 {
-            return Err(FAILED);
+        if index == 2048 {
+            return Err(INCOMPLETE);
         }
         page = fetch(offset)?;
     }
@@ -940,13 +1046,14 @@ fn youtube_row(item: &Value) -> Option<Track> {
     let mut track = video(
         id,
         title,
-        byline.and_then(model_text).unwrap_or("Unknown Artist"),
+        byline.and_then(model_text).unwrap_or_default(),
         duration.unwrap_or_default(),
     )?;
     track.artist_id = byline
         .and_then(|v| find_field(v, "browseId"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    track.playlist_item_id = find_field(item, "setVideoId").and_then(Value::as_str).map(str::to_owned);
     Some(track)
 }
 
@@ -1006,10 +1113,13 @@ fn youtube(
             })
             .unwrap_or(main);
         visit_rows(items, &mut |track| {
-            if seen.insert(track.id.clone()) {
+            if seen.insert((track.id.clone(), track.playlist_item_id.clone())) {
                 tracks.push(track);
             }
         });
+        if tracks.len() > 100_000 || page["continuationItems"].as_array().is_some_and(Vec::is_empty) {
+            return Err(INCOMPLETE);
+        }
         let Some(token) = super::continuation(items).or_else(|| super::continuation(&page)) else {
             return if tracks.is_empty() {
                 Err(FAILED)
@@ -1035,6 +1145,9 @@ fn soundcloud(
         .chars()
         .take(200)
         .collect();
+    if list["track_count"].as_u64().is_some_and(|n| n != rows(&list["tracks"]).count() as u64) {
+        return Err(INCOMPLETE);
+    }
     let mut ids = Vec::new();
     let mut tracks = HashMap::new();
     let mut seen = HashSet::new();
@@ -1084,9 +1197,7 @@ fn soundcloud(
         let Some(id) = row["id"].as_u64() else {
             continue;
         };
-        if seen.insert(id) {
-            ids.push(id);
-        }
+        ids.push(id);
         if let Some((_, track)) = convert(row) {
             tracks.insert(id, track);
         }
@@ -1094,7 +1205,7 @@ fn soundcloud(
     let missing: Vec<_> = ids
         .iter()
         .copied()
-        .filter(|id| !tracks.contains_key(id))
+        .filter(|id| !tracks.contains_key(id) && seen.insert(*id))
         .collect();
     for batch in missing.chunks(50) {
         tracks.extend(
@@ -1106,7 +1217,7 @@ fn soundcloud(
     }
     let tracks: Vec<_> = ids
         .into_iter()
-        .filter_map(|id| tracks.remove(&id))
+        .filter_map(|id| tracks.get(&id).cloned())
         .collect();
     if tracks.is_empty() {
         return Err(FAILED);
@@ -1139,7 +1250,7 @@ impl Playlist {
                 if endpoint.ends_with("/likes") {
                     return None;
                 }
-                let html = Self::fetch(client.get(&endpoint)).ok()?;
+                let html = Self::fetch(client.get(&endpoint), &cancelled).ok()?;
                 let (_, rest) = html.split_once("window.__sc_hydration")?;
                 let mut data = embedded(rest.trim_start(), "=")?;
                 if !endpoint.contains("/sets/") {
@@ -1157,7 +1268,8 @@ impl Playlist {
                         )
                     })?
                     .get_mut("data")?;
-                if list["tracks"].as_array()?.is_empty() {
+                if list["tracks"].as_array()?.is_empty()
+                    || list["track_count"].as_u64().is_some_and(|n| n != rows(&list["tracks"]).count() as u64) {
                     return None;
                 }
                 Some(list.take())
@@ -1171,6 +1283,7 @@ impl Playlist {
                     .map_err(|_| FAILED)?,
             };
             art.cover = image(&list["artwork_url"]).unwrap_or_default().replace("-large.", "-t500x500.");
+            art.received = rows(&list["tracks"]).count();
             return soundcloud(&list, |ids| {
                 if cancelled() {
                     return Err("");
@@ -1203,7 +1316,7 @@ impl Playlist {
                 .header("x-youtube-client-version", version)
                 .header("x-origin", format!("https://{host}.youtube.com"))
                 .json(&body);
-            serde_json::from_str(&Self::fetch(request)?).map_err(|_| FAILED)
+            serde_json::from_str(&Self::fetch(request, &cancelled)?).map_err(|_| FAILED)
         };
         if let Some(id) = self
             .endpoint
@@ -1212,7 +1325,7 @@ impl Playlist {
             let url = format!(
                 "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={id}&format=json"
             );
-            let data: Value = Self::fetch(client.get(url))
+            let data: Value = Self::fetch(client.get(url), &cancelled)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
@@ -1361,7 +1474,7 @@ mod tests {
     #[test]
     fn apple_fallback_only_for_missing_store_and_rejects_foreign_continuations() {
         let mut calls = Vec::new();
-        let result = apple("de", "playlist", "pl.x", |path| {
+        let result = apple("de", "playlist", "pl.x", &mut Artwork::default(), |path| {
             calls.push(path.to_owned());
             if path.contains("/de/") {
                 return Err("Apple Music item was not found.");
@@ -1374,13 +1487,13 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(calls.len(), 2);
         assert!(
-            apple("de", "playlist", "pl.x", |path| {
+            apple("de", "playlist", "pl.x", &mut Artwork::default(), |path| {
                 assert!(path.contains("/de/"));
                 Err("Too many requests. Wait a bit and try again.")
             })
             .is_err()
         );
-        assert!(apple("us", "album", "123", |_| Ok(json!({"data":[]}))).is_err());
+        assert!(apple("us", "album", "123", &mut Artwork::default(), |_| Ok(json!({"data":[]}))).is_err());
     }
 
     #[test]
@@ -1406,12 +1519,47 @@ mod tests {
     }
 
     #[test]
+    fn spotify_embed_needs_independent_total_even_at_fifty() {
+        let mut art = Artwork { received: 50, ..Default::default() };
+        assert!(!art.complete_spotify_playlist());
+        art.total = Some(1069);
+        assert!(!art.complete_spotify_playlist());
+        art.total = Some(50);
+        assert!(art.complete_spotify_playlist());
+    }
+
+    #[test]
+    fn deezer_short_initial_page_and_continuations() {
+        let page = |n| json!({"data":vec![json!({"title":"Short","artist":{"name":"A"},"duration":34}); n]});
+        let mut art = Artwork::default();
+        let (_, songs) = deezer(json!({"nb_tracks":1069,"tracks":page(148)}), &mut art, |offset| {
+            Ok(page((1069-offset).min(100)))
+        }).unwrap();
+        assert_eq!((songs.len(), art.received, art.metadata[1068].duration_ms), (1069,1069,Some(34000.)));
+        assert!(deezer(json!({"nb_tracks":101,"tracks":page(50)}), &mut Artwork::default(), |_| Ok(page(0))).is_err());
+    }
+
+    #[test]
+    fn apple_rejects_missing_tail_and_cursor_loops() {
+        for next in [Value::Null, json!("/v1/catalog/us/playlists/pl.x/tracks?offset=1")] {
+            let page = json!({"data":[{"attributes":{"artistName":"A","name":"Song"}}],"next":next});
+            let mut calls = 0;
+            assert!(apple("us","playlist","pl.x", &mut Artwork::default(), |_| {
+                calls += 1;
+                Ok(if calls == 1 { json!({"data":[{"attributes":{"trackCount":3},"relationships":{"tracks":page}}]}) }
+                    else { page.clone() })
+            }).is_err());
+            assert!(calls <= 2);
+        }
+    }
+
+    #[test]
     fn deezer_large_collection_has_no_two_thousand_track_cutoff() {
         let page = |start: usize| {
             json!({"data": (start..start+100).map(|id|
             json!({"title":id.to_string(),"artist":{"name":"Artist"}})).collect::<Vec<_>>()})
         };
-        let (_, songs) = deezer(json!({"tracks": page(0), "nb_tracks": 3100}), |i| {
+        let (_, songs) = deezer(json!({"tracks": page(0), "nb_tracks": 3100}), &mut Artwork::default(), |i| {
             Ok(page(i))
         })
         .unwrap();
@@ -1446,6 +1594,18 @@ mod tests {
     }
 
     #[test]
+    fn soundcloud_fetches_each_missing_id_once_and_preserves_positions() {
+        let list = json!({"tracks":[{"id":3},{"id":3}],"track_count":2});
+        let (_, tracks) = soundcloud(&list, |ids| {
+            assert_eq!(ids, &[3]);
+            Ok(vec![json!({"id":3,"title":"Intro","duration":23000,"user":{"username":"A"}})])
+        }).unwrap();
+        assert_eq!(tracks.len(),2);
+        assert_eq!(tracks[0].duration_ms,23000.);
+        assert!(soundcloud(&json!({"tracks":[{"id":3}],"track_count":51}), |_| panic!()).is_err());
+    }
+
+    #[test]
     fn soundcloud_resolves_sparse_rows_in_playlist_order() {
         let track = |id: u64| json!({"id":id,"title":"Same name","user":{"username":"Artist"}});
         let list = json!({"title":"Set","tracks":[track(3),{"id":2},{"id":1}]});
@@ -1464,7 +1624,7 @@ mod tests {
     fn deezer_advances_past_unavailable_rows_without_following_external_urls() {
         let data = json!({"title":"List","nb_tracks":3,"tracks":{"next":"https://invalid.example/",
             "data":[{},{"title":"A","artist":{"name":"Artist"}}]}});
-        let (_, songs) = deezer(data, |offset| {
+        let (_, songs) = deezer(data, &mut Artwork::default(), |offset| {
             assert_eq!(offset, 2);
             Ok(json!({"data":[{"title":"B","artist":{"name":"Artist"}}]}))
         })

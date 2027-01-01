@@ -383,6 +383,21 @@ impl SoundCloud {
     }
 
     pub(crate) fn search_until(&self, query: &str, cancelled: &AtomicBool, limit: Option<Instant>) -> Result<Vec<oryva_core::client_track::Track>, String> {
+        self.search_rows(query, cancelled, limit).map(|rows| rows.into_iter()
+            .filter_map(|raw| serde_json::from_value::<SearchTrack>(raw).ok())
+            .filter_map(SearchTrack::into_client).take(20).collect())
+    }
+
+    pub(crate) fn import_search(&self, query: &str) -> Result<Vec<(oryva_core::client_track::Track, Option<String>)>, String> {
+        let rows = self.search_rows(query, &AtomicBool::new(false), None)?;
+        Ok(rows.into_iter().filter_map(|raw| {
+            let isrc = raw["publisher_metadata"]["isrc"].as_str().map(str::to_owned);
+            let track = serde_json::from_value::<SearchTrack>(raw).ok()?.into_client()?;
+            Some((track, isrc))
+        }).take(20).collect())
+    }
+
+    fn search_rows(&self, query: &str, cancelled: &AtomicBool, limit: Option<Instant>) -> Result<Vec<serde_json::Value>, String> {
         let deadline = (Instant::now() + RESOLVE_BUDGET).min(limit.unwrap_or_else(|| Instant::now() + RESOLVE_BUDGET));
         remaining(deadline, cancelled)?;
         let mut url = api_url(&format!("{API}/search/tracks")).ok_or("Invalid SoundCloud search URL")?;
@@ -390,8 +405,7 @@ impl SoundCloud {
         #[derive(Deserialize)]
         struct Results { collection: Vec<serde_json::Value> }
         let results: Results = self.catalog_json(url, deadline, cancelled)?;
-        Ok(results.collection.into_iter().filter_map(|raw| serde_json::from_value::<SearchTrack>(raw).ok())
-            .filter_map(SearchTrack::into_client).take(20).collect())
+        Ok(results.collection)
     }
 
     fn catalog_json<T: serde::de::DeserializeOwned>(&self, url: Url, deadline: Instant, cancelled: &AtomicBool) -> Result<T, String> {
@@ -498,7 +512,9 @@ impl SoundCloud {
         let mut tracks = Vec::new();
         let mut seen = std::collections::HashSet::new();
         loop {
-            if !seen.insert(next.clone()) { return Err("Repeated SoundCloud page".into()); }
+            if seen.len() >= 2048 || tracks.len() >= 100_000 || !seen.insert(next.clone()) {
+                return Err("Incomplete SoundCloud collection".into());
+            }
             let mut page = fetch(next)?;
             for item in page["collection"].as_array_mut().ok_or("Invalid SoundCloud likes")? {
                 if let Some(track) = item.get_mut("track").filter(|t| t.is_object()) {

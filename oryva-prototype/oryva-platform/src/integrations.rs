@@ -284,19 +284,16 @@ impl Access {
             "/users/{uid}/likes/tracks?if-modified-since-revision=0"
         ))?;
         let mut ids = Vec::new();
-        let mut seen = HashSet::new();
         for item in data["result"]["library"]["tracks"]
             .as_array()
             .ok_or("Invalid library")?
         {
-            if let Some(id) = numeric(&item["id"])
-                && seen.insert(id.clone())
-            {
+            if let Some(id) = numeric(&item["id"]) {
                 ids.push((id, numeric(&item["albumId"])));
             }
         }
         let mut tracks = Vec::new();
-        for batch in ids.chunks(100) {
+        for (page, batch) in ids.chunks(100).enumerate() {
             if cancelled() {
                 return Err("");
             }
@@ -322,7 +319,11 @@ impl Access {
                     songs.insert(id, song);
                 }
             }
-            tracks.extend(batch.iter().filter_map(|(id, _)| songs.remove(id)));
+            tracks.extend(batch.iter().enumerate().filter_map(|(i,(id, _))| {
+                let mut song = songs.get(id)?.clone();
+                song.position = Some(page*100+i);
+                Some(song)
+            }));
         }
         Ok((ids.len(), tracks))
     }

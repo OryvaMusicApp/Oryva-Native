@@ -85,6 +85,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
     let mut global_wait = None;
     let mut entrance_frame = None;
     let mut reveal_wait = None;
+    let mut remote_theme_checked = false;
     let mut popup_phase = 0;
     let timer = Timer::default();
     // Let the modal's 280 ms entrance settle before clicking fixed coordinates.
@@ -121,6 +122,23 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
         }
         match step {
             0 => {
+                if !remote_theme_checked && !app.get_reduced_motion() {
+                    remote_theme_checked = true;
+                    let original = state.borrow().desktop.player.preferences.theme_preset.clone();
+                    state.borrow_mut().desktop.player.preferences.theme_preset =
+                        if settings.get_theme() == 8 { "dark" } else { "light" }.into();
+                    crate::settings::apply_theme(&ui, &state, true);
+                    assert!(!shell.get_settings_open() && settings.get_revealing());
+                    assert!(settings.get_previous_theme().size().width > 0);
+                    assert!(settings.get_next_theme().size().width > 0);
+                    assert!((settings.get_reveal_x() - width / 2.).abs() < 1.);
+                    state.borrow_mut().desktop.player.preferences.theme_preset = original;
+                    return;
+                }
+                if remote_theme_checked {
+                    assert!(ui.get_theme_intermediate_frame(), "remote theme switched instantly");
+                    crate::settings::publish(&ui, &state.borrow().desktop.player.preferences);
+                }
                 ui.global::<crate::Language>().invoke_select(0);
                 click(window, 35.0, height - 40.0);
             }
@@ -380,9 +398,22 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 settings.invoke_set_theme(8);
                 assert!(ui.global::<crate::Theme>().get_light());
                 settings.invoke_set_theme(10);
-                assert!(!settings.invoke_set_custom_color("invalid".into()));
-                assert!(settings.invoke_set_custom_color("#1234ab".into()));
+                assert!(!settings.invoke_set_custom_color("invalid".into(), 0));
+                assert!(settings.invoke_set_custom_color("#1234ab".into(), 0));
                 assert_eq!(settings.get_custom_color(), "#1234AB");
+                let theme = ui.global::<crate::Theme>();
+                let neutral = theme.get_canvas();
+                assert!(settings.invoke_set_custom_color("#1234ab".into(), 100));
+                assert_ne!(neutral, theme.get_canvas());
+                assert!(!theme.get_switching());
+                crate::connection_issue(&ui, crate::NetworkIssue::Home);
+                ui.set_network_muted(true);
+                crate::connection_issue(&ui, crate::NetworkIssue::Updates);
+                crate::connection_restored(&ui, crate::NetworkIssue::Updates);
+                assert!(ui.get_network_muted());
+                crate::connection_restored(&ui, crate::NetworkIssue::Home);
+                assert!(!ui.get_network_muted());
+                assert_eq!(ui.get_network_issue(), crate::NetworkIssue::Idle);
                 settings.invoke_set_theme(2);
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 {
@@ -509,9 +540,9 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(settings.get_custom_color(), "#1234AB");
                 click(window, right - 94.0, top + 98.0);
                 // Select the second suggested color, then save the draft.
-                click(window, width / 2.0 - 108.0, height / 2.0 - 55.0);
+                click(window, width / 2.0 - 108.0, height / 2.0 - 84.0);
                 assert_eq!(settings.get_custom_color(), "#1234AB");
-                click(window, width / 2.0 + 145.0, height / 2.0 + 243.0);
+                click(window, width / 2.0 + 145.0, height / 2.0 + 272.0);
                 assert_eq!(settings.get_custom_color(), "#567DA4");
                 settings.invoke_search("язык".into());
             }
@@ -543,6 +574,7 @@ pub fn start_settings(ui: &MainWindow, state: Rc<RefCell<State>>, assets: std::p
                 assert_eq!(std::fs::read_to_string(locale_path).unwrap(), "en");
                 let restored = crate::desktop::Desktop::open(&assets, None, true, None, true).unwrap();
                 assert_eq!(restored.player.preferences.custom_color, "#567da4");
+                assert_eq!(restored.player.preferences.custom_tint, 100);
                 settings.invoke_search("Максимальный размер кэша".into());
                 assert_eq!(settings.get_page(), crate::SettingsPage::Storage);
                 assert_eq!(settings.get_storage_entries().row_count(), 1);
@@ -3356,6 +3388,12 @@ mod menu_tests {
         settings.set_mobile_detail(true);
         clock.settled_frame(&ui);
         let window = ui.window();
+        ui.global::<App>().set_mirroring(true);
+        clock.settled_frame(&ui);
+        click(window, 255., 283.);
+        assert_eq!(selected.get(), -1);
+        ui.global::<App>().set_mirroring(false);
+        clock.settled_frame(&ui);
         let touch = |phase, y| window.dispatch_event(WindowEvent::internal(InternalEvent::Touch {
             id: 0, position: LogicalPoint::new(252., y), phase,
             event_time: None, history: Default::default(),
@@ -4503,6 +4541,37 @@ mod menu_tests {
         if let Some(path) = std::env::var_os("ORYVA_RELEASE_PREVIEW") {
             image::save_buffer(path, frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
         }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn mobile_artist_radio_waits_for_the_selected_credit() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        let window = ui.window();
+        window.set_size(PhysicalSize::new(390, 1280));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_now_index(0);
+        app.set_now_artists("One, Two, Three, Four".into());
+        app.set_now_credits(slint::ModelRc::new(slint::VecModel::from(
+            ["One", "Two", "Three", "Four"].map(|title| crate::CollectionRow {
+                title: title.into(), ..Default::default()
+            }).to_vec()
+        )));
+        let selected = Rc::new(RefCell::new(String::new()));
+        app.on_artist_vibe({ let selected = selected.clone(); move |name| *selected.borrow_mut() = name.to_string() });
+        ui.show().unwrap();
+        app.set_fullscreen_player(true);
+        clock.settled_frame(&ui);
+        app.set_player_details(true);
+        clock.settled_frame(&ui);
+        click(window, 140., 650.);
+        clock.settled_frame(&ui);
+        assert!(selected.borrow().is_empty());
+        click(window, 140., 856.);
+        assert_eq!(&*selected.borrow(), "Four");
         ui.hide().unwrap();
     }
 

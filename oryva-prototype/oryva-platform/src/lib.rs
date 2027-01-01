@@ -17,6 +17,8 @@ pub mod updates;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
 pub mod provider_auth;
 pub mod audio_cache;
+pub mod audio_sources;
+pub mod subsonic;
 pub mod artwork_cache;
 pub mod audio_adapter;
 pub mod catalog;

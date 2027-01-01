@@ -17,31 +17,33 @@ use crate::{
 };
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android"))]
-fn update(ui: &MainWindow) {
+pub(super) fn update(ui: &MainWindow, background: bool) {
     let settings = ui.global::<Settings>();
     if settings.get_update_busy() { return; }
     let installed = settings.get_version().trim_start_matches('v').to_owned();
     #[cfg(target_os = "android")]
     if installed.split('.').count() != 3 {
-        settings.set_about_message("Preview builds use a separate Android package.".into());
+        if !background { settings.set_about_message("Updates are unavailable for this Android package.".into()); }
         return;
     }
     #[cfg(windows)]
     if oryva_platform::portable_data().is_some() {
-        settings.set_about_message("Use the portable ZIP and keep your data directory.".into());
+        if !background { settings.set_about_message("Use the portable ZIP and keep your data directory.".into()); }
         return;
     }
     let approved = settings.get_update_version().to_string();
     settings.set_update_busy(true);
     settings.set_up_to_date(false);
-    settings.set_about_message(if approved.is_empty() { "Checking for updates…" } else { "Downloading update…" }.into());
+    if !background {
+        settings.set_about_message("Checking for updates…".into());
+    }
     let weak = ui.as_weak();
     let worker = std::thread::Builder::new().name("oryva-update".into()).spawn(move || {
         let result = oryva_platform::updates::check(&installed).and_then(|offer| {
             let Some(offer) = offer else { return Ok((None, false)); };
-            if approved != offer.version { return Ok((Some(offer), false)); }
             let dir = crate::desktop::profile_dir().map_err(|_| "missing profile")?.join("updates");
             let path = offer.download(dir)?;
+            if background || approved != offer.version { return Ok((Some(offer), false)); }
             #[cfg(target_os = "windows")]
             std::process::Command::new(&path).spawn()?;
             #[cfg(target_os = "macos")]
@@ -63,6 +65,13 @@ fn update(ui: &MainWindow) {
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let settings = ui.global::<Settings>();
             settings.set_update_busy(false);
+            match &result {
+                Err(error) if oryva_platform::updates::connection_failed(error.as_ref()) =>
+                    crate::connection_issue(&ui, crate::NetworkIssue::Updates),
+                Ok(_) => crate::connection_restored(&ui, crate::NetworkIssue::Updates),
+                _ => {}
+            }
+            if background && result.is_err() { return; }
             settings.set_update_version("".into());
             let message = match result {
                 Err(_) => "Could not check or install the update. Please retry.",
@@ -71,7 +80,6 @@ fn update(ui: &MainWindow) {
                     ""
                 }
                 Ok((Some(offer), false)) => {
-                    settings.set_update_size(format!("{:.1} MB", offer.size_bytes() as f64 / 1_000_000.).into());
                     settings.set_update_version(offer.version.into());
                     ""
                 }
@@ -84,7 +92,7 @@ fn update(ui: &MainWindow) {
     });
     if worker.is_err() {
         settings.set_update_busy(false);
-        settings.set_about_message("Could not start the update check.".into());
+        if !background { settings.set_about_message("Could not start the update check.".into()); }
     }
 }
 
@@ -1050,7 +1058,8 @@ const AUDIO_SEARCH: &str = include_str!("../assets/audio-settings-search.tsv");
 pub(super) const QUALITY_MODES: [AudioQuality; 3] = [AudioQuality::High, AudioQuality::Standard, AudioQuality::Low];
 
 fn quality_matches(query: &str) -> bool {
-    query.is_empty() || ["Preferred default quality", "Download quality", "Maximum available", "Standard Quality", "Data saver"]
+    query.is_empty() || ["Preferred default quality", "Download quality", "Maximum available", "Standard Quality", "Data saver",
+        "Audio sources", "OpenSubsonic", "Navidrome", "Audius", "Find matching recordings when the original is unavailable"]
         .iter().any(|label| crate::locale::matches(label, query))
 }
 
@@ -1325,31 +1334,60 @@ fn theme_frame(ui: &MainWindow) -> slint::Image {
 }
 
 fn change_theme(ui: &MainWindow, state: &Rc<RefCell<State>>, preset: Option<&str>, color: Option<String>) {
-    let settings = ui.global::<Settings>();
-    let animate = ui.global::<crate::Shell>().get_settings_open() && !ui.global::<App>().get_reduced_motion()
-        && !ui.global::<crate::Auth>().get_locked() && (preset.is_some() || settings.get_theme() == 10);
-    settings.set_revealing(false);
-    if animate {
-        settings.set_previous_canvas(ui.global::<Theme>().get_canvas());
-        settings.set_previous_theme(theme_frame(ui));
-    }
     {
         let mut state = state.borrow_mut();
         let prefs = &mut state.desktop.player.preferences;
         if let Some(id) = preset { prefs.theme_preset = id.into(); }
         if let Some(color) = color { prefs.custom_color = color; }
         prefs.theme_version = oryva_platform::connect::now().max(prefs.theme_version.saturating_add(1));
-        publish(ui, prefs);
-        state.save_playback_preferences(ui);
     }
+    apply_theme(ui, state, false);
+}
+
+pub(super) fn apply_theme(ui: &MainWindow, state: &Rc<RefCell<State>>, remote: bool) {
+    let settings = ui.global::<Settings>();
+    let animate = !ui.global::<App>().get_reduced_motion() && !ui.global::<crate::Auth>().get_locked() && {
+        let state = state.borrow();
+        let prefs = &state.desktop.player.preferences;
+        settings.get_theme() != displayed_theme(prefs) || (settings.get_theme() == 10
+            && (!settings.get_custom_color().eq_ignore_ascii_case(&prefs.custom_color)
+                || ui.global::<Theme>().get_custom_tint() != i32::from(prefs.custom_tint)))
+    };
+    // Snapshot rendering calls back into the cover cache and needs the state borrow released.
+    if animate {
+        ui.invoke_finish_theme();
+        settings.set_previous_canvas(ui.global::<Theme>().get_canvas());
+        settings.set_previous_theme(theme_frame(ui));
+        if remote {
+            let size = ui.window().size();
+            settings.set_reveal_x(size.width as f32 / ui.window().scale_factor() / 2.);
+            settings.set_reveal_y(size.height as f32 / ui.window().scale_factor() / 2.);
+        }
+    }
+    // Capture the destination palette without the first frame of hover color animations.
+    ui.global::<Theme>().set_switching(true);
+    publish(ui, &state.borrow().desktop.player.preferences);
+    state.borrow_mut().save_playback_preferences(ui);
     if animate {
         settings.set_next_theme(theme_frame(ui));
         settings.set_revealing(true);
     }
+    ui.global::<Theme>().set_switching(false);
+}
+
+fn displayed_theme(prefs: &Preferences) -> i32 {
+    theme_index(match prefs.theme_preset.as_str() {
+        "liquid-glass" => "dark",
+        preset => preset,
+    }).unwrap_or(0)
 }
 
 pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
     let settings = ui.global::<Settings>();
+    settings.set_audio_alternatives(prefs.audio_alternatives);
+    settings.set_audio_audius(prefs.audio_audius);
+    settings.set_audio_element(prefs.audio_element);
+    settings.set_audio_server_first(prefs.audio_server_first);
     integration_rows(&settings, prefs, &settings.get_query().trim().to_lowercase());
     publish_overlay_binding(&settings, prefs);
     settings.set_autoplay(prefs.autoplay_similar);
@@ -1382,11 +1420,9 @@ pub(super) fn publish(ui: &MainWindow, prefs: &Preferences) {
         _ => 5,
     });
     settings.set_volume_repeats(prefs.volume_shortcut_repeats);
-    let theme = theme_index(match prefs.theme_preset.as_str() {
-        "liquid-glass" => "dark",
-        preset => preset,
-    }).unwrap_or(0);
+    let theme = displayed_theme(prefs);
     ui.global::<Theme>().set_preset(theme);
+    ui.global::<Theme>().set_custom_tint(i32::from(prefs.custom_tint.min(100)));
     let color = parse_color(&prefs.custom_color).unwrap_or(0x9288ad);
     ui.global::<Theme>()
         .set_custom_seed(slint::Color::from_rgb_u8(
@@ -1619,6 +1655,7 @@ fn start_storage_job(
     }
     let settings = ui.global::<Settings>();
     let cache = state.desktop.audio_cache.clone();
+    if matches!(action, StorageAction::Clear) { state.desktop.invalidate_alternatives(); }
     let downloads = state.desktop.downloads.clone();
     if !matches!(action, StorageAction::Refresh) && cache.is_none() {
         return;
@@ -1962,6 +1999,55 @@ fn install_tray_help(ui: &MainWindow) {
 
 pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     let options = ui.global::<Settings>();
+    options.on_audio_source_change({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |which, enabled| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            let prefs = &mut state.desktop.player.preferences;
+            match which {
+                0 => prefs.audio_alternatives = enabled,
+                1 => prefs.audio_audius = enabled,
+                2 => prefs.audio_element = enabled,
+                3 => prefs.audio_server_first = enabled,
+                _ => return,
+            }
+            publish(&ui, prefs);
+            state.desktop.invalidate_alternatives();
+            state.save_playback_preferences(&ui);
+        }
+    });
+    options.on_music_server_login({
+        let weak = ui.as_weak();
+        let state = state.clone();
+        move |address, key| {
+            let Some(ui) = weak.upgrade() else { return };
+            let settings = ui.global::<Settings>();
+            if settings.get_music_server_busy() { return; }
+            let state = state.borrow();
+            let Some(owner) = state.desktop.account_owner().map(str::to_owned) else {
+                settings.set_music_server_error("Not signed in".into());
+                return;
+            };
+            let Some(server) = state.desktop.music_server() else { return };
+            let address = address.to_string();
+            let key = zeroize::Zeroizing::new(key.to_string());
+            settings.set_music_server_busy(true);
+            settings.set_music_server_error("".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let result = server.configure(&owner, &address, &key);
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if !server.belongs_to(&owner) { return; }
+                    let settings = ui.global::<Settings>();
+                    settings.set_music_server_busy(false);
+                    settings.set_music_server_connected(server.connected());
+                    if result.is_err() { settings.set_music_server_error("Couldn’t complete this step. Try again.".into()); }
+                });
+            });
+        }
+    });
     if let Some(element) = state.borrow().catalog.as_ref().map(|c| c.element.clone()) {
         let weak = ui.as_weak();
         options.on_element_login(move |email, secret| {
@@ -1991,7 +2077,11 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     settings.set_element_busy(false);
                     settings.set_element_connected(element.connected());
                     settings.set_element_verify(matches!(result, Ok(false)));
-                    if result.is_err() {settings.set_element_error("Couldn’t complete this step. Try again.".into());}
+                    if let Err(error) = result {
+                        settings.set_element_error(if error == "Check your system keyring." {
+                            error.into()
+                        } else { "Couldn’t complete this step. Try again.".into() });
+                    }
                 });
             });
         });
@@ -2147,7 +2237,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                     6 => "https://oryva.ink/privacy/",
                     4 => {
                         if let Some(ui) = weak.upgrade() {
-                            update(&ui);
+                            update(&ui, false);
                         }
                         return;
                     }
@@ -2176,6 +2266,10 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 settings.set_title(title.into());
                 settings.set_description(description.into());
                 settings.set_page(page);
+                if page == SettingsPage::Audio && let Ok(state) = state.try_borrow() {
+                    settings.set_music_server_connected(state.desktop.music_server().is_some_and(|s| s.connected()));
+                    settings.set_music_server_error("".into());
+                }
                 if page == SettingsPage::Element && let Ok(state) = state.try_borrow() {
                     settings.set_element_connected(state.catalog.as_ref().is_some_and(|c| c.element.connected()));
                 }
@@ -2467,7 +2561,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
     settings.on_set_custom_color({
         let weak = ui.as_weak();
         let state = state.clone();
-        move |value| {
+        move |value, tint| {
             let Some(ui) = weak.upgrade() else {
                 return false;
             };
@@ -2475,8 +2569,20 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) {
                 return false;
             };
             let color = format!("#{color:06x}");
-            if state.borrow().desktop.player.preferences.custom_color == color { return true; }
-            change_theme(&ui, &state, None, Some(color));
+            let tint = tint.clamp(0, 100) as u8;
+            let color_changed = {
+                let mut state = state.borrow_mut();
+                let prefs = &mut state.desktop.player.preferences;
+                let changed = prefs.custom_color != color;
+                if !changed && prefs.custom_tint == tint { return true; }
+                prefs.custom_tint = tint;
+                changed
+            };
+            if color_changed {
+                change_theme(&ui, &state, None, Some(color));
+            } else {
+                apply_theme(&ui, &state, false);
+            }
             true
         }
     });

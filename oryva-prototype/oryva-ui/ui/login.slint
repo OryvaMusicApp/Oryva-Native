@@ -108,7 +108,7 @@ export component AccountButton inherits Rectangle {
     opacity: root.enabled ? 1 : 0.6;
     background: root.link ? transparent : Shell.settings-open ? (primary ? (hit.has-hover ? #e4e4e7 : white) : (hit.has-hover ? #39393b : #2c2c2e)) : root.verification ? (primary ? (hit.has-hover ? white : #f4f4f5) : (hit.has-hover ? #3a3a40 : #303035)) :
         primary ? (hit.has-hover ? #e4e4e7 : #d9d9dd) : root.tab ? (hit.has-hover ? #242426 : #19191a) : (hit.has-hover ? #333335 : #29292b);
-    animate background, border-color { duration: 150ms; }
+    animate background, border-color { duration: Theme.switching ? 0ms : 150ms; }
     accessible-role: button;
     accessible-label: root.description;
     accessible-enabled: root.enabled;
@@ -165,7 +165,7 @@ export component LoginField inherits Rectangle {
     border-width: Shell.settings-open ? (root.invalid ? 1px : 0px) : (verification ? editor.has-focus : root.invalid) ? 2px : 1px;
     border-color: Shell.settings-open ? (Theme.light ? #b42330 : #ff6868)
         : verification ? (editor.has-focus ? white : #71717a) : root.invalid ? #ff2020 : editor.has-focus ? #ffffff36 : #ffffff26;
-    animate border-color { duration: 150ms; }
+    animate border-color { duration: Theme.switching ? 0ms : 150ms; }
     Text {
         x: 0px; y: root.verification ? -29px : -24px; height: root.verification ? 21px : 18px; text: root.label;
         color: Shell.settings-open ? Theme.foreground : root.verification ? #f4f4f5 : #ffffffbf;
@@ -298,6 +298,9 @@ export component LoginScreen inherits Rectangle {
             Auth.code = "";
             Auth.step = AuthStep.Profile;
         }
+    }
+    public function retry-login() {
+        if root.signing-in { root.submit(); }
     }
     function submit() {
         if root.ready {

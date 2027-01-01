@@ -205,10 +205,15 @@ final class PlaybackControls extends MediaSession.Callback {
 
     int takeShortcut() { return ShortcutActivity.pending.getAndSet(-1); }
 
-    void alert(String heading, String body, boolean release) {
+    String takeRelease() { return ReleaseActivity.pending.getAndSet(""); }
+
+    void alert(String heading, String body, String release, boolean follower) {
         if (!notifications.areNotificationsEnabled()) return;
-        notifications.notify(release ? 1003 : 1002, new Notification.Builder(context, "news")
-            .setSmallIcon(icon).setContentIntent(open).setAutoCancel(true)
+        PendingIntent target = release.isEmpty() ? open : PendingIntent.getActivity(context, 1003,
+            new Intent(context, ReleaseActivity.class).putExtra("release", release),
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        notifications.notify(follower ? 1004 : release.isEmpty() ? 1002 : 1003, new Notification.Builder(context, "news")
+            .setSmallIcon(icon).setContentIntent(target).setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentTitle(heading).setContentText(body)
             .setStyle(new Notification.BigTextStyle().bigText(body)).build());
@@ -302,7 +307,9 @@ final class PlaybackControls extends MediaSession.Callback {
     }
 
     synchronized void clear() {
+        ReleaseActivity.pending.set("");
         notifications.cancel(1003);
+        notifications.cancel(1004);
         clearPlayback();
     }
 

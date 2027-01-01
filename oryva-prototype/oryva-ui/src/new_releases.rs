@@ -83,6 +83,12 @@ fn artists<'a>(tracks: impl Iterator<Item = &'a Track>) -> Vec<Artist> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Release { item: ArtistRelease, artist: String, date: String, cover: String }
+
+#[cfg(any(target_os = "android", test))]
+fn notified_release(payload: &str, owner: &str) -> Option<Release> {
+    let (recipient, release): (String, Release) = serde_json::from_str(payload).ok()?;
+    (recipient == owner && valid_id(&release.item.id)).then_some(release)
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry { checked: u64, releases: Vec<Release> }
 type Cache = HashMap<String, Entry>;
@@ -161,7 +167,8 @@ impl Drop for Work { fn drop(&mut self) { self.cancel.store(true, Ordering::Rela
 #[derive(Default)]
 pub(crate) struct Controller {
     #[cfg(target_os = "android")]
-    pending_alert: Option<String>,
+    pending_alert: Option<Release>,
+    highlighted: Option<Release>,
     cache: Cache,
     keys: HashSet<String>,
     last_scan: Option<Instant>,
@@ -236,20 +243,22 @@ fn open(ui: &MainWindow, state: &mut State, index: i32) {
     if app.get_page() != 0 { return; }
     let Ok(index) = usize::try_from(index) else { return };
     let Some(target) = app.get_release_targets().row_data(index) else { return };
+    let candidate = state.releases.candidates.get(target.id.as_str()).copied();
+    open_target(ui, state, target, candidate, index as i32);
+}
+
+fn open_target(ui: &MainWindow, state: &mut State, target: CollectionRow, candidate: Option<Candidate>, index: i32) {
+    let app = ui.global::<App>();
     state.releases.opening = None;
     app.set_single_opening(Default::default());
     app.set_release_open_error("".into());
     app.set_release_opening(-1);
-    let Some(candidate) = state.releases.candidates.get(target.id.as_str()).copied() else {
-        crate::collections::open_home_release(ui, state, target);
-        return;
-    };
-    if !candidate.try_play() {
+    if !candidate.is_some_and(Candidate::try_play) {
         crate::collections::open_home_release(ui, state, target);
         return;
     }
     start_open(state, target, None);
-    app.set_release_opening(index as i32);
+    app.set_release_opening(index);
 }
 
 pub(crate) fn start_open(state: &mut State, target: CollectionRow, artist: Option<slint::SharedString>) {
@@ -389,10 +398,19 @@ fn start(catalog: Catalog, queue: Vec<Artist>, today: u64) -> Work {
     Work { receiver: rx, cancel, total, done: 0, errors: 0 }
 }
 
+fn release_target(release: &Release, index: i32, cover_slot: i32) -> CollectionRow {
+    CollectionRow { kind: crate::collections::ALBUM, id: release.item.id.as_str().into(),
+        title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
+        cover_slot, cover_url: release.cover.as_str().into(), position: index, ..Default::default() }
+}
+
 fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, today: u64) {
     let mut releases: Vec<_> = controller.cache.iter().filter(|(key, _)| controller.keys.contains(*key))
         .flat_map(|(_, entry)| &entry.releases).filter(|release| in_week(&release.date, today)).collect();
     releases.sort_by(|a,b| b.date.cmp(&a.date).then(a.item.id.cmp(&b.item.id)).then(a.artist.cmp(&b.artist)));
+    if let Some(release) = controller.highlighted.as_ref().filter(|r| in_week(&r.date, today)) {
+        releases.insert(0, release);
+    }
     let mut seen = HashSet::new();
     releases.retain(|release| seen.insert(release.item.id.clone()));
     let mut cards = Vec::new();
@@ -408,9 +426,7 @@ fn publish(ui: &MainWindow, state: &mut State, controller: &mut Controller, toda
             metadata: release.date.as_str().into(),
             play_count: Default::default(),
             cover_slot, explicit: release.item.explicit.unwrap_or(false), index });
-        targets.push(CollectionRow { kind: crate::collections::ALBUM, id: release.item.id.as_str().into(),
-            title: release.item.title.as_str().into(), subtitle: release.artist.as_str().into(),
-            cover_slot, cover_url: release.cover.as_str().into(), position: index, ..Default::default() });
+        targets.push(release_target(release, index, cover_slot));
     }
     let app = ui.global::<App>();
     app.set_release_model(ModelRc::new(VecModel::from(cards)));
@@ -494,7 +510,7 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
                                     })
                                 {
                                     // Never notify for the initial library import.
-                                    controller.pending_alert = Some(format!("{} — {}", release.artist, release.item.title));
+                                    controller.pending_alert = Some(release.clone());
                                 }
                                 let mut items: HashMap<_,_> = controller.cache.remove(&key).into_iter()
                                     .flat_map(|entry| entry.releases).filter(|release| in_week(&release.date, today))
@@ -524,12 +540,33 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
         controller.work = None;
         if let Some(owner) = controller.owner.as_deref() { save_cache(owner, &controller.cache); }
         #[cfg(target_os = "android")]
-        if let Some(body) = controller.pending_alert.take() {
+        if let Some(release) = controller.pending_alert.take()
+            && let Some(owner) = controller.owner.as_deref()
+            && in_week(&release.date, today)
+            && let Ok(payload) = serde_json::to_string(&(owner, &release))
+            && payload.len() <= 16 * 1024 {
             let language = ui.global::<crate::Language>().get_selected() as usize;
-            crate::android_media::alert(crate::locale::lookup(language, "New releases"), &body, true);
+            let body = format!("{} — {}", release.artist, release.item.title);
+            crate::android_media::alert(crate::locale::lookup(language, "New releases"), &body,
+                crate::android_media::Alert::Release(&payload));
+            controller.highlighted = Some(release);
         }
         dirty = true;
     }
+    #[cfg(target_os = "android")]
+    let tapped = if !ui.get_loading() && let Some(owner) = controller.owner.as_deref()
+        && let Some(payload) = crate::android_media::take_release()
+        && let Some(release) = notified_release(&payload, owner) {
+        state.desktop.player.fullscreen = false;
+        ui.global::<crate::Shell>().set_queue_open(false);
+        app.invoke_nav(0);
+        controller.opening = None;
+        if in_week(&release.date, today) {
+            controller.highlighted = Some(release.clone());
+            dirty = true;
+        }
+        Some(release)
+    } else { None };
     if dirty { publish(ui, state, &mut controller, today); }
     app.set_release_loading(controller.work.is_some());
     let status = if controller.work.is_some() { "Finding new releases from liked artists…" }
@@ -537,11 +574,30 @@ pub(crate) fn poll(ui: &MainWindow, state: &mut State) {
         else { "" };
     if app.get_release_status().as_str() != status { app.set_release_status(status.into()); }
     state.releases = controller;
+    #[cfg(target_os = "android")]
+    if let Some(release) = tapped {
+        let index = app.get_release_targets().iter().position(|row| row.id.as_str() == release.item.id)
+            .map_or(-1, |i| i as i32);
+        let target = release_target(&release, index, state.register_cover(&release.cover));
+        open_target(ui, state, target, Some(Candidate::from_release(&release.item)), index);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_preserves_release_identity_and_rejects_another_account() {
+        let payload = serde_json::json!(["owner", {
+            "item":{"id":"single-id","title":"Song","trackCount":1},
+            "artist":"Artist","date":"2027-01-01","cover":""
+        }]).to_string();
+        assert!(notified_release(&payload, "other").is_none());
+        assert!(notified_release("invalid", "owner").is_none());
+        let release = notified_release(&payload, "owner").unwrap();
+        assert_eq!(release_target(&release, 0, 0).id.as_str(), "single-id");
+        assert!(single_candidate(&release.item));
+    }
     #[test]
     fn exact_dates_accept_leap_day_and_cross_year_week() {
         assert!(exact_day("2024-02-29").is_some());

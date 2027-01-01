@@ -41,6 +41,8 @@ export global Settings {
     in property <[ImportPreview]> import-preview;
     in property <[int]> import-artwork;
     in property <int> import-total;
+    in property <int> import-missing;
+    callback retry-missing();
     in property <int> import-selected;
     in property <string> import-title;
     in property <bool> import-single;
@@ -94,6 +96,15 @@ export global Settings {
     in property <string> shortcut-message;
     in property <bool> macos;
     in property <bool> show-quality;
+    in property <bool> audio-alternatives;
+    in property <bool> audio-audius;
+    in property <bool> audio-element;
+    in property <bool> audio-server-first;
+    in property <bool> music-server-connected;
+    in property <bool> music-server-busy;
+    in property <string> music-server-error;
+    callback audio-source-change(int, bool);
+    callback music-server-login(string, string);
     in property <int> quality;
     in property <int> download-quality;
     callback set-quality(bool, int);
@@ -115,9 +126,8 @@ export global Settings {
     in property <string> about-message;
     in property <bool> update-busy;
     in property <string> update-version;
-    in property <string> update-size;
     in property <bool> up-to-date;
-    out property <string> update-label: update-version != "" ? "v" + update-version + " · " + update-size
+    out property <string> update-label: update-version != "" ? Language.t("Install") + " v" + update-version
         : up-to-date ? Language.t("Oryva is up to date.") : Language.t("Check for updates");
     in property <bool> autoplay;
     in property <bool> resume;
@@ -280,7 +290,7 @@ export global Settings {
     callback run-diagnostics();
     callback open-diagnostics-folder();
     callback set-theme(int);
-    callback set-custom-color(string) -> bool;
+    callback set-custom-color(string, int) -> bool;
     pure callback parse-theme-color(string) -> color;
     pure callback format-theme-color(color) -> string;
     callback set-overlay-position(int);
@@ -335,7 +345,7 @@ export component SettingButton inherits Rectangle {
     border-width: keys.has-focus && !root.mouse-focused ? 1px : 0px;
     border-color: Theme.tertiary;
     background: root.selected && root.draw-selection ? Theme.ink.transparentize(0.88) : transparent;
-    animate background { duration: 200ms; easing: ease-out; }
+    animate background { duration: Theme.switching ? 0ms : 200ms; easing: ease-out; }
     opacity: root.enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: root.description;
@@ -880,9 +890,13 @@ component ImportAccount inherits Rectangle {
             }
             if !root.element && root.own-import && Settings.import-ready: HorizontalLayout {
                 spacing: 8px; alignment: end;
+                if Settings.import-missing > 0 && !Settings.import-retry: AccountButton {
+                    height: 34px; label: Language.t("Retry missing"); clicked => { Settings.retry-missing(); }
+                }
                 AccountButton { width: 94px; height: 34px; label: Language.t("Cancel"); clicked => { Settings.cancel-import(); } }
                 AccountButton {
                     primary: true; width: 100px; height: 34px; label: Language.t(Settings.import-retry ? "Retry" : "Import");
+                    enabled: Settings.import-retry || Settings.import-selected > 0;
                     clicked => { Settings.confirm-import(); }
                 }
             }
@@ -1570,6 +1584,63 @@ component DownloadSettings inherits VerticalLayout {
     }
 }
 
+component AudioSources inherits SettingCard {
+    SettingRow {
+        title: Language.t("Audio sources");
+        description: Language.t("Find matching recordings when the original is unavailable");
+        SettingSwitch {
+            label: Language.t("Audio sources"); checked: Settings.audio-alternatives;
+            toggled(on) => { Settings.audio-source-change(0, on); }
+        }
+    }
+    if Settings.audio-alternatives: SettingRow {
+        title: "Audius";
+        SettingSwitch {
+            label: "Audius"; checked: Settings.audio-audius;
+            toggled(on) => { Settings.audio-source-change(1, on); }
+        }
+    }
+    if Settings.audio-alternatives: SettingRow {
+        title: "Element";
+        SettingSwitch {
+            label: "Element"; checked: Settings.audio-element;
+            toggled(on) => { Settings.audio-source-change(2, on); }
+        }
+    }
+    SettingRow {
+        title: "OpenSubsonic · Navidrome";
+        description: Settings.music-server-connected ? Language.t("Connected") : Language.t("Not signed in");
+        if Settings.music-server-connected: AccountButton {
+            height: 34px; label: Language.t("Sign out"); enabled: !Settings.music-server-busy;
+            clicked => { Settings.music-server-login("", ""); }
+        }
+    }
+    if Settings.audio-alternatives && Settings.music-server-connected: SettingRow {
+        title: Language.t("Try my server first for alternatives");
+        SettingSwitch {
+            label: Language.t("Try my server first for alternatives"); checked: Settings.audio-server-first;
+            toggled(on) => { Settings.audio-source-change(3, on); }
+        }
+    }
+    if !Settings.music-server-connected: VerticalLayout {
+        padding-left: 16px; padding-right: 16px; padding-bottom: 12px; spacing: 8px;
+        host := LoginField {
+            label: "OpenSubsonic · HTTPS"; placeholder: "https://music.example.org";
+            enabled: !Settings.music-server-busy; accepted => { token.activate(); }
+        }
+        token := LoginField {
+            label: Language.t("API key"); secret: true; enabled: !Settings.music-server-busy;
+            accepted => { if connect.enabled { connect.clicked(); } }
+        }
+        connect := AccountButton {
+            label: Language.t("Sign in"); height: 36px; primary: true;
+            enabled: !Settings.music-server-busy && host.text != "" && token.text != "";
+            clicked => { Settings.music-server-login(host.text, token.text); token.text = ""; token.conceal(); }
+        }
+    }
+    if Settings.music-server-error != "": SettingRow { title: Language.t(Settings.music-server-error); }
+}
+
 component QualitySelect inherits Rectangle {
     in property <bool> download;
     out property <string> label: Language.t(download ? "Download quality" : "Preferred default quality");
@@ -1811,7 +1882,7 @@ component ThemeColorPicker inherits Rectangle {
     }
     function sync-hex() { hex.text = Settings.format-theme-color(root.preview); }
     function save() {
-        if Settings.set-custom-color(hex.text) { root.dismiss(); }
+        if Settings.set-custom-color(hex.text, round(tint.value)) { root.dismiss(); }
     }
     init => { hex.text = Settings.custom-color; root.sync-sliders(); hex.focus(); }
     background: Theme.surface; border-radius: 12px;
@@ -1826,7 +1897,7 @@ component ThemeColorPicker inherits Rectangle {
             padding: 21px; spacing: 20px;
             Text { text: Language.t("Theme color"); color: Theme.foreground; font-size: 20px; font-weight: 600; }
             Rectangle {
-                height: 78px; border-radius: 14px; background: root.preview.mix(#111216, 0.08);
+                height: 78px; border-radius: 14px; background: root.preview.mix(#111216, tint.value * 0.002);
                 border-width: 1px; border-color: root.outline;
                 Rectangle { x: 13px; width: 36px; height: 36px; border-radius: 12px; background: root.accent; }
                 Rectangle {
@@ -1865,6 +1936,11 @@ component ThemeColorPicker inherits Rectangle {
                     label: Language.t("Brightness");
                     gradient: @linear-gradient(90deg, black, Colors.hsv(hue.value, saturation.value / 100, 1));
                     changed => { root.sync-hex(); }
+                }
+                tint := ColorScale {
+                    label: Language.t("Background tint");
+                    value: Theme.custom-tint;
+                    gradient: @linear-gradient(90deg, #111216, root.preview.mix(#111216, 0.2));
                 }
             }
             HorizontalLayout {
@@ -2609,7 +2685,7 @@ component ShortcutCard inherits Rectangle {
     height: stacked && show-badge ? 82px : 59px;
     border-radius: 12px;
     background: hit.has-hover || recording ? Theme.accent.with-alpha(0.13) : Theme.ink.transparentize(0.94);
-    animate background { duration: 180ms; easing: ease-out; }
+    animate background { duration: Theme.switching ? 0ms : 180ms; easing: ease-out; }
     border-width: 1px;
     border-color: keys.has-focus || recording ? Theme.accent : hit.has-hover ? Theme.accent.with-alpha(0.45) : Theme.ink.with-alpha(0.05);
     accessible-role: button;
@@ -2621,7 +2697,7 @@ component ShortcutCard inherits Rectangle {
         x: 12px; y: root.stacked ? 7px : (parent.height - self.height) / 2;
         width: 18px; height: 18px; source: root.icon;
         colorize: hit.has-hover ? Theme.accent : Theme.secondary;
-        animate colorize { duration: 180ms; easing: ease-out; }
+        animate colorize { duration: Theme.switching ? 0ms : 180ms; easing: ease-out; }
     }
     VerticalLayout {
         x: 39px; y: root.stacked ? 6px : 0px;
@@ -2853,8 +2929,8 @@ export component SettingsDialog inherits Rectangle {
             Rectangle {
                 x: 13px; y: search-bar.y + search-bar.height + 8px;
                 clip: true;
-                width: parent.width - 24px; height: parent.height - self.y - 1px;
-            ScrollHint {
+                width: parent.width - 24px + nav-scroll.width; height: parent.height - self.y - 1px;
+            nav-scroll := ScrollHint {
                 z: 1; x: parent.width - self.width; height: nav.height;
                 content: nav.content-height; offset <=> nav.content-y;
             }
@@ -2862,7 +2938,7 @@ export component SettingsDialog inherits Rectangle {
                 changed content-y => {
                     if Settings.profile-scroll { Settings.profile-nav-offset = self.content-y; }
                 }
-                width: parent.width; height: parent.height;
+                x: 0px; width: parent.width - nav-scroll.width; height: parent.height;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
@@ -2979,7 +3055,7 @@ export component SettingsDialog inherits Rectangle {
                 page-viewport := Rectangle {
                     vertical-stretch: 1;
                     ScrollHint {
-                        z: 1; x: parent.width - self.width; height: body.height;
+                        z: 1; x: parent.width + 4px; height: body.height;
                         content: body.content-height; offset <=> body.content-y;
                     }
                     body := ScrollView {
@@ -3197,6 +3273,7 @@ export component SettingsDialog inherits Rectangle {
                                 }
                             }
                         }
+                        if Settings.page == SettingsPage.Audio && Settings.show-quality: AudioSources {}
                         if Settings.page == SettingsPage.Audio && Settings.audio-entries.length > 0: AudioControls {}
                         if Settings.page == SettingsPage.Storage && Settings.query == "": UsageSummary {}
                         if Settings.page == SettingsPage.Storage && Settings.storage-entries.length > 0 && Settings.storage-entries[0].id == SettingId.LocalFiles: DownloadSettings {
@@ -3660,14 +3737,14 @@ export component SettingsDialog inherits Rectangle {
 
     color-dialog := PopupWindow {
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
-        width: min(410px, root.width - 16px); height: min(564px, max(1px, root.height - 16px));
+        width: min(410px, root.width - 16px); height: min(622px, max(1px, root.height - 16px));
         close-policy: close-on-click-outside;
         Flickable {
             mouse-drag-pan-enabled: Shell.mobile;
             content-width: self.width; content-height: picker.height;
             picker := ThemeColorPicker {
                 x: 0px; y: 0px; width: color-dialog.width;
-                height: Shell.mobile ? max(564px, self.preferred-height) : 564px;
+                height: Shell.mobile ? max(622px, self.preferred-height) : 622px;
                 dismiss => { color-dialog.close(); scope.focus(); }
             }
         }

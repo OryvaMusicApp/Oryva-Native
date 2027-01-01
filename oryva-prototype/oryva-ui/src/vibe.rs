@@ -614,6 +614,7 @@ impl VibeRenderer {
         }
         // The CSS mask applies to each of the three canvases before they are
         // composited. Fading the already-composited image makes a visible band.
+        smooth_strands(&mut self.pixmap, &mut self.stroke_mask);
         mask_bottom(&mut self.pixmap);
         // Soft textures have the same size and individually applied masks.
         // Reuse the scratch buffer; it remains untouched on silk-only frames.
@@ -968,6 +969,30 @@ fn conic_angles(width: u32, height: u32, scale: f32, cx: f32, cy: f32) -> Vec<u1
         }
     }
     result
+}
+
+
+// Soften single-pixel steps after overlapping strands have been composited.
+// The stroke mask is disposable here; filter premultiplied RGBA together.
+fn smooth_strands(layer: &mut Pixmap, scratch: &mut Pixmap) {
+    let stride = layer.width() as usize * 4;
+    if stride < 12 || layer.height() < 3 { return; }
+    let src = layer.data();
+    let dst = scratch.data_mut();
+    dst[..stride].copy_from_slice(&src[..stride]);
+    let last = src.len() - stride;
+    dst[last..].copy_from_slice(&src[last..]);
+    for row in (stride..last).step_by(stride) {
+        let end = row + stride;
+        dst[row..row+4].copy_from_slice(&src[row..row+4]);
+        dst[end-4..end].copy_from_slice(&src[end-4..end]);
+        for i in row+4..end-4 {
+            let neighbors = src[i-4] as u16 + src[i+4] as u16
+                + src[i-stride] as u16 + src[i+stride] as u16;
+            dst[i] = ((6 * src[i] as u16 + neighbors + 5) / 10) as u8;
+        }
+    }
+    std::mem::swap(layer, scratch);
 }
 
 /// CSS mask-image: linear-gradient(black 72%, transparent 100%).
@@ -1355,6 +1380,22 @@ mod tests {
         assert!(matches!(layered.render_live(false).soft, SoftUpdate::Replace(_)));
         layered.set_mode(VibeRenderMode::Retimed);
         assert!(matches!(layered.render_live(true).soft, SoftUpdate::Clear));
+    }
+
+    #[test]
+    fn strand_smoothing_preserves_thin_line_brightness_and_alpha() {
+        let mut layer = Pixmap::new(5, 5).unwrap();
+        let mut scratch = Pixmap::new(5, 5).unwrap();
+        scratch.fill(Color::WHITE);
+        for row in layer.data_mut().chunks_exact_mut(20) {
+            row[8..12].copy_from_slice(&[50, 100, 150, 200]);
+        }
+        smooth_strands(&mut layer, &mut scratch);
+        let row = &layer.data()[40..60];
+        assert_eq!(&row[8..12], &[40, 80, 120, 160]);
+        assert_eq!(&row[4..8], &[5, 10, 15, 20]);
+        assert_eq!(&row[12..16], &row[4..8]);
+        assert_eq!(&row[..4], &[0; 4]);
     }
 
     #[test]

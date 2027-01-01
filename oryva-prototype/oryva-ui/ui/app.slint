@@ -191,6 +191,7 @@ export struct ProfileCard {
 }
 
 export enum SearchDisplayKind { Section, Track, Collection }
+export enum NetworkIssue { Idle, Login, Session, Home, Search, Updates }
 
 export struct SearchPrefix {
     collections: int,
@@ -292,6 +293,7 @@ export global App {
     in-out property <bool> release-album;
     in-out property <string> now-artists;
     in property <[CollectionRow]> now-credits;
+    in property <[CollectionRow]> menu-credits;
     in-out property <[CollectionRow]> sheet-artists;
     callback preview-artist(int, CollectionRow);
     public function artist-link(index: int, credit: CollectionRow) {
@@ -748,6 +750,7 @@ export global App {
     callback remove-queue-row(int);
     callback scroll-to(float);
     callback start-vibe();
+    callback artist-vibe(string);
     callback toggle-vibe();
     callback set-vibe-character(int);
     callback set-vibe-mood(int);
@@ -1227,12 +1230,22 @@ component TrackMenu inherits Rectangle {
     actions := OryvaMenu {
         origin: root.absolute-position;
         anchor-x: root.menu-x; anchor-y: root.menu-y; trigger-height: root.menu-trigger-height;
+        scrollable: !Shell.mobile;
         sheet: Shell.mobile;
         width: Shell.mobile ? Shell.window-width : root.menu-width;
         inset: Shell.mobile ? 20px : 4px;
         sheet-title: root.title; sheet-artists: root.artists;
         property <int> slot: root.index >= 0 && root.index < App.track-cover-slots.length ? App.track-cover-slots[root.index] : 0;
         sheet-art: App.cover-for(self.slot, 112px, 14px, false, App.cover-epochs[self.slot], App.cover-retry-epoch);
+        if !Shell.mobile && root.available && !root.mix && App.menu-credits.length > 0: MenuItem {
+            text: Language.t(App.vibe-loading ? "Preparing My Vibe…" : "Artist radio");
+            icon: @image-url("icons/radio.svg"); row-height: 30px; enabled: !App.vibe-loading;
+            clicked => {
+                actions.dismiss();
+                if App.menu-credits.length == 1 { App.artist-vibe(App.menu-credits[0].title); }
+                else { artist-picker.show(); }
+            }
+        }
         TrackActions {
             artist-position: root.artist-position;
             mix: root.mix; recent-key: root.recent-key;
@@ -1247,6 +1260,15 @@ component TrackMenu inherits Rectangle {
             Rectangle { x: 4px; y: 5px; width: parent.width - 8px; height: 1px; background: Theme.ink.with-alpha(0.09); }
             Image { x: 8px; y: 25px; width: 16px; height: 16px; source: @image-url("icons/clock.svg"); colorize: Theme.secondary; }
             Text { x: 32px; y: 11px; height: 44px; text: root.date; color: Theme.foreground; font-size: 13px; vertical-alignment: center; }
+        }
+    }
+    artist-picker := OryvaMenu {
+        origin: root.absolute-position;
+        anchor-x: root.menu-x; anchor-y: root.menu-y; trigger-height: root.menu-trigger-height;
+        width: root.menu-width; scrollable: true;
+        for credit in App.menu-credits: MenuItem {
+            text: credit.title; icon: @image-url("icons/play.svg");
+            clicked => { let artist = credit.title; artist-picker.dismiss(); App.artist-vibe(artist); }
         }
     }
 }
@@ -2503,6 +2525,8 @@ component CollectionSearch inherits Rectangle {
 }
 
 component TrackFind inherits Rectangle {
+    in property <bool> autofocus;
+    init => { if root.autofocus { field.focus(); field.select-all(); } }
     in property <string> prompt: Language.t("Search in playlist");
     in-out property <string> query;
     in property <int> count;
@@ -2619,7 +2643,7 @@ component TagStrip inherits Flickable {
             width: title.preferred-width + 26px + (i == 0 ? 0px : number.preferred-width + 6px);
             border-radius: 10px;
             background: selected ? Theme.foreground : Theme.foreground.with-alpha(0.08);
-            animate background { duration: 150ms; }
+            animate background { duration: Theme.switching ? 0ms : 150ms; }
             opacity: i == 0 || count > 0 ? 1 : 0.55;
             title := Text {
                 x: 13px; text: Language.t(label); font-size: 12px; font-weight: 400;
@@ -2869,7 +2893,7 @@ component QueueTrack inherits Rectangle {
         : Shell.mobile ? (Theme.light ? (track.current ? Theme.border : Theme.elevated)
         : track.current || drag-offset != 0px ? #242424 : #1b1b1b)
         : track.current ? #ffffff14 : play-hit.has-hover ? #ffffff0a : transparent;
-    animate background { duration: 150ms; easing: ease-out; }
+    animate background { duration: Theme.switching ? 0ms : 150ms; easing: ease-out; }
     accessible-role: button;
     accessible-label: track.title;
     accessible-action-default => { App.play-queue-row(position); }
@@ -3081,7 +3105,7 @@ component LyricsPanel inherits Rectangle {
                 transform-scale-x: !root.drawer || !App.lyrics-synced ? 1 : parent.active ? 1.03 : 0.96;
                 transform-scale-y: self.transform-scale-x;
                 animate transform-scale-x, opacity { duration: 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-                animate color { duration: 320ms; easing: ease; }
+                animate color { duration: Theme.switching ? 0ms : 320ms; easing: ease; }
                 wrap: word-wrap; overflow: elide; vertical-alignment: center;
             }
             line-hit := TouchArea {
@@ -3252,7 +3276,7 @@ component FormInput inherits Rectangle {
     border-width: 1px;
     border-color: compact && field.has-focus ? Theme.accent : Theme.foreground.transparentize(field.has-focus ? 0.78 : 0.91);
     background: compact ? Theme.elevated : Theme.surface.transparentize(field.has-focus ? 0.2 : 0.4);
-    animate border-color, background { duration: 150ms; }
+    animate border-color, background { duration: Theme.switching ? 0ms : 150ms; }
     if root.text == "" && field.preedit-text == "": Text {
         x: field.x; width: field.width; text: root.placeholder-text; overflow: elide;
         color: root.compact ? Theme.secondary : Theme.tertiary;
@@ -3590,7 +3614,7 @@ component QueuePanel inherits Rectangle {
             Text {
                 text: Language.t(label); font-size: 13px; overflow: elide;
                 color: root.tab == index || tab-hit.has-hover ? Theme.foreground : Theme.secondary;
-                animate color { duration: 150ms; }
+                animate color { duration: Theme.switching ? 0ms : 150ms; }
                 font-weight: root.tab == index ? 500 : 400;
                 horizontal-alignment: center; vertical-alignment: center;
             }
@@ -3999,7 +4023,7 @@ component PlayerCredits inherits Rectangle {
                     text: credit.title; font-size: root.mini ? 13px : 15px; font-weight: root.mini ? 300 : 400;
                     vertical-alignment: center;
                     color: hit.has-hover || keys.has-focus ? (root.mini ? Theme.foreground : white) : root.ink;
-                    animate color { duration: 150ms; }
+                    animate color { duration: Theme.switching ? 0ms : 150ms; }
                     accessible-role: button; accessible-label: credit.title;
                     function navigate() {
                         App.volume-open = false; App.speed-open = false; App.effects-open = false;
@@ -4070,7 +4094,7 @@ component PickerButton inherits ChromeButton {
     opacity: self.enabled ? 1 : 0.3;
     Text {
         text: root.label; color: root.selected ? (Theme.light ? white : #151515) : Theme.ink.with-alpha(0.8);
-        animate color { duration: !Shell.mobile || App.reduced-motion ? 0ms : 160ms; }
+        animate color { duration: Theme.switching || !Shell.mobile || App.reduced-motion ? 0ms : 160ms; }
         horizontal-alignment: center; vertical-alignment: center;
         font-size: root.preset ? 11px : 18px; font-weight: root.preset ? 600 : 400;
     }
@@ -4325,21 +4349,27 @@ component SleepWheel inherits FocusScope {
 
 component SleepTimerCard inherits Rectangle {
     private property <bool> running: App.sleep-remaining != "";
-    height: running ? 68px : 266px;
+    height: App.mirroring ? 51px + notice.preferred-height : running ? 68px : 266px;
     border-radius: 14px; background: Theme.ink.transparentize(0.93);
     Text {
         x: 16px; y: 14px; height: 22px; text: Language.t("Sleep timer");
         font-size: 14px; font-weight: 600; color: Theme.foreground; vertical-alignment: center;
     }
-    if root.running: Text {
+    notice := Text {
+        visible: App.mirroring;
+        x: 16px; y: 37px; width: parent.width - 32px;
+        text: Language.t("Music is playing on another device. Switch playback to this device to use the sleep timer.");
+        color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+    }
+    if !App.mirroring && root.running: Text {
         x: 16px; y: 37px; height: 18px; text: Language.t(App.sleep-remaining);
         color: Theme.secondary; font-size: 13px;
     }
-    if root.running: SettingButton {
+    if !App.mirroring && root.running: SettingButton {
         x: parent.width - self.width - 16px; width: 106px; height: 36px;
         label: Language.t("Cancel"); clicked => { App.sleep-timer(0); }
     }
-    if !root.running: Rectangle {
+    if !App.mirroring && !root.running: Rectangle {
         x: 16px; width: parent.width - 32px; y: 42px; height: 208px;
         Rectangle {
             y: 0px; height: 160px; clip: true;
@@ -4620,6 +4650,57 @@ component PlayerDetails inherits Rectangle {
                 if root.comments-progress > 0: DiscussionPanel {
                     embedded: true; x: 12px; y: 42px; width: parent.width - 24px;
                     height: max(204px, parent.height - 54px); opacity: root.comments-progress;
+                }
+            }
+            if App.now-credits.length > 0: artist-radio := CardSurface {
+                property <bool> choosing: false;
+                property <int> track: App.now-index;
+                changed track => { self.choosing = false; }
+                property <string> label: Language.t(App.vibe-loading ? "Preparing My Vibe…" : "Artist radio");
+                height: 72px + (self.choosing ? 48px * App.now-credits.length + 6px : 0px);
+                Rectangle {
+                    y: 0px; height: 72px; border-radius: 14px;
+                    background: radio-touch.pressed ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: artist-radio.label + ": " + App.now-artists;
+                    accessible-enabled: radio-touch.enabled;
+                    accessible-action-default => { if radio-touch.enabled { radio-touch.clicked(); } }
+                    Image { x: 14px; width: 24px; height: 24px; source: @image-url("icons/radio.svg"); colorize: Theme.foreground; }
+                    VerticalLayout {
+                        x: 50px; width: parent.width - 92px; alignment: center; spacing: 3px;
+                        Text { text: artist-radio.label; color: Theme.foreground; font-size: 15px; font-weight: 700; overflow: elide; }
+                        Text { text: App.vibe-message != "" ? Language.t(App.vibe-message) : App.now-artists; color: Theme.secondary; font-size: 13px; overflow: elide; }
+                    }
+                    Image {
+                        x: parent.width - 34px; width: 18px; height: 18px; colorize: Theme.foreground;
+                        source: App.now-credits.length > 1 ? @image-url("icons/chevron-right.svg") : @image-url("icons/play.svg");
+                        transform-rotation: artist-radio.choosing ? 90deg : 0deg;
+                    }
+                    radio-touch := TouchArea {
+                        enabled: !App.vibe-loading;
+                        clicked => {
+                            if App.now-credits.length == 1 { App.artist-vibe(App.now-credits[0].title); }
+                            else {
+                                artist-radio.choosing = !artist-radio.choosing;
+                                if artist-radio.choosing { scroll.content-y = max(-root.overflow-height, -artist-radio.y); }
+                            }
+                        }
+                    }
+                }
+                for credit[i] in App.now-credits: Rectangle {
+                    visible: artist-radio.choosing;
+                    y: 72px + i * 48px; height: 48px; border-radius: 12px;
+                    background: pick.pressed ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: artist-radio.label + ": " + credit.title;
+                    accessible-enabled: pick.enabled;
+                    accessible-action-default => { if pick.enabled { pick.clicked(); } }
+                    Text { x: 16px; width: parent.width - 60px; text: credit.title; color: Theme.foreground; font-size: 15px; overflow: elide; }
+                    Image { x: parent.width - 34px; width: 18px; height: 18px; source: @image-url("icons/play.svg"); colorize: Theme.foreground; }
+                    pick := TouchArea {
+                        enabled: !App.vibe-loading;
+                        clicked => { artist-radio.choosing = false; App.artist-vibe(credit.title); }
+                    }
                 }
             }
             PlayerRelease {}
@@ -5471,7 +5552,7 @@ component HomeShortcut inherits Rectangle {
     accessible-role: button;
     accessible-label: Language.t(likes ? "Liked Songs" : "History");
     accessible-action-default => { App.nav(root.likes ? 1 : 5); }
-    animate background { duration: 150ms; }
+    animate background { duration: Theme.switching ? 0ms : 150ms; }
     HorizontalLayout {
         padding-left: Shell.mobile ? 8px : 10px;
         padding-right: Shell.mobile ? 8px : 10px;
@@ -5877,7 +5958,7 @@ component VibeSettingsPanel inherits SwipeGestureHandler {
                                     {name: "Popular", icon: @image-url("icons/lightning.svg"), tint: Theme.foreground}]: Rectangle {
                         min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                         border-radius: 8px; background: App.vibe-character == i + 1 ? Theme.active : character-hit.has-hover ? Theme.hover : transparent;
-                        animate background { duration: 180ms; }
+                        animate background { duration: Theme.switching ? 0ms : 180ms; }
                         VerticalLayout {
                             alignment: center; spacing: 4px;
                             Rectangle {
@@ -6217,8 +6298,6 @@ component CountryMixCard inherits Rectangle {
         width: parent.width;
         height: self.width;
         country: root.country;
-        opacity: !Shell.mobile && hit.has-hover ? 0.9 : 1;
-        animate opacity { duration: 150ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
     }
     name := Text {
         y: parent.width + 8px;
@@ -6687,7 +6766,7 @@ component HomeTextButton inherits Rectangle {
         height: parent.height * (press.pressed ? 0.97 : 1);
         border-radius: 10px;
         background: root.selected ? Theme.foreground : press.has-hover ? Theme.hover : Theme.panel;
-        animate width, height, background { duration: 150ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+        animate width, height, background { duration: Theme.switching ? 0ms : 150ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
         caption := Text {
             text: root.text;
             font-size: 13px; font-weight: 500;
@@ -6872,18 +6951,19 @@ component HomeScrollbar inherits Rectangle {
     in property <length> offset;
     callback seek(length);
     width: 7px;
-    visible: root.content > root.viewport + 1px;
+    visible: root.height > 2px && root.content > root.viewport + 1px;
     property <length> max-offset: max(0px, root.content - root.viewport);
-    property <length> thumb-height: max(36px, root.viewport * root.viewport / max(root.content, 1px));
-    property <length> thumb-y: (root.height - self.thumb-height) * clamp(root.offset / self.max-offset, 0.0, 1.0);
+    property <length> thumb-height: min(max(0px, root.height - 2px), max(36px, root.height * root.viewport / max(root.content, 1px)));
+    property <length> thumb-y: (root.height - self.thumb-height) * clamp(root.offset / max(1px, self.max-offset), 0.0, 1.0);
     Rectangle {
+        x: (parent.width - self.width) / 2;
         y: root.thumb-y;
-        width: parent.width;
+        width: hit.has-hover || hit.pressed ? 5px : 3px;
         height: root.thumb-height;
         border-radius: 999px;
-        background: #ffffff73;
+        background: hit.has-hover || hit.pressed ? #ffffff85 : #ffffff40;
     }
-    TouchArea {
+    hit := TouchArea {
         mouse-cursor: MouseCursor.pointer;
         moved => {
             if self.pressed {
@@ -7041,8 +7121,9 @@ component VisibleHome inherits Rectangle {
         }
     }
     if !Shell.mobile && !Shell.queue-open: HomeScrollbar {
-        x: parent.width - self.width;
-        height: parent.height;
+        x: parent.width - self.width - 3px;
+        y: root.title-inset + 4px;
+        height: max(0px, parent.height - self.y - 8px);
         viewport: content.height;
         content: content.content-height;
         offset: -App.scroll-offset;
@@ -7057,10 +7138,15 @@ component ImportConfirmation inherits Rectangle {
     property <bool> single: Settings.import-single;
     property <length> side: min(112px, (self.width - 64px) / 2);
     Text {
-        y: 0px; height: 46px; width: parent.width;
+        y: 0px; height: root.single ? 46px : 24px; width: parent.width;
         text: Language.t(root.single ? "Import this track?" : "Import this playlist?");
         horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
         font-size: 18px; font-weight: 600; color: Theme.foreground;
+    }
+    if !root.single: Text {
+        y: 24px; height: 32px; width: parent.width; text: Language.t(Settings.import-message);
+        horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; overflow: elide;
+        font-size: 11px; color: Theme.secondary;
     }
     Image {
         y: 58px + (root.side - self.height) / 2; width: 26px; height: 26px;
@@ -7462,7 +7548,7 @@ component CollectionTile inherits Rectangle {
     height: list-layout ? 64px : tile-size + 54px;
     border-radius: library-actions && list-layout ? 12px : 6px;
     background: list-layout && (hit.has-hover || search-keys.has-focus) ? Theme.hover : transparent;
-    animate background { duration: 150ms; }
+    animate background { duration: Theme.switching ? 0ms : 150ms; }
     tile-cover := Rectangle {
         x: root.list-layout ? 8px : 0px; y: self.x;
         width: root.tile-size; height: self.width;
@@ -7848,12 +7934,12 @@ component LibraryTab inherits Rectangle {
     animate scale { duration: 150ms; easing: ease-out; }
     border-radius: 10px;
     background: root.selected ? transparent : hit.has-hover ? Theme.ink.transparentize(0.87) : Theme.hover;
-    animate background { duration: 150ms; }
+    animate background { duration: Theme.switching ? 0ms : 150ms; }
     caption := Text {
         text: Language.t(root.label); font-size: 13px; font-weight: root.selected ? 500 : 400;
         color: root.selected ? Theme.surface : hit.has-hover ? Theme.foreground : Theme.secondary;
         vertical-alignment: center; horizontal-alignment: center;
-        animate color { duration: 150ms; }
+        animate color { duration: Theme.switching ? 0ms : 150ms; }
     }
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.activate(); } }
 }
@@ -8353,12 +8439,10 @@ component LocalTracksPage inherits Rectangle {
                 }
             }
         }
-        if App.local-search-open: LineEdit {
-            property <int> find-request: App.local-find-request;
-            height: 44px; text <=> App.local-query; placeholder-text: Language.t("Search");
-            init => { self.focus(); self.select-all(); }
-            changed find-request => { self.focus(); self.select-all(); }
-            edited => { App.filter-local(); }
+        if App.local-search-open: TrackFind {
+            height: 44px; query <=> App.local-query; count: App.local-tracks.length; total: App.local-count;
+            autofocus: true; request: App.local-find-request; filter => { App.filter-local(); }
+            play => { if App.local-tracks.length > 0 { App.play-index(App.local-tracks[0].index); } }
         }
         if App.local-status != "" && App.local-status != "Loading this device…": Text { text: Language.t(App.local-status); color: Theme.secondary; font-size: 13px; }
         if App.local-count == 0 && !App.local-busy: Rectangle {
@@ -8896,7 +8980,7 @@ component ProfileView inherits VerticalLayout {
             if root.own && empty: Rectangle {
                 width: parent.width; height: parent.height; border-radius: 22px;
                 background: add-music.has-hover ? Theme.ink.transparentize(0.95) : transparent;
-                animate background { duration: App.reduced-motion ? 0ms : 150ms; }
+                animate background { duration: Theme.switching || App.reduced-motion ? 0ms : 150ms; }
                 if add-music.has-hover: Image {
                     width: parent.width; height: parent.height;
                     source: @image-url("icons/profile-music-outline.svg", nine-slice(23)); colorize: Theme.tertiary;
@@ -9780,7 +9864,7 @@ component OryvaMiniPlayer inherits Rectangle {
         label: Language.t(App.now-liked ? "Unlike" : "Like");
         icon-size: 20px; selected: App.now-liked; nav: true;
         tint: App.now-liked ? #ff3b5c : Theme.foreground;
-        animate tint { duration: 150ms; }
+        animate tint { duration: Theme.switching ? 0ms : 150ms; }
         enabled: App.likes-ready && !Auth.busy;
         disabled-opacity: 1;
         clicked => { root.close-popovers(); App.toggle-like(App.now-index); }
@@ -10183,6 +10267,9 @@ export component MainWindow inherits Window {
     out property <length> vibe-height: vibe-expanded ? max(400px, surface.height - surface.wave-inset) : 400px;
     in property <bool> window-visible: true;
     in property <string> announcement-title;
+    in-out property <NetworkIssue> network-issue: NetworkIssue.Idle;
+    in-out property <bool> network-muted;
+    callback retry-network(NetworkIssue);
     in property <string> announcement-text;
     in-out property <bool> announcement-visible;
     Timer {
@@ -10306,7 +10393,8 @@ export component MainWindow inherits Window {
     animate queue-visibility { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     callback drag-window(bool);
     out property <bool> theme-intermediate-frame;
-    function finish-theme() {
+    public function finish-theme() {
+        reveal.started = false;
         Settings.revealing = false;
         Settings.next-theme = @image-url("");
         Settings.previous-theme = @image-url("");
@@ -11803,7 +11891,7 @@ export component MainWindow inherits Window {
                         y: 0px; height: 86px; border-radius: 14px;
                         border-width: 1px; border-color: Theme.foreground.transparentize(0.92);
                         background: Theme.surface.transparentize(cover-hit.has-hover ? 0.2 : 0.45);
-                        animate background { duration: 150ms; }
+                        animate background { duration: Theme.switching ? 0ms : 150ms; }
                         Rectangle {
                             x: 11px; width: 64px; height: 64px; border-radius: 10px; background: Theme.elevated; clip: true;
                             border-width: 1px; border-color: Theme.foreground.transparentize(0.91);
@@ -11830,7 +11918,7 @@ export component MainWindow inherits Window {
                         y: 150px; height: draft.compact-form ? 56px : 66px; width: parent.width; border-radius: 12px;
                         border-width: 1px; border-color: Theme.foreground.transparentize(description.has-focus ? 0.78 : 0.91);
                         background: Theme.surface.transparentize(description.has-focus ? 0.2 : 0.4);
-                        animate border-color, background { duration: 150ms; }
+                        animate border-color, background { duration: Theme.switching ? 0ms : 150ms; }
                         if description.text == "" && description.preedit-text == "": Text {
                             x: 14px; y: 11px; text: Language.t("Description (optional)"); font-size: 14px; color: Theme.tertiary;
                         }
@@ -11930,6 +12018,10 @@ export component MainWindow inherits Window {
                 if draft.importing && draft.import-active: HorizontalLayout {
                     x: 20px; y: parent.height - 54px; width: parent.width - 40px; height: 38px; spacing: 8px;
                     AccountButton { label: Language.t("Cancel"); clicked => { Settings.cancel-import(); } }
+                    if Settings.import-ready && Settings.import-missing > 0 && !Settings.import-retry: AccountButton {
+                        label: Language.t("Retry missing") + " (" + Settings.import-missing + ")";
+                        clicked => { Settings.retry-missing(); }
+                    }
                     AccountButton { label: Language.t(Settings.import-retry ? "Retry" : Settings.import-single ? "Add to Liked Songs" : draft.reviewing ? "Import selected" : "Import"); primary: true; enabled: Settings.import-ready && !Settings.import-saving && Settings.import-selected > 0; clicked => { Settings.confirm-import(); } }
                 }
             }
@@ -12518,7 +12610,7 @@ export component MainWindow inherits Window {
                     if Auth.enabled && Settings.account-open: AccountSettings {}
                     ProfileSettings {}
                 }
-                if Settings.page == SettingsPage.Audio && Settings.query == "" && !App.mirroring: SleepTimerCard {}
+                if Settings.page == SettingsPage.Audio && Settings.query == "": SleepTimerCard {}
                 if Settings.page == SettingsPage.Audio: PlayerEqualizer {}
             }
             if App.favorite-open && Settings.page == SettingsPage.Profile: FavoritePicker {
@@ -12530,6 +12622,48 @@ export component MainWindow inherits Window {
                 dismiss => {
                     settings-layer.donations = false;
                     settings-dialog.restore-focus();
+                }
+            }
+        }
+        if root.network-issue != NetworkIssue.Idle && !root.network-muted && !root.loading: Rectangle {
+            z: 12;
+            width: min(420px, parent.width - 24px); height: network-content.preferred-height;
+            x: parent.width - self.width - 12px; y: max(48px, root.inset + root.title-height + 8px);
+            background: Theme.elevated; border-radius: 16px;
+            border-width: 1px; border-color: Theme.border;
+            drop-shadow-blur: 20px; drop-shadow-color: #00000055;
+            TouchArea {}
+            network-content := VerticalLayout {
+                padding: 16px; spacing: 10px;
+                Text {
+                    text: Language.t("Connection failed") + " · " +
+                        (root.network-issue == NetworkIssue.Updates ? "GitHub" :
+                        root.network-issue == NetworkIssue.Home ? Language.t("Home") :
+                        root.network-issue == NetworkIssue.Search ? Language.t("Search") : Language.t("Sign in"));
+                    color: Theme.foreground; font-size: 15px; font-weight: 600; wrap: word-wrap;
+                }
+                Text {
+                    text: Language.t("Check your connection. If you're in Russia, try enabling a VPN and retry.");
+                    color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    AccountButton {
+                        label: Language.t("Close");
+                        clicked => { root.network-muted = true; }
+                    }
+                    AccountButton {
+                        primary: true; label: Language.t("Retry");
+                        enabled: root.network-issue == NetworkIssue.Login || root.network-issue == NetworkIssue.Session
+                            ? !Auth.busy : root.network-issue != NetworkIssue.Updates || !Settings.update-busy;
+                        clicked => {
+                            let issue = root.network-issue;
+                            root.network-issue = NetworkIssue.Idle;
+                            if issue == NetworkIssue.Login { login.retry-login(); }
+                            else if issue == NetworkIssue.Session { Auth.retry(); }
+                            else { root.retry-network(issue); }
+                        }
+                    }
                 }
             }
         }
@@ -12629,7 +12763,7 @@ export component MainWindow inherits Window {
     }
     reveal := Rectangle {
         z: 100;
-        visible: Settings.revealing && Shell.settings-open && !Auth.locked && !App.reduced-motion;
+        visible: Settings.revealing && !Auth.locked && !App.reduced-motion;
         width: root.width; height: root.height;
         property <length> cx: clamp(Settings.reveal-x, 0px, self.width);
         property <length> cy: clamp(Settings.reveal-y, 0px, self.height);
@@ -12640,7 +12774,7 @@ export component MainWindow inherits Window {
         states [
             expanding when self.started: {
                 progress: 1;
-                in { animate progress { duration: 650ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+                in { animate progress { duration: 650ms; easing: cubic-bezier(0.4, 0, 0.2, 1); } }
             }
         ]
         property <bool> started: false;

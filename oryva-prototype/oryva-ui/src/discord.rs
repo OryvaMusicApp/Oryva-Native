@@ -426,7 +426,7 @@ fn activity(
         );
     }
     if p.download_button {
-        buttons.push(json!({"label":"Get Oryva","url":"https://discord.gg/D5saRWxcUx"}));
+        buttons.push(json!({"label":"Get Oryva","url":"https://discord.gg/sMhsNJuvRD"}));
     }
     if !buttons.is_empty() {
         a["buttons"] = Value::Array(buttons);
@@ -596,7 +596,7 @@ pub(super) fn install(ui: &MainWindow, state: Rc<RefCell<State>>) -> Timer {
         };
         if let Ok(user) = status.try_recv() {
             settings.set_discord_user(user.name.into());
-            let slot = user.avatar.as_deref().map_or(0, |url| state.register_cover(url));
+            let slot = user.avatar.as_deref().map_or(0, |url| state.register_avatar(url));
             if slot != avatar_slot {
                 avatar_slot = slot;
                 avatar_loaded = false;
