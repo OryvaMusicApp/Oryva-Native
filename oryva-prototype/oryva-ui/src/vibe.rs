@@ -382,14 +382,17 @@ impl VibeRenderer {
     }
 
     fn resize_with_quality(&mut self, logical_width: f32, logical_height: f32, quality: f32) -> bool {
-        self.resize_stage(logical_width, logical_height, quality, 0.0)
+        self.resize_stage(logical_width, logical_height, quality, 0.0, 1.0)
     }
 
-    fn resize_stage(&mut self, logical_width: f32, logical_height: f32, quality: f32, bleed: f32) -> bool {
+    fn resize_stage(&mut self, logical_width: f32, logical_height: f32, quality: f32, bleed: f32, density: f32) -> bool {
         let logical_width = logical_width.round().max(1.0);
         let logical_height = logical_height.round().max(1.0);
         let bleed = bleed.round().clamp(0.0, logical_width - 1.0);
-        if self.width > 4 && self.logical_width == logical_width && self.logical_height == logical_height && self.quality == quality && self.sidebar_bleed == bleed {
+        let scale = (1920.0 / logical_width).min(1200.0 / logical_height).min(density);
+        let width = (logical_width * scale).round().max(1.0) as u32;
+        let height = (logical_height * scale).round().max(1.0) as u32;
+        if self.width == width && self.height == height && self.logical_width == logical_width && self.logical_height == logical_height && self.quality == quality && self.sidebar_bleed == bleed {
             return false;
         }
         self.sidebar_bleed = bleed;
@@ -399,9 +402,8 @@ impl VibeRenderer {
         // Keep the 1.4px cores sharp on expanded desktop stages as well.
         // Keep thin strokes on the same pixel grid at every load tier.
         // Only the blurred glow and bloom can tolerate adaptive downsampling.
-        let scale = (1920.0 / logical_width).min(1200.0 / logical_height).min(1.0);
-        self.width = (self.logical_width * scale).round().max(1.0) as u32;
-        self.height = (self.logical_height * scale).round().max(1.0) as u32;
+        self.width = width;
+        self.height = height;
         let soft_scale = 0.6_f32.min(scale) * quality;
         let soft_width = (self.logical_width * soft_scale).round().max(1.0) as u32;
         let soft_height = (self.logical_height * soft_scale).round().max(1.0) as u32;
@@ -1058,13 +1060,14 @@ pub struct VibeView {
     generation: u64,
     visible: bool,
     in_flight: bool,
-    dimensions: (f32, f32, f32),
+    dimensions: (f32, f32, f32, f32),
     mode: VibeRenderMode,
     palette: Option<[Rgb; 3]>,
     pulse: u64,
 }
 
 struct FrameRequest {
+    density: f32,
     generation: u64,
     bleed: f32,
     width: f32, height: f32, playing: bool, playback_active: bool, levels: Option<(f32, f32)>,
@@ -1151,7 +1154,7 @@ impl VibeView {
                 } else {
                     quality.scale().min(0.72)
                 };
-                let resized = renderer.resize_stage(req.width, req.height, scale, req.bleed);
+                let resized = renderer.resize_stage(req.width, req.height, scale, req.bleed, req.density);
                 let updated = renderer.tick(dt, req.playing, req.levels);
                 let image = (updated || resized || resumed).then(|| (renderer.render_live(resized || resumed), renderer.phase()));
                 if image.is_some() && !resized && adaptive {
@@ -1169,7 +1172,7 @@ impl VibeView {
                 if out.send(FrameResult { generation: req.generation, image }).is_err() { break; }
             }
         }).expect("start Vibe renderer");
-        Self { request, frames, generation: 0, visible: false, in_flight: false, dimensions: (0.0, 0.0, 0.0),
+        Self { request, frames, generation: 0, visible: false, in_flight: false, dimensions: (0.0, 0.0, 0.0, 0.0),
             mode: VibeRenderMode::from_env(), palette: None, pulse: 0 }
     }
     pub fn set_visible(&mut self, visible: bool) {
@@ -1197,8 +1200,8 @@ impl VibeView {
         self.generation = self.generation.wrapping_add(1);
         self.mode
     }
-    pub fn frame(&mut self, stage: (f32, f32, f32), playing: bool, playback_active: bool, levels: Option<(f32, f32)>, mood: crate::vibe_taste::Mood) -> Option<VibeFrame> {
-        let (width, height, bleed) = stage;
+    pub fn frame(&mut self, stage: (f32, f32, f32, f32), playing: bool, playback_active: bool, levels: Option<(f32, f32)>, mood: crate::vibe_taste::Mood) -> Option<VibeFrame> {
+        let (width, height, bleed, density) = stage;
         if self.dimensions != stage {
             self.dimensions = stage;
             self.generation = self.generation.wrapping_add(1);
@@ -1219,7 +1222,7 @@ impl VibeView {
             }
         }
         if self.visible && !self.in_flight {
-            let request = FrameRequest { generation: self.generation, width, height, bleed, playing,
+            let request = FrameRequest { generation: self.generation, width, height, bleed, density, playing,
                 playback_active, levels, mood, palette: self.palette, pulse: self.pulse, mode: self.mode };
             if self.request.try_send(request).is_ok() { self.in_flight = true; }
         }
@@ -1402,10 +1405,10 @@ mod tests {
     fn adaptive_quality_preserves_wave_strokes() {
         let mut renderer = VibeRenderer::new();
         renderer.set_mode(VibeRenderMode::Layered);
-        renderer.resize_stage(627.0, 470.0, 1.0, 64.0);
+        renderer.resize_stage(627.0, 470.0, 1.0, 64.0, 1.0);
         let full = renderer.render_live(true);
         let glow_width = renderer.glow.width();
-        renderer.resize_stage(627.0, 470.0, 0.62, 64.0);
+        renderer.resize_stage(627.0, 470.0, 0.62, 64.0, 1.0);
         let reduced = renderer.render_live(false);
         assert!(renderer.glow.width() < glow_width);
         assert_eq!((renderer.width, renderer.height), (627, 470));
@@ -1470,6 +1473,19 @@ mod tests {
         let max_alpha = target.data().chunks_exact(4).map(|p| p[3]).max().unwrap();
         assert!(max_alpha > 100 && max_alpha <= 128, "a stroke must not add itself: {max_alpha}");
         assert!(target.data().chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+    }
+
+    #[test]
+    fn phone_density_sharpens_only_the_strands() {
+        let mut renderer = VibeRenderer::new();
+        renderer.resize(390., 470.);
+        let glow = (renderer.glow.width(), renderer.glow.height());
+        assert!(renderer.resize_stage(390., 470., 1., 0., 2.5));
+        assert_eq!((renderer.width, renderer.height), (975, 1175));
+        assert_eq!((renderer.glow.width(), renderer.glow.height()), glow);
+        assert!(!renderer.resize_stage(390., 470., 1., 0., 2.5));
+        renderer.draw();
+        assert!(renderer.pixmap.data().chunks_exact(4).any(|p| p[3] > 0));
     }
 
     #[test]

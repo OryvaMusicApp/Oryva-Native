@@ -341,8 +341,11 @@ export global App {
     in-out property <bool> lyrics-open: false;
     in-out property <bool> mobile-lyrics: false;
     in-out property <bool> player-details;
+    in-out property <bool> radio-picker-open;
+    changed player-details => { if !self.player-details { self.radio-picker-open = false; } }
     in-out property <bool> player-menu;
     public function show-discussion(comments: bool) {
+        self.radio-picker-open = false;
         self.mobile-lyrics = false;
         self.player-details = true;
         self.open-comments = comments;
@@ -4698,7 +4701,7 @@ component PlayerDetails inherits Rectangle {
                 }
             }
             if App.now-credits.length > 0: artist-radio := CardSurface {
-                property <bool> choosing: false;
+                property <bool> choosing <=> App.radio-picker-open;
                 property <int> track: App.now-index;
                 changed track => { self.choosing = false; }
                 property <string> label: Language.t(App.vibe-loading ? "Preparing My Vibe…" : "Artist radio");
@@ -4728,6 +4731,8 @@ component PlayerDetails inherits Rectangle {
                     radio-touch := TouchArea {
                         enabled: !App.vibe-loading;
                         clicked => {
+                            App.fullscreen-queue-open = false;
+                            App.open-comments = false;
                             if App.now-credits.length == 1 { App.artist-vibe(App.now-credits[0].title); }
                             else {
                                 artist-radio.choosing = !artist-radio.choosing;
@@ -5647,11 +5652,12 @@ component HomeShortcut inherits Rectangle {
 
 component VibeChip inherits Rectangle {
     in property <string> label;
+    in property <length> limit: Shell.window-width;
     callback clear();
-    width: caption.preferred-width + 50px; height: 36px;
+    width: min(root.limit, caption.preferred-width + 50px); height: 36px;
     border-radius: 12px; background: Theme.hover;
     caption := Text {
-        x: 14px; text: root.label; color: Theme.foreground;
+        x: 14px; width: max(0px, parent.width - 50px); text: root.label; overflow: elide; color: Theme.foreground;
         font-size: 13.5px; font-weight: 550; vertical-alignment: center;
     }
     ChromeButton {
@@ -5737,10 +5743,13 @@ component VisibleVibeHero inherits Rectangle {
                 clicked => { root.toggle-expanded(); }
             }
         }
-        if App.vibe-artist != "": Text {
-            text: Language.t("Artist radio") + " · " + App.vibe-artist;
-            horizontal-alignment: center; overflow: elide;
-            font-size: 15px; font-weight: 600; color: Theme.foreground;
+        if App.vibe-artist != "": HorizontalLayout {
+            alignment: center;
+            VibeChip {
+                label: App.vibe-artist;
+                limit: max(50px, root.width - root.bleed - 32px);
+                clear => { App.start-vibe(); }
+            }
         }
         if (App.vibe-character > 0 || App.vibe-mood > 0 || App.vibe-language > 0): HorizontalLayout {
             alignment: center; spacing: 8px;
@@ -10485,7 +10494,7 @@ export component MainWindow inherits Window {
         : App.fullscreen-player ? 1 : 0;
     property <bool> expanded-detail: self.mobile-full && App.fullscreen-queue-open;
     changed expanded-detail => {
-        if self.expanded-detail { App.mobile-lyrics = false; App.player-details = true; }
+        if self.expanded-detail { App.radio-picker-open = false; App.mobile-lyrics = false; App.player-details = true; }
         else if self.mobile { App.open-comments = false; }
     }
     property <float> fullscreen-queue-visibility: !self.mobile && App.fullscreen-player && App.fullscreen-queue-open ? 1 : 0;
@@ -10679,6 +10688,7 @@ export component MainWindow inherits Window {
                 else if App.picking-selection || App.playlist-picker-track >= 0 {
                     App.picking-selection = false; App.playlist-picker-track = -1;
                 }
+                else if App.radio-picker-open { App.radio-picker-open = false; }
                 else if App.fullscreen-player && App.fullscreen-queue-open { App.fullscreen-queue-open = false; }
                 else if App.mobile-lyrics { App.mobile-lyrics = false; }
                 else if App.player-details { App.player-details = false; }

@@ -4692,6 +4692,13 @@ mod menu_tests {
         click(window, 140., 650.);
         clock.settled_frame(&ui);
         assert!(selected.borrow().is_empty());
+        assert!(app.get_radio_picker_open());
+        click(window, 140., 145.);
+        clock.settled_frame(&ui);
+        assert!(app.get_fullscreen_queue_open() && !app.get_radio_picker_open());
+        click(window, 140., 650.);
+        clock.settled_frame(&ui);
+        assert!(app.get_radio_picker_open() && !app.get_fullscreen_queue_open());
         click(window, 140., 856.);
         assert_eq!(&*selected.borrow(), "Four");
         ui.hide().unwrap();
@@ -5236,6 +5243,33 @@ mod menu_tests {
         assert_eq!(played.get(), (0, 0), "drag must not play a row");
         click(ui.window(), 450., 260.);
         assert!(played.get().0 == 0 && played.get().1 > 1, "{:?}", played.get());
+    }
+
+    #[test]
+    fn long_artist_chip_keeps_its_clear_button_on_mobile() {
+        let clock = SnapshotClock::install();
+        let ui = MainWindow::new().unwrap();
+        ui.set_mobile(true);
+        ui.window().set_size(PhysicalSize::new(320, 640));
+        ui.global::<Auth>().set_locked(false);
+        let app = ui.global::<App>();
+        app.set_page(0);
+        app.set_vibe_artist("Long artist name ".repeat(6).into());
+        app.set_vibe_mood(1);
+        app.set_vibe_language(1);
+        app.set_vibe_language_label("English".into());
+        let cleared = Rc::new(Cell::new(false));
+        app.on_start_vibe({ let cleared = cleared.clone(); move || cleared.set(true) });
+        ui.show().unwrap();
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join("artist-chip.png"),
+                frame.as_bytes(), 320, 640, image::ColorType::Rgba8).unwrap();
+        }
+        click(ui.window(), 285., 225.);
+        assert!(cleared.get());
+        assert_eq!((app.get_vibe_mood(), app.get_vibe_language()), (1, 1));
+        ui.hide().unwrap();
     }
 
     #[test]

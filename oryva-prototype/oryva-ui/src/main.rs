@@ -4419,7 +4419,8 @@ fn install_timers(
             let vibe_active = vibe_taste::Character::from_context(state.desktop.player.queue().context()).is_some();
             let playing = app.get_playing() && vibe_active;
             let levels = state.desktop.audio.as_ref().filter(|_| playing).map(|audio| audio.vibe_levels());
-            if let Some(frame) = state.vibe.frame((width, height, ui.get_vibe_bleed()),
+            let density = if ui.get_mobile() { ui.window().scale_factor().clamp(1., 2.5) } else { 1. };
+            if let Some(frame) = state.vibe.frame((width, height, ui.get_vibe_bleed(), density),
                     playing, app.get_playing() || app.get_player_loading(), levels, vibe_taste::Mood::from_index(app.get_vibe_mood())) {
                 if let Some(soft) = frame.soft { app.set_vibe_soft_image(soft); }
                 let [x, y, w, h] = frame.bounds;
