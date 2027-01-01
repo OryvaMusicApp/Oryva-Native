@@ -3905,7 +3905,8 @@ mod menu_tests {
         settings.set_import_ready(true);
         settings.set_import_total(12);
         settings.set_import_exact(5);
-        settings.set_import_selected(5);
+        settings.set_import_selected(6);
+        settings.set_accepted_count(1);
         settings.set_import_missing(1);
         settings.set_import_source("Spotify".into());
         settings.set_import_title("A long playlist title ".repeat(10).into());
@@ -3913,7 +3914,9 @@ mod menu_tests {
             original: "Song ".repeat(30).into(), artist: "Artist".into(), candidate: "Recording".into(),
             detail: "Artist · 3:19".into(), score: 65, ..Default::default()
         };
-        settings.set_import_choices(slint::ModelRc::new(slint::VecModel::from(vec![row.clone(); 6])));
+        let mut choices = vec![row.clone(); 6];
+        choices[0].accepted = true;
+        settings.set_import_choices(slint::ModelRc::new(slint::VecModel::from(choices)));
         settings.set_missing_tracks(slint::ModelRc::new(slint::VecModel::from(vec![row])));
         let chosen = Rc::new(Cell::new(-2));
         settings.on_choose_match({ let chosen = chosen.clone(); move |i, _| chosen.set(i) });
@@ -3937,6 +3940,9 @@ mod menu_tests {
             let top = (h as f32 - 732.).max(24.) / 2. + 16.;
             let bottom = h as f32 - top;
             let right = center + (center - 32.).min(284.);
+            click(ui.window(), right - 22., top + 199.);
+            assert!(settings.get_import_also_like(), "favorites at {w}");
+            settings.set_import_also_like(false);
             click(ui.window(), center, top + 314.);
             assert_eq!(chosen.replace(-2), 0, "row at {w}");
             click(ui.window(), right - 54., top + 247.);
@@ -4619,6 +4625,12 @@ mod menu_tests {
     #[test]
     fn desktop_artist_radio_opens_beside_the_track_menu() {
         let clock = SnapshotClock::install();
+        for (x, submenu) in [(400., 705.), (875., 690.)] {
+            check_radio_menu(&clock, x, submenu);
+        }
+    }
+
+    fn check_radio_menu(clock: &SnapshotClock, x: f32, submenu: f32) {
         let ui = MainWindow::new().unwrap();
         let window = ui.window();
         window.set_size(PhysicalSize::new(1200, 780));
@@ -4636,16 +4648,21 @@ mod menu_tests {
         app.on_artist_vibe({ let selected = selected.clone(); move |name| *selected.borrow_mut() = name.to_string() });
         ui.show().unwrap();
         clock.settled_frame(&ui);
-        for (x, submenu) in [(400., 705.), (900., 705.)] {
-            selected.borrow_mut().clear();
-            right_click(window, x, 310.);
-            clock.settled_frame(&ui);
-            click(window, x + 40., 330.);
-            clock.settled_frame(&ui);
-            assert!(selected.borrow().is_empty());
-            click(window, submenu, 388.);
-            assert_eq!(&*selected.borrow(), "Two", "menu at {x}");
+        right_click(window, x, 310.);
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join(format!("before-{x}.png")),
+                frame.as_bytes(), 1200, 780, image::ColorType::Rgba8).unwrap();
         }
+        click(window, x + 40., 330.);
+        let frame = clock.settled_frame(&ui);
+        if let Some(dir) = std::env::var_os("ORYVA_IMPORT_SMOKE_DIR") {
+            image::save_buffer(std::path::PathBuf::from(dir).join(format!("radio-{x}.png")),
+                frame.as_bytes(), 1200, 780, image::ColorType::Rgba8).unwrap();
+        }
+        assert!(selected.borrow().is_empty());
+        click(window, submenu, 388.);
+        assert_eq!(&*selected.borrow(), "Two", "menu at {x}");
         ui.hide().unwrap();
     }
 

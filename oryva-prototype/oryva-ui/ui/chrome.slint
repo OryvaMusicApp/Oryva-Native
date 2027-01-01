@@ -140,6 +140,16 @@ export struct SidebarPin {
     kind: int,
 }
 
+export component SelectionMark inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> artist;
+    in property <bool> grid;
+    width: 20px; height: 20px; border-radius: root.artist ? 10px : 6px;
+    border-width: 1px; border-color: root.checked ? (root.artist ? #ff4d4d : Theme.foreground) : Theme.tertiary;
+    background: root.checked ? self.border-color : root.grid ? #0006 : transparent;
+    if root.checked: Image { width: 15px; height: 15px; source: @image-url("icons/check.svg"); colorize: Theme.surface; }
+}
+
 export component ChromeButton inherits Rectangle {
     in property <bool> frost;
     in property <image> icon;

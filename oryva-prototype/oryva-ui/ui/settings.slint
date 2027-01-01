@@ -1,5 +1,5 @@
 import { ScrollView, ListView } from "std-widgets.slint";
-import { ChromeButton, MobileGlass, Shell, Theme, ScrollHint } from "chrome.slint";
+import { ChromeButton, SelectionMark, MobileGlass, Shell, Theme, ScrollHint } from "chrome.slint";
 import { Auth, AccountButton, PrivacyOption, LoginField } from "login.slint";
 import { LibraryPopup, MenuItem } from "menu.slint";
 import { Language } from "language.slint";
@@ -396,7 +396,6 @@ export component SettingButton inherits Rectangle {
 }
 
 export component SettingSwitch inherits Rectangle {
-    in property <bool> neutral;
     in property <float> disabled-opacity: 0.4;
     in property <string> label;
     in property <bool> checked;
@@ -404,7 +403,7 @@ export component SettingSwitch inherits Rectangle {
     private property <bool> mouse-focused;
     private property <float> progress: root.checked ? 1 : 0;
     animate progress { duration: 230ms; easing: ease-in-out; }
-    private property <color> tint: root.neutral ? (root.checked ? Theme.accent : Theme.active) : root.checked ? #34c759 : #ff3b30;
+    private property <color> tint: root.checked ? #34c759 : #ff3b30;
     animate tint { duration: 230ms; easing: ease-in-out; }
     callback toggled(bool);
     width: 40px; height: 22px;
@@ -426,7 +425,7 @@ export component SettingSwitch inherits Rectangle {
         y: 2px;
         width: 18px; height: 18px;
         border-radius: 9px;
-        background: root.neutral && root.checked ? Theme.canvas : white;
+        background: white;
 
         // Move both diagonals from a shared centre to the two arms of the tick.
         Rectangle {
@@ -434,14 +433,14 @@ export component SettingSwitch inherits Rectangle {
             y: (parent.height - self.height) / 2 + 1.75px * root.progress;
             width: 11.5px - 5.5px * root.progress; height: 1.6px;
             transform-rotation: 45deg + 6deg * root.progress;
-            border-radius: 0.8px; background: root.tint; visible: !root.neutral;
+            border-radius: 0.8px; background: root.tint;
         }
         Rectangle {
             x: (parent.width - self.width) / 2 + 1.375px * root.progress;
             y: (parent.height - self.height) / 2;
             width: 11.5px - 1.5px * root.progress; height: 1.6px;
             transform-rotation: -45deg - 12deg * root.progress;
-            border-radius: 0.8px; background: root.tint; visible: !root.neutral;
+            border-radius: 0.8px; background: root.tint;
         }
     }
     keys := FocusScope {
@@ -784,9 +783,10 @@ export component ImportReview inherits VerticalLayout {
     property <bool> all-selected: Settings.accepted-count == Settings.import-choices.length;
     HorizontalLayout {
         height: 32px; spacing: 8px;
-        Text { text: Language.t("Review matches") + " · " + Settings.import-choices.length; color: Theme.foreground; font-size: 14px; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: Language.t("Review matches"); color: Theme.foreground; font-size: Shell.mobile ? 12px : 14px; font-weight: 600; overflow: elide; wrap: word-wrap; vertical-alignment: center; }
+        Text { text: Settings.import-choices.length; color: Theme.secondary; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
         SettingButton {
-            width: Shell.mobile ? 112px : 144px; height: 32px; corner-radius: 10px;
+            width: Shell.mobile ? 96px : 128px; height: 32px; corner-radius: 10px; wrap-label: true; font-size: 12px;
             label: Language.t(root.all-selected ? "Deselect all" : "Select all");
             clicked => { Settings.choose-match(-1, !root.all-selected); }
         }
@@ -800,7 +800,7 @@ export component ImportReview inherits VerticalLayout {
             height: 108px;
             Rectangle {
                 y: 0px; height: 100px; border-radius: 12px;
-                background: item.accepted ? Theme.panel.mix(Theme.accent, 0.09) : Theme.panel;
+                background: item.accepted ? Theme.accent.mix(Theme.panel, 0.09) : Theme.panel;
                 border-width: 1px; border-color: item.accepted ? Theme.accent.with-alpha(0.35) : Theme.border;
                 accessible-role: checkbox; accessible-checked: item.accepted;
                 accessible-label: item.original + ", " + item.artist + " → " + item.candidate + ", " + item.detail;
@@ -811,12 +811,7 @@ export component ImportReview inherits VerticalLayout {
                 Image { x: 12px; y: 62px; width: 14px; height: 14px; source: @image-url("icons/arrow-right.svg"); colorize: Theme.secondary; }
                 Text { x: 34px; y: 53px; width: parent.width - 84px; height: 18px; text: item.candidate; color: Theme.foreground; font-size: 13px; overflow: elide; }
                 Text { x: 34px; y: 73px; width: parent.width - 84px; height: 16px; text: item.detail; color: Theme.secondary; font-size: 12px; overflow: elide; }
-                Rectangle {
-                    x: parent.width - 33px; y: 60px; width: 20px; height: 20px; border-radius: 6px;
-                    border-width: 1px; border-color: item.accepted ? Theme.accent : Theme.tertiary;
-                    background: item.accepted ? Theme.accent : transparent;
-                    if item.accepted: Image { width: 14px; height: 14px; source: @image-url("icons/check.svg"); colorize: Theme.canvas; }
-                }
+                SelectionMark { x: parent.width - 33px; y: 60px; checked: item.accepted; }
                 toggle := SettingButton {
                     height: parent.height; corner-radius: 12px;
                     clicked => { Settings.choose-match(i, !item.accepted); }
@@ -1882,11 +1877,11 @@ component ThemeColorPicker inherits Rectangle {
     function save() {
         if Settings.set-custom-color(hex.text, round(tint.value)) { root.dismiss(); }
     }
-    init => { hex.text = Settings.custom-color; root.sync-sliders(); hex.focus(); }
+    init => { hex.text = Settings.custom-color; root.sync-sliders(); keys.focus(); }
     background: Theme.surface; border-radius: 12px;
     border-color: root.outline; border-width: 1px;
     accessible-role: groupbox; accessible-label: Language.t("Theme color");
-    FocusScope {
+    keys := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape { root.dismiss(); return accept; }
             return reject;
@@ -3230,7 +3225,8 @@ export component SettingsDialog inherits Rectangle {
                                 if Settings.show-custom-color && Settings.theme == 10: SettingRow {
                                     title: Language.t("Theme color");
                                     SettingButton {
-                                        width: 112px; label: Settings.custom-color; left-aligned: true;
+                                        width: 116px; label: Settings.custom-color; left-aligned: true;
+                                        leading-inset: 36px; trailing-inset: 8px;
                                         description: "Custom color: " + self.label; background: Theme.hover;
                                         Rectangle { x: 10px; width: 18px; height: 18px; border-radius: 5px; background: Theme.custom-seed; }
                                         clicked => { color-dialog.show(); }

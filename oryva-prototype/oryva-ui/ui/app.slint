@@ -3,7 +3,7 @@
 // (virtualized grid + list), bottom player and fullscreen player.
 
 import { Button, Slider, LineEdit, ListView, ScrollView } from "std-widgets.slint";
-import { ChromeButton, TrackLikeButton, MobileGlass, MobileNav, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
+import { ChromeButton, SelectionMark, TrackLikeButton, MobileGlass, MobileNav, OryvaSidebar, Shell, SidebarPin, SidebarTooltip, Theme, WindowControls } from "chrome.slint";
 import { OryvaMenu, LibraryPopup, SortPopup, MenuItem, MenuSurface, PlayerMenuSurface, SheetDrag } from "menu.slint";
 import { Auth, AuthStep, AccountButton, LoginScreen, PrivacyOption, SessionRow } from "login.slint";
 import { DonationDialog, Settings, SettingsDialog, SettingsGroup, SettingsPage, SettingsTab, SettingsToggle, SettingButton, SettingSegments, SettingSelect, SettingSwitch, ShortcutAction, ShortcutScope } from "settings.slint";
@@ -1338,13 +1338,10 @@ component SelectionHit inherits Rectangle {
     accessible-checked: root.checked;
     accessible-enabled: root.available;
     accessible-action-default => { if root.available { App.pick(root.position, false, !root.checked); } }
-    Rectangle {
+    SelectionMark {
         x: root.artist ? parent.width - 34px : root.grid ? 12px : 16px; y: root.grid ? 12px : (parent.height - self.height) / 2;
-        width: 20px; height: 20px; border-radius: root.artist ? 10px : 6px;
-        border-width: 1px; border-color: root.checked ? (root.artist ? #ff4d4d : Theme.foreground) : Theme.tertiary;
-        background: root.checked ? (root.artist ? #ff4d4d : Theme.foreground) : root.grid ? #0006 : transparent;
+        checked: root.checked; artist: root.artist; grid: root.grid;
         opacity: root.available ? 1 : 0.4;
-        if root.checked: Image { width: 15px; height: 15px; source: @image-url("icons/check.svg"); colorize: Theme.surface; }
     }
     hit := TouchArea {
         enabled: root.available; mouse-cursor: pointer;
@@ -7235,7 +7232,7 @@ component ImportConfirmation inherits Rectangle {
             Image { width: 18px; height: 18px; source: @image-url("icons/heart.svg"); colorize: Theme.secondary; }
             Text { text: Language.t("Also add to Liked Songs"); color: Theme.foreground; font-size: 13px; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
             SettingSwitch {
-                neutral: true; label: Language.t("Also add to Liked Songs"); checked: Settings.import-also-like;
+                label: Language.t("Also add to Liked Songs"); checked: Settings.import-also-like;
                 toggled(value) => { Settings.import-also-like = value; }
             }
         }
